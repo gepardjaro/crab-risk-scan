@@ -31,24 +31,33 @@ NO_CACHE = {"Cache-Control": "no-cache"}
 
 def register(app, static_dir):
     static_dir = Path(static_dir)
+    root = static_dir.resolve()
+
+    def safe_static_path(request_path: str):
+        # The router supplies decoded URL paths. Reject filesystem syntax before any lookup.
+        if (request_path == "api" or request_path.startswith(("api/", "/")) or "\\" in request_path
+                or ":" in request_path or "\x00" in request_path
+                or any(part == ".." or windows_reserved(part) for part in request_path.split("/"))):
+            return None
+        candidate_path = (root / request_path).resolve()
+        if not candidate_path.is_relative_to(root):
+            return None
+        return candidate_path
 
     @app.api_route("/{path:path}", methods=["GET", "HEAD"], include_in_schema=False)
     def webui(path: str):
-        # The router supplies decoded URL paths. Reject filesystem syntax before any lookup.
-        if (path == "api" or path.startswith(("api/", "/")) or "\\" in path or ":" in path
-                or "\x00" in path or any(part == ".." or windows_reserved(part) for part in path.split("/"))):
+        safe_path = safe_static_path(path)
+        if safe_path is None:
             raise ApiError(404, "Not Found")
-        index = static_dir / "index.html"
+        index = root / "index.html"
         if not index.is_file():
             if path == "":
                 return HTMLResponse(PLACEHOLDER)
             raise ApiError(404, "Not Found")
-        root = static_dir.resolve()
         if path:
-            candidate = (static_dir / path).resolve()
-            if candidate.is_relative_to(root) and candidate.is_file():
+            if safe_path.is_file():
                 headers = IMMUTABLE if path.startswith("assets/") else NO_CACHE
-                return FileResponse(candidate, headers=headers)
+                return FileResponse(safe_path, headers=headers)
             if path.startswith("assets/"):
                 raise ApiError(404, "Not Found")
         return FileResponse(index, headers=NO_CACHE)
