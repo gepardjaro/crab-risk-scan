@@ -76,7 +76,8 @@ def run_admin(args):
             password = _password(args)
             if password is None:
                 return 2
-            print(f"Password updated for {admin.set_password(settings, args.username, password)}; sessions revoked.")
+            admin.set_password(settings, args.username, password)
+            print(f"Password updated for {args.username}; sessions revoked.")
         elif args.admin_command == "unlock":
             name, removed = admin.unlock(settings, args.username)
             print(f"Sign-in lockout cleared for {name}." if removed else f"{name} had no recorded sign-in failures.")
