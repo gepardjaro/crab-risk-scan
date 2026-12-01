@@ -1,0 +1,17 @@
+apiVersion: v1
+kind: Pod
+metadata:
+  name: filesystem-example
+  namespace: fixture
+spec:
+  automountServiceAccountToken: false
+  restartPolicy: Never
+  containers:
+    - name: example
+      image: registry.invalid/example:1.0
+      securityContext:
+        allowPrivilegeEscalation: false
+        readOnlyRootFilesystem: false
+        runAsNonRoot: true
+        capabilities:
+          drop: [ALL]

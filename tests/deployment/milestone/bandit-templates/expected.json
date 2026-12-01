@@ -1,0 +1,9 @@
+{
+  "engine": "bandit",
+  "findings": [
+    {"rule": "B701", "kind": "vulnerability", "path": "templates.py", "line": 8},
+    {"rule": "B702", "kind": "vulnerability", "path": "templates.py", "line": 9},
+    {"rule": "B703", "kind": "vulnerability", "path": "templates.py", "line": 14},
+    {"rule": "B704", "kind": "vulnerability", "path": "templates.py", "line": 15}
+  ]
+}
