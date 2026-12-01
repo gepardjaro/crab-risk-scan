@@ -326,6 +326,75 @@ class ReportTests(unittest.TestCase):
                           [(pkg["name"], pkg.get("version")) for pkg in bom["components"]])
 
 
+class FrameworkCoverageTests(unittest.TestCase):
+    def report(self, doc, **meta):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            path = save(root, "checkov.json", doc)
+            return validate(collect({"files_scanned": 0, "errors": [], "findings": []}, root=root,
+                                    inputs=[("checkov", path, meta)]))
+
+    def test_quiet_summary_is_evidence_but_selection_is_not(self):
+        block = {"check_type": "kubernetes", "results": {"failed_checks": []}, "summary": {"passed": 3}}
+        report = self.report(block, origin="engine", status="complete", selected_frameworks=["kubernetes", "arm"],
+                             offline_helm=True)
+        self.assertEqual(report["errors"], [])
+        self.assertCountEqual(report["imports"][0]["frameworks"], [
+            {"framework": "arm", "status": "skipped", "reason": "not_reported"},
+            {"framework": "kubernetes", "status": "complete", "findings": 0},
+            {"framework": "helm", "status": "skipped", "reason": "offline"}])
+
+    def test_suppressed_checks_do_not_erase_evaluated_checks_or_leak_comments(self):
+        block = {"check_type": "kubernetes", "results": {"failed_checks": [],
+                 "skipped_checks": [{"check_id": "CKV_1", "suppress_comment": "SYNTHETIC_CANARY"}]}}
+        passed = {"check_type": "kubernetes", "results": {"failed_checks": []}, "summary": {"passed": 1}}
+        report = self.report([block, passed])
+        self.assertEqual(report["errors"], [])
+        self.assertEqual(report["imports"][0]["frameworks"], [
+            {"framework": "kubernetes", "status": "partial", "reason": "checks_skipped", "findings": 0}])
+        self.assertNotIn("SYNTHETIC_CANARY", json.dumps(report))
+
+    def test_multiple_blocks_preserve_evidence_and_incompleteness(self):
+        hit = {"check_id": "CKV_1", "file_path": "/main.tf", "file_line_range": [1, 1], "resource": "demo.test"}
+        blocks = [{"check_type": "terraform", "results": {"failed_checks": [hit]}},
+                  {"check_type": "terraform", "results": {"failed_checks": [], "parsing_errors": ["SYNTHETIC_CANARY"]}},
+                  {"check_type": "kubernetes", "results": {"failed_checks": [],
+                                                           "passed_checks": [{"check_id": "CKV_2"}]}},
+                  {"check_type": "helm", "results": {"failed_checks": []}, "summary": {"skipped": 1}},
+                  {"check_type": "arm", "results": {"failed_checks": []}}]
+        for doc in (blocks, list(reversed(blocks))):
+            report = self.report(doc)
+            self.assertEqual(report["imports"][0]["status"], "partial")
+            self.assertEqual(report["imports"][0]["frameworks"], [
+                {"framework": "arm", "status": "skipped", "reason": "no_checks"},
+                {"framework": "helm", "status": "skipped", "reason": "checks_skipped"},
+                {"framework": "kubernetes", "status": "complete", "findings": 0},
+                {"framework": "terraform", "status": "partial", "reason": "parsing_errors", "findings": 1}])
+            self.assertNotIn("SYNTHETIC_CANARY", json.dumps(report))
+
+    def test_unattributed_errors_and_truncation_are_not_clean(self):
+        meta = {"origin": "engine", "selected_frameworks": ["kubernetes"]}
+        report = self.report({"passed": 0, "failed": 0, "skipped": 0, "parsing_errors": 2}, **meta)
+        self.assertEqual(report["imports"][0]["frameworks"], [
+            {"framework": "kubernetes", "status": "partial", "reason": "parsing_errors"}])
+        block = {"check_type": "kubernetes", "results": {"failed_checks": []}, "summary": {"passed": 1}}
+        report = self.report(block, **meta, status="partial", reason="inventory_truncated")
+        self.assertEqual(report["imports"][0]["frameworks"], [
+            {"framework": "kubernetes", "status": "partial", "reason": "inventory_truncated", "findings": 0}])
+
+    def test_invalid_evidence_never_manufactures_coverage(self):
+        for results, summary in (({}, {"passed": -1}), ({}, {"passed": True}), ({}, {"failed": 2}),
+                                 ({"passed_checks": "SYNTHETIC_CANARY"}, {}),
+                                 ({"passed_checks": [None]}, {}), ({"passed_checks": []}, {"passed": 3})):
+            with self.subTest(results=results, summary=summary):
+                block = {"check_type": "arm", "results": {"failed_checks": [], **results}, "summary": summary}
+                report = self.report(block, origin="engine", status="complete", selected_frameworks=["arm"])
+                self.assertEqual(report["imports"][0]["frameworks"], [
+                    {"framework": "arm", "status": "failed", "reason": "invalid_report"}])
+                self.assertEqual(report["errors"][0]["reason"], "invalid_report")
+                self.assertNotIn("SYNTHETIC_CANARY", json.dumps(report))
+
+
 class NetworkPathTests(unittest.TestCase):
     """Report-supplied paths are checked lexically and never resolved or opened (F1)."""
 

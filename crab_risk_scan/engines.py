@@ -435,6 +435,7 @@ class Context:
     image: str | None
     version: str | None
     module_manifest: Path | None = None
+    selected_frameworks: list | None = None
 
 
 @dataclass
@@ -493,8 +494,11 @@ def build_checkov(ctx):
     # "--directory" token. The single "--directory=DIR" form keeps the target's config file out.
     config = ctx.work.cwd / "checkov.yaml"
     config.write_text("{}\n", encoding="utf-8")
+    frameworks = ctx.selected_frameworks
+    if frameworks is None:
+        frameworks = checkov_frameworks(ctx.files, online=not ctx.offline)
     return [Command([str(ctx.executable), f"--directory={ctx.target}", "--config-file", str(config),
-                     "--framework", *checkov_frameworks(ctx.files, online=not ctx.offline), "--output", "json",
+                     "--framework", *frameworks, "--output", "json",
                      "--quiet", "--compact", "--soft-fail", "--skip-download", "--skip-results-upload",
                      "--download-external-modules", "false"], stdout=ctx.report)]
 
@@ -594,7 +598,7 @@ REGISTRY = {
     "gitleaks": Engine("gitleaks", "gitleaks", "gitleaks", "gitleaks-default", build_gitleaks, exit_gitleaks,
                        lambda files, options: bool(files.paths)),
     "checkov": Engine("checkov", "checkov", "checkov", "checkov-default", build_checkov, exit_zero,
-                      lambda files, options: bool(checkov_frameworks(files, online=not options.offline))),
+                      lambda files, options: checkov_frameworks(files, online=not options.offline)),
     "shellcheck": Engine("shellcheck", "shellcheck", "shellcheck", "shellcheck-default", build_shellcheck,
                          exit_shellcheck, lambda files, options: bool(_shellcheck_files(files))),
     "psscriptanalyzer": Engine("psscriptanalyzer", "psscriptanalyzer", "psscriptanalyzer", "crab-pssa-v1",
@@ -678,17 +682,6 @@ def _merge_shellcheck(ctx, commands):
     ctx.report.write_text(json.dumps(rows), encoding="utf-8")
 
 
-def _normalize_checkov(ctx):
-    """Checkov prints a bare summary object when no framework found resources. Treat it as no results."""
-    with ctx.report.open("rb") as stream:
-        data = json.loads(stream.read(16 * 1024 * 1024 + 1))
-    if isinstance(data, dict) and "results" not in data and "check_type" not in data:
-        count = data.get("parsing_errors", 0)
-        ctx.report.write_text("[]", encoding="utf-8")
-        return "partial" if type(count) is int and count > 0 else None
-    return None
-
-
 def run_engine(engine, ctx, timeout):
     """Run one engine. Returns (status, reason). `timeout` bounds all of the engine's commands together."""
     commands = engine.build(ctx)
@@ -716,8 +709,6 @@ def run_engine(engine, ctx, timeout):
             _merge_shellcheck(ctx, commands)
         if not ctx.report.is_file():
             return "failed", "missing_report"
-        if engine.name == "checkov" and _normalize_checkov(ctx) == "partial":
-            statuses.append("partial")
     except (OSError, ValueError, RecursionError):
         return "failed", "invalid_report"
     return ("partial" if "partial" in statuses else "complete"), None
@@ -726,7 +717,11 @@ def run_engine(engine, ctx, timeout):
 def _prepare(engine, options, target, files, cache_dir, module_manifest=None):
     """Resolve one engine. Returns (meta, executable) or (meta with status and reason, None)."""
     meta = {"origin": "engine", "version": None, "rule_pack": engine.rule_pack}
-    if not engine.applicable(files, options):
+    applicable = engine.applicable(files, options)
+    if engine.name == "checkov":
+        meta["selected_frameworks"] = applicable
+        meta["offline_helm"] = options.offline and "Chart.yaml" in files.names
+    if not applicable:
         return dict(meta, status="skipped", reason="not_applicable"), None
     executable, reason = discover(engine.tool, options.engine_paths.get(engine.tool), target)
     version = tool_version(engine.tool, executable, target=target, module_manifest=module_manifest) if executable else None
@@ -774,7 +769,7 @@ def run_engines(options, work_root):
         for sub in (work.home, work.tmp, work.cwd, work.output):
             sub.mkdir(mode=0o700)
         ctx = Context(name, executable, target, work, work.root / "report.json", files, cache_dir,
-                      options.offline, options.image, meta["version"], manifest)
+                      options.offline, options.image, meta["version"], manifest, meta.get("selected_frameworks"))
         status, reason = run_engine(engine, ctx, options.engine_timeout)
         if truncated and status in {"complete", "partial", "skipped"}:
             status, reason = ("partial" if ctx.report.is_file() else "failed"), "inventory_truncated"

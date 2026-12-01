@@ -1,15 +1,25 @@
-"""Run the pinned source engines through `scan` in CI.
+"""Run the pinned engines through `scan` and `ci`.
 
 The CI job installs them with `crab-risk-scan engines install --dest DIR` and sets CRAB_ENGINE_DIR=DIR/bin.
 """
 import json
 import os
+import shutil
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from crab_risk_scan.engines import load_lock
 from test_reports import cli
+
+CHECKOV_FIXTURES = Path(__file__).parent / "fixtures" / "checkov"
+
+
+def mixed_checkov_target(tmp, variant):
+    target = shutil.copytree(CHECKOV_FIXTURES / variant, Path(tmp) / "target")
+    shutil.copytree(CHECKOV_FIXTURES / "chart", target / "chart")
+    return target
 
 
 def engine_run(test, target, engines, status, *extra):
@@ -24,6 +34,49 @@ def engine_run(test, target, engines, status, *extra):
 
 @unittest.skipUnless(os.getenv("CRAB_ENGINE_DIR"), "requires engines installed with `engines install`")
 class LiveEngineTests(unittest.TestCase):
+    def assert_checkov_coverage(self, report, kubernetes_count):
+        entry, = report["imports"]
+        self.assertEqual((entry["producer"], entry["origin"], entry["status"]), ("checkov", "engine", "complete"))
+        self.assertEqual(entry["producer_version"], load_lock()["engines"]["checkov"]["version"])
+        rows = {row["framework"]: row for row in entry["frameworks"]}
+        self.assertEqual(rows["kubernetes"]["status"], "complete")
+        self.assertEqual(rows["kubernetes"]["findings"], kubernetes_count)
+        self.assertEqual(rows["cloudformation"]["status"], "complete")
+        self.assertEqual((rows["helm"]["status"], rows["helm"]["reason"]), ("skipped", "offline"))
+        self.assertNotIn("findings", rows["helm"])
+
+    def test_checkov_mixed_scan_reports_failing_resources(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            target = mixed_checkov_target(tmp, "failing")
+            report = engine_run(self, target, "checkov", 1)
+        hits = {(f["rule"], f["framework"], f["resource"], f["path"], f["line"], f["end_line"])
+                for f in report["findings"] if f["producer"] == "checkov"}
+        self.assertIn(("CKV_K8S_21", "kubernetes", "ConfigMap.default.fixture-settings", "configmap.yaml", 1, 7), hits)
+        self.assertIn(("CKV_AWS_21", "cloudformation", "AWS::S3::Bucket.FixtureBucket", "bucket.yaml", 3, 7), hits)
+        self.assert_checkov_coverage(report, sum(f[1] == "kubernetes" for f in hits))
+
+    def test_checkov_mixed_ci_reports_corrected_resources(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            target = mixed_checkov_target(tmp, "corrected")
+            output = Path(tmp) / "results"
+            summary_path = Path(tmp) / "summary.md"
+            env = {"GITHUB_ACTIONS": "true", "GITHUB_WORKSPACE": str(target),
+                   "GITHUB_STEP_SUMMARY": str(summary_path), "GITHUB_OUTPUT": str(Path(tmp) / "outputs")}
+            # The bucket corrects versioning only; unrelated checks can still fail policy.
+            with mock.patch.dict(os.environ, env):
+                run = cli("ci", target, "--engines", "checkov", "--no-fail", "--output-dir", output)
+            self.assertEqual(run.returncode, 0, run.stderr + run.stdout)
+            report = json.loads((output / "report.json").read_text(encoding="utf-8"))
+            summary = summary_path.read_text(encoding="utf-8")
+        self.assert_checkov_coverage(report, 0)
+        rules = {f["rule"] for f in report["findings"] if f["producer"] == "checkov"}
+        self.assertNotIn("CKV_K8S_21", rules)
+        self.assertNotIn("CKV_AWS_21", rules)
+        self.assertRegex(run.stdout, r"checkov/kubernetes complete; findings: 0\b")
+        self.assertIn("checkov/helm skipped (offline)", run.stdout)
+        self.assertRegex(summary.lower(), r"kubernetes.*complete.*\b0\b")
+        self.assertRegex(summary.lower(), r"helm.*skipped.*offline")
+
     def test_opengrep_language_pack(self):
         files = {
             "browser.js": ("node.innerHTML = html;", "node.textContent = html;"),

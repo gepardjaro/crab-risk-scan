@@ -14,10 +14,26 @@ Each row describes evidence CRAB can collect. A positive result identifies a rev
 | Bash | ShellCheck JSON imports SC2046, SC2068, SC2086 and SC2294. | Selected argument-splitting and evaluation diagnostics. ShellCheck selects the dialect and handles quoting and here-documents. Report producer failures via the run manifest. |
 | PowerShell | Imports projected PSScriptAnalyzer diagnostic extents. The supplied exporter selects the built-in plaintext-password rule. | Dynamic execution and remoting need additional rules. Review the exported rule selection when changing the ruleset. |
 | Terraform | Checkov imports retain the check ID, framework, logical resource and line range. The live fixture compares open SSH ingress with a restricted CIDR. | Precision depends on Checkov's evaluations and available module/variable data. Unresolved deployment inputs do not imply deployed exposure. |
+| Kubernetes | Offline Checkov 3.2.495 reports `CKV_K8S_21` on a ConfigMap in the default namespace. The [corrected ConfigMap](../tests/fixtures/checkov/corrected/configmap.yaml) produces zero Kubernetes findings. | Literal manifests only in this test; Helm templates were not rendered and no cluster was queried. |
+| CloudFormation | The same engine reports `CKV_AWS_21` on an S3 bucket with suspended versioning. The [corrected template](../tests/fixtures/checkov/corrected/bucket.yaml) removes that finding. | This verifies the literal versioning property, not other bucket checks, unresolved parameters or deployed AWS state. |
+
+## Checkov framework coverage
+
+`scan` records `imports[].frameworks` on Checkov inputs. Read the framework row, not just the engine exit status: one invocation can evaluate a manifest, skip a chart and encounter a parse error in another framework.
+
+| Framework status | How to read it |
+|---|---|
+| `complete` | Checkov reported evaluated checks. `findings: 0` means none of those checks failed. Counts are Checkov failed checks before CRAB deduplication, rule filtering or exceptions. |
+| `skipped` | No evaluated checks established for this framework. For example, `offline` means CRAB found `Chart.yaml` but did not invoke Helm because rendering may fetch dependencies. `not_reported` means the file types selected a runner but Checkov returned no block for it. Neither means zero findings. |
+| `partial` or `failed` | Evaluation was incomplete or failed; consult `reason`. A count, when present, covers only observed checks. |
+
+The [live scan and CI tests](../tests/test_live_engines.py) combine the [failing](../tests/fixtures/checkov/failing/) or [corrected](../tests/fixtures/checkov/corrected/) manifests with the [same chart](../tests/fixtures/checkov/chart/Chart.yaml). They check rule IDs, resources and lines in `scan`, and distinguish Kubernetes `complete` with zero findings from Helm `skipped` (`offline`) in a single CI job summary. Saved Checkov reports provide evidence only for named frameworks in the report; they cannot establish which runners CRAB would have selected.
+
+The [report import tests](../tests/test_reports.py) cover quiet summaries, skipped checks, parsing errors, truncated inventory and contradictory counts. An empty `frameworks` list supplies no named evidence; it does not certify a clean scan.
 
 ## Cross-cutting coverage
 
-Gitleaks rule IDs and redacted locations can be imported for any text format. Checkov accepts Kubernetes results through the same configuration adapter. Trivy image imports cover OS and language packages with an immutable manifest digest. Source manifests and images with the same package stay in distinct correlation scopes.
+Gitleaks rule IDs and redacted locations can be imported for any text format. Trivy image imports cover OS and language packages with an immutable manifest digest. Source manifests and images with the same package stay in distinct correlation scopes.
 
 Syft inventories supported package metadata. Standalone SQL, shell and HTML files rarely establish package identity. Runtime downloads, PowerShell Gallery module resolution, Mojo-native packages and Terraform providers/modules each need usable catalog evidence. CycloneDX output is independent of the set of vulnerable packages.
 
