@@ -89,10 +89,13 @@ Install the extra first: `pip install 'crab-risk-scan[docx]'`. Without it, DOCX 
 | `rules[].properties.security-severity` | The highest CVSS score in the rule's severity band, else critical 9.5, high 8.0, medium 5.5, unknown 5.0, low 3.0, info 1.0 |
 | `level` | critical and high `error`, medium and unknown `warning`, low and info `note` |
 | `partialFingerprints` | `crab/v2`: the CRAB fingerprint |
+| `codeFlows` | When an Opengrep finding has `data_flow`, one thread flow contains those locations in the same order |
 | `suppressions` | `external`, `accepted`, the exception reason as justification, and `exceptionStatus` in properties |
 | `versionControlProvenance` | When the report has a repository and a revision |
 | `automationDetails.id` | `crab-risk-scan/` |
 | `invocations` | `executionSuccessful` is false when the report has errors; errors and skipped scanners become notifications |
+
+In CRAB JSON, `findings[].data_flow` starts at the source, follows the intermediate steps reported by the engine, and ends at the sink. Each step contains only a repository-relative `path` and a one-based `line`; repeated locations are kept. Findings without a trace omit the field. Existing schema-3 reports need no migration.
 
 Findings without a checkout location are image-internal packages and inventory license findings. GitHub rejects the whole SARIF file when one result lacks a physical location ([codeql-action#1738](https://github.com/github/codeql-action/issues/1738)), and GitLab drops such results. CRAB therefore gives them a synthetic, repository-relative location:
 

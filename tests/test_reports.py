@@ -84,6 +84,35 @@ class ReportTests(unittest.TestCase):
         self.assertEqual(data["target"], "demo")
         self.assertEqual(data["tool"]["name"], "crab-risk-scan")
 
+    def test_trace_survives_duplicate_import_without_changing_identity(self):
+        fixture = ROOT / "tests/fixtures/opengrep-flow"
+        capture = fixture / "native.json"
+        native = json.loads(capture.read_bytes())
+        del native["results"][0]["extra"]["dataflow_trace"]
+        with tempfile.TemporaryDirectory() as tmp:
+            legacy = save(tmp, "no-trace.json", native)
+            root = fixture / "target"
+            original, = self.scan(1, root, "--opengrep", legacy)["findings"]
+            for first, second in ((legacy, capture), (capture, legacy)):
+                with self.subTest(first=first.name):
+                    hit, = self.scan(1, root, "--opengrep", first, "--opengrep", second)["findings"]
+                    self.assertEqual(hit["fingerprint"], original["fingerprint"])
+                    self.assertEqual(hit["inputs"], [1, 2])
+                    self.assertEqual(hit["data_flow"][0], {"path": "handler.py", "line": 5})
+                    self.assertEqual(hit["data_flow"][-1], {"path": "database.py", "line": 7})
+
+    def test_schema_rejects_unsafe_flow_evidence_in_saved_reports(self):
+        report = json.loads((ROOT / "tests/fixtures/report-v3.json").read_bytes())
+        source = {"path": "src/source.py", "line": 3}
+        sink = {"path": "sink.py", "line": 7}
+        for flow in ([source], [source, dict(sink, content="snippet")], [source, dict(sink, line=0)],
+                     *([source, dict(sink, path=p)] for p in ("/host/file.py", "C:/host/file.py",
+                                                               r"\\server\file.py", "a/../file.py"))):
+            with self.subTest(flow=flow):
+                report["findings"][0]["data_flow"] = flow
+                with self.assertRaises(jsonschema.ValidationError):
+                    validate(report)
+
     def test_invalid_and_clean_reports(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "report.json"

@@ -99,10 +99,13 @@ def synthetic_uri(finding):
     return "crab-inventory/unlocated"
 
 
+def _file_location(path, region):
+    return {"physicalLocation": {"artifactLocation": {"uri": quote(path, safe="/")}, "region": region}}
+
+
 def build_location(finding):
     path = summary.checkout_path(finding)
     if path:
-        location = {"artifactLocation": {"uri": quote(path, safe="/")}}
         region = {"startLine": finding.get("line") or 1}
         if finding.get("line"):
             region["endLine"] = finding.get("end_line") or finding["line"]
@@ -110,8 +113,7 @@ def build_location(finding):
                 region["startColumn"] = finding["column"]
                 if finding.get("end_column"):
                     region["endColumn"] = finding["end_column"]
-        location["region"] = region
-        return {"physicalLocation": location}, not finding.get("line")
+        return _file_location(path, region), not finding.get("line")
     result = {"physicalLocation": {"artifactLocation": {"uri": synthetic_uri(finding)},
                                    "region": {"startLine": 1}}}
     logical = {"kind": "module"}
@@ -213,6 +215,10 @@ def render(report):
             "partialFingerprints": {"crab/v2": finding["fingerprint"]},
             "properties": result_properties(finding, approximate),
         }
+        if finding.get("data_flow"):
+            steps = [{"location": _file_location(step["path"], {"startLine": step["line"]})}
+                     for step in finding["data_flow"]]
+            result["codeFlows"] = [{"threadFlows": [{"locations": steps}]}]
         if finding.get("suppressed"):
             result["suppressions"] = [build_suppression(finding)]
         results.append(result)
