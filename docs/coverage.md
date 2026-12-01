@@ -21,6 +21,15 @@ The [offline deployment job](../.github/workflows/offline-deployment.yml) runs t
 
 To repeat the deployment check on a Linux Docker host, run `python3 tests/deployment/smoke.py /tmp/crab-offline-evidence` from the repository root with a **new** evidence directory. In CI, download the `offline-deployment-<run_id>-<attempt>` artifact: `qualification.json` identifies the image and run; `milestone/reports/<case>/<positive|corrected>/<scan|ci>/` contains the reports.
 
+[CI run for the fixture matrix](https://github.com/jarhu/crab-risk-scan/actions/runs/46742801914). Expected positives (the same rule IDs must be absent on their corrected targets):
+
+| Fixture expectations | Positive location |
+|---|---|
+| [DOM and React raw HTML review rules](../tests/deployment/milestone/dom-react/expected.json) | `preview.jsx:4` and `:8` |
+| [Bandit B701–B704](../tests/deployment/milestone/bandit-templates/expected.json) | `templates.py:8`, `:9`, `:14`, `:15` |
+| [Kubernetes CKV_K8S_22](../tests/deployment/milestone/kubernetes/expected.json) | `pod.yaml:1`, `Pod.fixture.filesystem-example` |
+| [CloudFormation CKV_AWS_21](../tests/deployment/milestone/cloudformation/expected.json) | `bucket.yaml:3`, `AWS::S3::Bucket.ExampleBucket` |
+
 This is **partial** verification of [#15](https://github.com/jarhu/crab-risk-scan/issues/15). Checkov findings establish that specific resources were evaluated, not that every selected framework ran. DOM/React and Bandit warnings identify API use, not a traced XSS flow. Outstanding acceptance checks:
 
 | Evidence not yet verified here | Prerequisite |
