@@ -2,6 +2,8 @@
 
 Each row describes evidence CRAB can collect. A positive result identifies a reviewable construct or advisory. A clean result applies only to the selected rules, successfully parsed inputs and supplied engine reports.
 
+Use the [detection rule reference](detection-rules.md) to look up an emitted ID, its trigger and its test evidence. The [XSS context map](detection-rules.md#xss-prevention-contexts) distinguishes sink warnings from traced flows and lists unassessed contexts.
+
 | Language | Available evidence | Precision boundary |
 |---|---|---|
 | Python | Native TLS rule and Bandit JSON with confidence. Identical TLS call spans can correlate. | Native check matches the literal ssl name. Aliases and locally rebound names affect precision. Bandit rules bring their own semantics. |
@@ -12,7 +14,7 @@ Each row describes evidence CRAB can collect. A positive result identifies a rev
 | Mojo | Experimental Tree-sitter rule locates direct external_call invocations, including subscripted forms. Severity is informational. | The pinned grammar accepts a subset of Mojo syntax. Error nodes yield incomplete coverage. Comments, strings and indirect FFI wrappers are outside this rule. |
 | HTML | Native HTMLParser recognizes form action URLs starting with http://. Relative and HTTPS actions are clean. | Standalone markup only. Framework expression evaluation, script analysis and template source maps require separate engines. |
 | Bash | ShellCheck JSON imports SC2046, SC2068, SC2086 and SC2294. | Selected argument-splitting and evaluation diagnostics. ShellCheck selects the dialect and handles quoting and here-documents. Report producer failures via the run manifest. |
-| PowerShell | Imports projected PSScriptAnalyzer diagnostic extents. The supplied exporter selects the built-in plaintext-password rule. | Dynamic execution and remoting need additional rules. Review the exported rule selection when changing the ruleset. |
+| PowerShell | The scanner selects [eight pinned PSScriptAnalyzer rules](detection-rules.md#explicitly-selected-upstream-diagnostics). The standalone exporter defaults to the plaintext-password rule only when called without a rule list. | These are syntax checks, not runtime traces. A supplied report can contain other upstream rule IDs. |
 | Terraform | Checkov imports retain the check ID, framework, logical resource and line range. The live fixture compares open SSH ingress with a restricted CIDR. | Precision depends on Checkov's evaluations and available module/variable data. Unresolved deployment inputs do not imply deployed exposure. |
 
 ## Cross-cutting coverage
