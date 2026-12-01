@@ -45,7 +45,10 @@ def register(app, static_dir):
             raise ApiError(404, "Not Found")
         root = static_dir.resolve()
         if path:
-            candidate = (static_dir / path).resolve()
+            rel_path = Path(path)
+            if rel_path.is_absolute() or ".." in rel_path.parts:
+                raise ApiError(404, "Not Found")
+            candidate = (root / rel_path).resolve()
             if candidate.is_relative_to(root) and candidate.is_file():
                 headers = IMMUTABLE if path.startswith("assets/") else NO_CACHE
                 return FileResponse(candidate, headers=headers)
