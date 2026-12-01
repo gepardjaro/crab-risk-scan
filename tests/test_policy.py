@@ -256,6 +256,31 @@ class EvaluationTests(unittest.TestCase):
         self.assertNotIn("comparison", report)
         self.assertEqual(exit_status(report), 2)
 
+    def test_checkov_fix_requires_evidence_for_the_same_framework(self):
+        def block(framework, failed):
+            return {"check_type": framework, "results": {"failed_checks": failed},
+                    "summary": {"passed": 1, "failed": len(failed)}}
+
+        def finding(rule):
+            return {"check_id": rule, "file_path": "/manifest.yaml", "file_line_range": [1, 1],
+                    "resource": "demo"}
+
+        path = self.save("checkov.json", [block("helm", [finding("CKV_HELM")]),
+                                          block("kubernetes", [finding("CKV_K8S")])])
+        self.inputs = [("checkov", path, {"origin": "engine", "status": "complete",
+                                         "version": "3.2.495", "rule_pack": "checkov-default"})]
+        base = self.save("base.json", self.run_collect())
+        self.save("checkov.json", block("kubernetes", []))
+        head = self.run_collect(new_since=base)
+        self.assertEqual([f["framework"] for f in head["comparison"]["fixed"]], ["kubernetes"])
+        self.assertEqual([f["framework"] for f in head["comparison"]["unverified"]], ["helm"])
+
+        # Older schema-3 heads have no way to prove which frameworks ran.
+        del head["imports"][0]["frameworks"]
+        comparison = reevaluate(head, new_since=base)["comparison"]
+        self.assertFalse(comparison["fixed"])
+        self.assertEqual({f["framework"] for f in comparison["unverified"]}, {"kubernetes", "helm"})
+
     def test_epss_kev_enrichment_and_invalid_inputs(self):
         epss = self.folder / "epss.csv.gz"
         epss.write_bytes(gzip.compress(b"#model_version:v2025.03.14,score_date:2026-11-19T12:00:00+0000\n"

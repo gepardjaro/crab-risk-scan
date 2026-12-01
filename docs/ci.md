@@ -62,6 +62,8 @@ Tag pipelines have no branch. When several variables are present, the order of t
 | GitLab CI | Console summary with the top findings. Code Quality and SARIF artifacts through the template. |
 | Jenkins and local runs | Console summary with the top findings |
 
+For Checkov, the CI summary separates engine completion from [framework coverage](coverage.md#checkov-framework-coverage). For example, an offline chart can be skipped in the same run that evaluates Kubernetes manifests. The skip alone does not change the exit status.
+
 Annotation paths are relative to the checkout root (`GITHUB_WORKSPACE`, `BUILD_SOURCESDIRECTORY`), so subdirectory scans annotate the right files. Annotation data and properties are escaped, so file names and messages cannot inject workflow or logging commands. Console text has control characters replaced.
 
 GitHub outputs: `exit-code`, `passed`, `actionable`, `suppressed`, `findings`, `errors`, one count per severity (`critical` ... `unknown`, unsuppressed only), `results-dir`, `json`, `sarif`, `markdown`, `html`, `csv`, `codequality`, `sbom`, `run`, `upload-status` (`uploaded`, `failed` or `not_configured`) and `scan-url`.

@@ -1245,12 +1245,20 @@ class CliTests(unittest.TestCase):
             changed = self.run_cli("admin", "set-password", "frank", "--password-stdin", *common,
                                    stdin="another-password-1\n", env=env)
             self.assertEqual(changed.returncode, 0, changed.stderr)
-            token = self.run_cli("admin", "create-token", "ci-worker", "--scope", "worker", *common, env=env)
+            token_file = Path(temp) / "worker.token"
+            command = ("admin", "create-token", "ci-worker", "--scope", "worker", "--output-file", str(token_file))
+            token = self.run_cli(*command, *common, env=env)
             self.assertEqual(token.returncode, 0, token.stderr)
-            secret = token.stdout.strip()
+            secret = token_file.read_text(encoding="ascii").strip()
+            self.assertEqual(token.stdout, "")
+            self.assertNotIn(secret, token.stderr)
+            if os.name == "posix":
+                self.assertEqual(token_file.stat().st_mode & 0o077, 0)
+            self.assertEqual(self.run_cli(*command, *common, env=env).returncode, 2)
+            self.assertEqual(token_file.read_text(encoding="ascii").strip(), secret)
             self.assertTrue(secret.startswith("crab_"))
             listed = self.run_cli("admin", "list-tokens", *common, env=env)
-            self.assertIn("ci-worker", listed.stdout)
+            self.assertEqual(listed.stdout.count("ci-worker"), 1)
             self.assertIn(secret[:12], listed.stdout)
             self.assertNotIn(secret, listed.stdout)
             settings = Settings.from_env(data_dir=temp, environ={})

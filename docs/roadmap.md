@@ -1,5 +1,10 @@
 # CRAB roadmap
 
+## CLI migration
+
+Scripts that captured stdout from `admin create-token` must pass `--output-file FILE` and read the token from that new file in a private directory. See [server administration](server.md).
+
+
 CRAB is an offline-first, modular security scanning platform: one scanning engine, three execution modes and several report formats. The CLI, the CI runner and the self-hosted WebUI all drive the same core. The core never depends on the WebUI, an external API or a database server. Version 0.3.0 implements phases 1 to 4. The [gap analysis](gap-analysis.md#7-status-in-030) lists what remains open.
 
 ```mermaid
@@ -108,6 +113,8 @@ Schema 2 adds one scan per worker job. The upgrade keeps historical scans and pr
 For stable credential exceptions, configure `CRAB_CREDENTIAL_KEY` in the trusted scanner environment with a separate randomly generated 32-byte key per project, encoded as 64 hexadecimal characters. Store it in the project's secret store. The key stays out of reports and external engine environments. Re-review existing credential exceptions after upgrading or rotating the key. Findings with missing source evidence remain open and actionable under a new-only gate. Other fingerprints retain their existing semantics.
 
 Schema-3 comparisons may include `unverified` for missing findings whose producer or scan target lacks comparable coverage. Older reports can omit this field.
+
+Checkov imports can now carry per-framework coverage. A comparison needs a completed head evaluation for the missing finding's framework to call it fixed; older reports still load, but an older head cannot provide that evidence. Upgrade schema-validating consumers (including the CRAB server) before uploading reports from newer scanners.
 
 ## Later
 

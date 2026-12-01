@@ -90,6 +90,13 @@ def category_lines(model):
     return lines + [f"Open findings by kind: {kinds}.", ""]
 
 
+def framework_lines(model):
+    if not model["frameworks"]:
+        return []
+    return ["### Framework coverage", ""] + table(
+        summary.FRAMEWORK_HEADERS, ([esc(value) for value in row] for row in model["frameworks"]))
+
+
 def coverage_lines(model):
     rows = []
     for row in model["coverage"]:
@@ -99,8 +106,8 @@ def coverage_lines(model):
         return ["No scanners or imported reports contributed to this report.", ""]
     lines = table(["Input", "Producer", "Origin", "Status", "Reason", "Version", "Rule pack", "Findings"], rows)
     note = "Coverage is complete." if model["coverage_complete"] else \
-        "Coverage is incomplete. Skipped, partial or failed inputs did not contribute every result."
-    return lines + [note, ""]
+        "Coverage is incomplete. See the input and framework statuses and scan errors."
+    return lines + framework_lines(model) + [note, ""]
 
 
 def comparison_lines(model):
@@ -276,7 +283,6 @@ def executive(report, generated_at=None):
     lines += [", ".join(context) + ".", ""]
     lines += policy_lines(model)
     lines += ["## Posture", ""] + posture_lines(model)
-    covered = sum(1 for row in model["coverage"] if row["status"] in ("complete", "imported"))
     metrics = [
         ["Open findings", str(counts["total"])],
         ["Critical and high", str(counts["severity"]["critical"] + counts["severity"]["high"])],
@@ -286,9 +292,10 @@ def executive(report, generated_at=None):
         ["Fix available", str(found["fixable"])],
         ["New since base", str(found["new"]) if model["comparison"] else "not compared"],
         ["Suppressed by exception", str(counts["suppressed"])],
-        ["Scanner coverage", f"{covered} of {len(model['coverage'])} inputs complete"],
+        ["Scanner coverage", f"{model['complete_inputs']} of {len(model['coverage'])} inputs complete"],
     ]
     lines += ["## Key metrics", ""] + table(["Metric", "Value"], metrics)
+    lines += framework_lines(model)
     lines += ["## Top risks", ""]
     top = model["top"][:EXECUTIVE_TOP]
     if top:

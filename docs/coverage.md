@@ -2,9 +2,11 @@
 
 Each row describes evidence CRAB can collect. A positive result identifies a reviewable construct or advisory. A clean result applies only to the selected rules, successfully parsed inputs and supplied engine reports.
 
+Use the [detection rule reference](detection-rules.md) to look up an emitted ID, its trigger and its test evidence. The [XSS context map](detection-rules.md#xss-prevention-contexts) distinguishes sink warnings from traced flows and lists unassessed contexts.
+
 | Language | Available evidence | Precision boundary |
 |---|---|---|
-| Python | Native TLS rule and Bandit JSON with confidence. Identical TLS call spans can correlate. | Native check matches the literal ssl name. Aliases and locally rebound names affect precision. Bandit rules bring their own semantics. |
+| Python | Native TLS rule and Bandit JSON with confidence. Identical TLS call spans can correlate. Opengrep follows Flask `request.args.get(...)` through imported helpers to SQL text (the first positional argument of `.execute(...)`); see [`crab-python-request-sql`](../crab_risk_scan/opengrep-v1.yml). | The TLS rule matches the literal `ssl` name. For SQL, bound values alone are not sinks; choosing between fixed identifiers does not propagate request text. Other request APIs and ORM sinks are not modeled. Dynamic dispatch can hide flows; non-database methods named `execute` can match. |
 | JavaScript | Opengrep pack covers DOM innerHTML writes, child_process.exec calls and React HTML sinks. Trivy/OSV and Syft cover supported npm manifests. | Review signals. The pack does not establish whether input was sanitized before it reached the sink. |
 | TypeScript | Same pack parses TypeScript and TSX, including typed wrappers and React markup. | A clean component using textContent or rendered text stays clean under these rules. Cross-file framework flows require additional rules. |
 | Rust | Opengrep matches explicit std::mem::transmute calls. OSV and Trivy ingest Cargo advisories. | Macros, aliases and other unsafe operations exceed the source rule. A conversion using from_bits is a clean fixture. |
@@ -12,12 +14,51 @@ Each row describes evidence CRAB can collect. A positive result identifies a rev
 | Mojo | Experimental Tree-sitter rule locates direct external_call invocations, including subscripted forms. Severity is informational. | The pinned grammar accepts a subset of Mojo syntax. Error nodes yield incomplete coverage. Comments, strings and indirect FFI wrappers are outside this rule. |
 | HTML | Native HTMLParser recognizes form action URLs starting with http://. Relative and HTTPS actions are clean. | Standalone markup only. Framework expression evaluation, script analysis and template source maps require separate engines. |
 | Bash | ShellCheck JSON imports SC2046, SC2068, SC2086 and SC2294. | Selected argument-splitting and evaluation diagnostics. ShellCheck selects the dialect and handles quoting and here-documents. Report producer failures via the run manifest. |
-| PowerShell | Imports projected PSScriptAnalyzer diagnostic extents. The supplied exporter selects the built-in plaintext-password rule. | Dynamic execution and remoting need additional rules. Review the exported rule selection when changing the ruleset. |
+| PowerShell | The scanner selects [eight pinned PSScriptAnalyzer rules](detection-rules.md#explicitly-selected-upstream-diagnostics). The standalone exporter defaults to the plaintext-password rule only when called without a rule list. | These are syntax checks, not runtime traces. A supplied report can contain other upstream rule IDs. |
 | Terraform | Checkov imports retain the check ID, framework, logical resource and line range. The live fixture compares open SSH ingress with a restricted CIDR. | Precision depends on Checkov's evaluations and available module/variable data. Unresolved deployment inputs do not imply deployed exposure. |
+| Kubernetes | Offline Checkov 3.2.495 reports `CKV_K8S_21` on a ConfigMap in the default namespace. The [corrected ConfigMap](../tests/fixtures/checkov/corrected/configmap.yaml) produces zero Kubernetes findings. | Literal manifests only in this test; Helm templates were not rendered and no cluster was queried. |
+| CloudFormation | The same engine reports `CKV_AWS_21` on an S3 bucket with suspended versioning. The [corrected template](../tests/fixtures/checkov/corrected/bucket.yaml) removes that finding. | This verifies the literal versioning property, not other bucket checks, unresolved parameters or deployed AWS state. |
+
+## Checkov framework coverage
+
+`scan` records `imports[].frameworks` on Checkov inputs. Read the framework row, not just the engine exit status: one invocation can evaluate a manifest, skip a chart and encounter a parse error in another framework.
+
+| Framework status | How to read it |
+|---|---|
+| `complete` | Checkov reported evaluated checks. `findings: 0` means none of those checks failed. Counts are Checkov failed checks before CRAB deduplication, rule filtering or exceptions. |
+| `skipped` | No evaluated checks established for this framework. For example, `offline` means CRAB found `Chart.yaml` but did not invoke Helm because rendering may fetch dependencies. `not_reported` means the file types selected a runner but Checkov returned no block for it. Neither means zero findings. |
+| `partial` or `failed` | Evaluation was incomplete or failed; consult `reason`. A count, when present, covers only observed checks. |
+
+The [live scan and CI tests](../tests/test_live_engines.py) combine the [failing](../tests/fixtures/checkov/failing/) or [corrected](../tests/fixtures/checkov/corrected/) manifests with the [same chart](../tests/fixtures/checkov/chart/Chart.yaml). They check rule IDs, resources and lines in `scan`, and distinguish Kubernetes `complete` with zero findings from Helm `skipped` (`offline`) in a single CI job summary. Saved Checkov reports provide evidence only for named frameworks in the report; they cannot establish which runners CRAB would have selected.
+
+The [report import tests](../tests/test_reports.py) cover quiet summaries, skipped checks, parsing errors, truncated inventory and contradictory counts. An empty `frameworks` list supplies no named evidence; it does not certify a clean scan.
+
+## Offline milestone verification
+
+The [offline deployment job](../.github/workflows/offline-deployment.yml) runs the installed `crab-risk-scan scan` and `crab-risk-scan ci` on each [fixture pair](../tests/deployment/milestone/) in the same prefetched scanner image, with `--network none`. Each pair's `expected.json` names the rule, finding kind, repository-relative path and start line; Checkov cases also name the framework and resource. Both JSON and SARIF must contain the positive location and omit the rule on the corrected input. Other Checkov findings can remain. Both inputs must have a completed run of the pinned engine; an empty report alone is not evidence.
+
+To repeat the deployment check on a Linux Docker host, run `python3 tests/deployment/smoke.py /tmp/crab-offline-evidence` from the repository root with a **new** evidence directory. In CI, download the `offline-deployment-<run_id>-<attempt>` artifact: `qualification.json` identifies the image and run; `milestone/reports/<case>/<positive|corrected>/<scan|ci>/` contains the reports.
+
+[CI run for the fixture matrix](https://github.com/jarhu/crab-risk-scan/actions/runs/46742801914). Expected positives (the same rule IDs must be absent on their corrected targets):
+
+| Fixture expectations | Positive location |
+|---|---|
+| [DOM and React raw HTML review rules](../tests/deployment/milestone/dom-react/expected.json) | `preview.jsx:4` and `:8` |
+| [Bandit B701–B704](../tests/deployment/milestone/bandit-templates/expected.json) | `templates.py:8`, `:9`, `:14`, `:15` |
+| [Kubernetes CKV_K8S_22](../tests/deployment/milestone/kubernetes/expected.json) | `pod.yaml:1`, `Pod.fixture.filesystem-example` |
+| [CloudFormation CKV_AWS_21](../tests/deployment/milestone/cloudformation/expected.json) | `bucket.yaml:3`, `AWS::S3::Bucket.ExampleBucket` |
+
+This is **partial** verification of [#15](https://github.com/jarhu/crab-risk-scan/issues/15). Checkov findings establish that specific resources were evaluated, not that every selected framework ran. DOM/React and Bandit warnings identify API use, not a traced XSS flow. Outstanding acceptance checks:
+
+| Evidence not yet verified here | Prerequisite |
+|---|---|
+| Ordered cross-file Python source, intermediate and sink in installed JSON and SARIF | [Python rule #27](https://github.com/jarhu/crab-risk-scan/pull/27) and [trace export #25](https://github.com/jarhu/crab-risk-scan/pull/25) |
+| Kubernetes complete with zero findings alongside Helm skipped offline, distinct from incomplete evaluation | [Framework coverage #29](https://github.com/jarhu/crab-risk-scan/pull/29) |
+| Browser-input flows and sanitizers, template escape bypasses and context-specific encoding controls | [#21](https://github.com/jarhu/crab-risk-scan/issues/21), [#22](https://github.com/jarhu/crab-risk-scan/issues/22), [#23](https://github.com/jarhu/crab-risk-scan/issues/23) |
 
 ## Cross-cutting coverage
 
-Gitleaks rule IDs and redacted locations can be imported for any text format. Checkov accepts Kubernetes results through the same configuration adapter. Trivy image imports cover OS and language packages with an immutable manifest digest. Source manifests and images with the same package stay in distinct correlation scopes.
+Gitleaks rule IDs and redacted locations can be imported for any text format. Trivy image imports cover OS and language packages with an immutable manifest digest. Source manifests and images with the same package stay in distinct correlation scopes.
 
 Syft inventories supported package metadata. Standalone SQL, shell and HTML files rarely establish package identity. Runtime downloads, PowerShell Gallery module resolution, Mojo-native packages and Terraform providers/modules each need usable catalog evidence. CycloneDX output is independent of the set of vulnerable packages.
 

@@ -81,8 +81,8 @@ def run_admin(args):
             name, removed = admin.unlock(settings, args.username)
             print(f"Sign-in lockout cleared for {name}." if removed else f"{name} had no recorded sign-in failures.")
         elif args.admin_command == "create-token":
-            print(admin.create_token(settings, args.name, args.scope, args.project))
-            print("Store this token now. It is not shown again.", file=sys.stderr)
+            admin.create_token(settings, args.name, args.scope, args.project, output_file=args.output_file)
+            print("Token written to the requested file.", file=sys.stderr)
         else:
             rows = admin.list_tokens(settings, args.project)
             print(f"{'ID':>4}  {'NAME':<24} {'PREFIX':<13} {'SCOPES':<26} {'PROJECT':<20} LAST USED")
@@ -132,8 +132,9 @@ def add_cli(subparsers):
     set_password.add_argument("--password-stdin", action="store_true", help="read the password from standard input")
     unlock = actions.add_parser("unlock", help="clear a user's failed sign-in counter and lockout")
     unlock.add_argument("username")
-    create_token = actions.add_parser("create-token", help="create an API token and print it once")
+    create_token = actions.add_parser("create-token", help="create an API token and write it to a new file")
     create_token.add_argument("name")
+    create_token.add_argument("--output-file", type=Path, required=True, help="new file in a private directory")
     create_token.add_argument("--scope", action="append", required=True, choices=("scan:upload", "worker", "read"))
     create_token.add_argument("--project", metavar="KEY", help="bind the token to one project")
     list_tokens = actions.add_parser("list-tokens", help="list API tokens without their secrets")

@@ -4,7 +4,7 @@ import sys
 from pathlib import Path
 
 from . import engines, pipeline, runner
-from .evidence import INVALID, LEVELS, load_json
+from .evidence import INVALID, LEVELS, array, load_json, mapping, validate_saved_flow
 from .policy import exit_status, reevaluate
 from .reports import atomic_write
 from .sbom import SBOM_FORMATS, SbomError, generate
@@ -40,6 +40,9 @@ def load_report(path):
     report = load_json(path, REPORT_LIMIT)
     if not isinstance(report, dict) or report.get("schema_version") != 3:
         raise ValueError("expected a schema 3 CRAB report")
+    for finding in array(report["findings"]):
+        if "data_flow" in mapping(finding):
+            validate_saved_flow(finding["data_flow"])
     return report
 
 

@@ -121,13 +121,15 @@ class ExecuteTests(Folder):
             required = pipeline.execute(ScanOptions(DEMO, engines="all"))
         self.assertEqual(auto.exit_code, 1)
         imports = {i["producer"]: i for i in auto.report["imports"]}
-        self.assertEqual((imports["bandit"]["status"], imports["bandit"]["reason"]), ("skipped", "not_installed"))
-        self.assertEqual(imports["bandit"]["origin"], "engine")
+        for producer in ("bandit", "opengrep"):
+            entry = imports[producer]
+            self.assertEqual((entry["origin"], entry["status"], entry["reason"]),
+                             ("engine", "skipped", "not_installed"), producer)
         self.assertEqual((imports["shellcheck"]["status"], imports["shellcheck"]["reason"]),
                          ("skipped", "not_applicable"))
         self.assertEqual(required.exit_code, 2)
         failed = {i["producer"] for i in required.report["imports"] if i["status"] == "failed"}
-        self.assertEqual(failed, {"bandit", "gitleaks", "checkov"})
+        self.assertEqual(failed, {"opengrep", "bandit", "gitleaks", "checkov"})
 
     def test_sbom_without_syft_is_an_error(self):
         empty = self.base / "empty"
