@@ -24,8 +24,7 @@ SPA_POLICY = ("default-src 'self'; img-src 'self' data:; style-src 'self' 'unsaf
 
 
 def bootstrap_admin(sessions, settings, stream=None):
-    """Create the first administrator when the user table is empty. A generated password is
-    printed once to stderr; it is never stored in clear text."""
+    """Create the first administrator without writing credentials to the startup log."""
     with sessions() as db:
         if db.scalar(select(func.count()).select_from(User)):
             return None
@@ -48,7 +47,7 @@ def bootstrap_admin(sessions, settings, stream=None):
     if generated:
         print(f"CRAB created the administrator account '{username}'. "
               "An initial password was generated and is not displayed. "
-              "Please set or reset the admin password through a secure channel.",
+              f"Run 'crab-risk-scan admin set-password {username}' against this database to sign in.",
               file=stream or sys.stderr, flush=True)
     return username
 
