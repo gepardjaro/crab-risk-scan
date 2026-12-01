@@ -38,14 +38,17 @@ def register(app, static_dir):
         if (path == "api" or path.startswith(("api/", "/")) or "\\" in path or ":" in path
                 or "\x00" in path or any(part == ".." or windows_reserved(part) for part in path.split("/"))):
             raise ApiError(404, "Not Found")
-        index = static_dir / "index.html"
+        root = static_dir.resolve()
+        index = root / "index.html"
         if not index.is_file():
             if path == "":
                 return HTMLResponse(PLACEHOLDER)
             raise ApiError(404, "Not Found")
-        root = static_dir.resolve()
         if path:
-            candidate = (static_dir / path).resolve()
+            rel = Path(path)
+            if rel.is_absolute() or ".." in rel.parts:
+                raise ApiError(404, "Not Found")
+            candidate = (root / rel).resolve()
             if candidate.is_relative_to(root) and candidate.is_file():
                 headers = IMMUTABLE if path.startswith("assets/") else NO_CACHE
                 return FileResponse(candidate, headers=headers)
