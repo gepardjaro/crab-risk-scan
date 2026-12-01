@@ -89,7 +89,7 @@ def verify_exports(api, job):
             "exports": ["markdown", "docx"]}
 
 
-def run_stack(backend, project, env, scan_root, report):
+def run_stack(backend, project, env, scan_root, report, image_ids=None):
     password = secrets.token_hex(20)
     env = dict(env, CRAB_SCAN_DIR=str(scan_root), CRAB_ADMIN_USERNAME="admin",
                CRAB_ADMIN_PASSWORD=secrets.token_hex(20), POSTGRES_PASSWORD=password,
@@ -117,6 +117,16 @@ def run_stack(backend, project, env, scan_root, report):
                     "options": {"engines": "none", "sbom": True}}
         job = api.request("/projects/smoke/jobs", job_body)
         compose("up", "-d", "--no-deps", "--no-build", "--pull", "never", "worker")
+        if image_ids:
+            # Compare the containers, not just the requested Compose configuration.
+            actual = {}
+            for service, role in (("api", "server"), ("worker", "scanner")):
+                container = compose("ps", "-q", service, capture=True)
+                ref, image_id = subprocess.check_output(
+                    ["docker", "inspect", "-f", "{{.Config.Image}} {{.Image}}", container], text=True).split()
+                if ref != env[f"SMOKE_{role.upper()}_IMAGE"] or image_id not in image_ids[role]:
+                    raise AssertionError(f"{service} started with unexpected image: {ref} ({image_id})")
+                actual[service] = {"ref": ref, "image_id": image_id}
         deadline = time.monotonic() + 240
         while time.monotonic() < deadline:
             job = api.request(f"/jobs/{job['id']}")
@@ -128,6 +138,8 @@ def run_stack(backend, project, env, scan_root, report):
             raise AssertionError(f"{backend} job {job['id']}: {job['status']} after "
                                  f"{job['attempts']} attempt(s), error={job.get('error')}")
         result = verify_exports(api, job)
+        if image_ids:
+            result["running_images"] = actual
         if backend == "sqlite":
             query = ("import sqlite3; db=sqlite3.connect('file:/var/lib/crab/crab.db?mode=ro', uri=True); "
                      "print(db.execute('SELECT count(*) FROM scans WHERE job_id=?', "

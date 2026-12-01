@@ -122,6 +122,9 @@ class ImagePinningTests(unittest.TestCase):
         files = sorted((ROOT / ".github" / "workflows").glob("*.yml")) + [TEMPLATES[1]]
         for path in files:
             for reference in re.findall(r"uses: (\S+)", read(path)):
+                if re.fullmatch(r"\./\.github/workflows/[\w-]+\.yml", reference):
+                    self.assertTrue((ROOT / reference).is_file(), reference)
+                    continue
                 self.assertRegex(reference, r"@[0-9a-f]{40}$", f"{path.name}: {reference}")
 
 
@@ -419,14 +422,15 @@ class IgnoreFileTests(unittest.TestCase):
 class ReleaseWorkflowTests(unittest.TestCase):
     def test_images_and_build_jobs_are_gated(self):
         text = read(ROOT / ".github" / "workflows" / "release.yml")
-        images = job_section(text, "images")
-        self.assertRegex(images, r"\n    environment:\n      name: release\n")
-        for job in ("images", "build"):
+        build = job_section(text, "build")
+        self.assertIn('git merge-base --is-ancestor "$GITHUB_SHA" origin/main', build)
+        controls = job_section(text, "controls")
+        self.assertIn("github.event_name == 'push' && github.ref_type == 'tag'", controls)
+        for job, environment in (("images", "release"), ("pypi", "pypi")):
             section = job_section(text, job)
-            self.assertIn("fetch-depth: 0", section, job)
-            self.assertIn('git merge-base --is-ancestor "$GITHUB_SHA" origin/main', section, job)
-        pypi = job_section(text, "pypi")
-        self.assertRegex(pypi, r"\n    environment:\n      name: pypi\n")
+            self.assertIn(f"\n    environment:\n      name: {environment}\n", section)
+            needs = re.search(r"^    needs: \[(.+)\]$", section, re.MULTILINE)
+            self.assertTrue({"build", "suite", "deployment", "controls"} <= set(needs[1].split(", ")), job)
 
 
 class RequirementTests(unittest.TestCase):

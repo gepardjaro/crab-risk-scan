@@ -1,6 +1,6 @@
 # CRAB roadmap
 
-CRAB is an offline-first, modular security scanning platform: one scanning engine, three execution modes and several report formats. The CLI, the CI runner and the self-hosted WebUI all drive the same core. The core never depends on the WebUI, an external API or a database server. Version 0.3.0 implements phases 1 to 4. The [gap analysis](gap-analysis.md#7-status-in-030) lists what remains open.
+The CLI, CI runner and self-hosted WebUI use one scanning core. The core never depends on the WebUI, an external API or a database server. Phases 1–4 describe the implementation and its acceptance targets, not a published release. **0.3.0 is a candidate on hold**: see the [release decision and evidence](release-0.3.0.md) and [measured coverage](gap-analysis.md#7-status-in-030).
 
 ```mermaid
 flowchart TD
@@ -20,12 +20,12 @@ flowchart TD
 |---|---|---|
 | Command name | `crab-risk-scan` with subcommands `scan`, `ci`, `serve`, `worker` | Bare `crab` and "Crab-Runner" already identify other projects |
 | Python | 3.11 or newer | Python 3.10 reached end of life in October 2026. Current FastAPI and SQLAlchemy releases require 3.11. |
-| Core dependencies | Standard library only, with `argparse` for the CLI | Offline and air-gapped installation stays a single wheel |
+| Core dependencies | Standard library only, with `argparse` for the CLI | The core CLI can be installed from one wheel. Optional parsers, engines and their data require separate staging. |
 | Optional extras | `docx`, `server`, `postgres`, `pinch` | Each interface pulls its own dependencies |
 | Policy and exception files | JSON, versioned | Matches the run manifest and keeps one input convention |
 | Server | FastAPI with SQLAlchemy. SQLite by default, PostgreSQL optional. React and TypeScript UI built with Vite. | Matches the planned stack. One process for small installations. |
 | Workers | The stock scanner image runs `crab-risk-scan worker`, which calls the CLI in a subprocess | The scan path is identical in every mode. Workers need no server dependencies. |
-| Offline operation | Engines run with offline flags by default. `crab-risk-scan db update` is the only networked preparation step. | Air-gapped scans with locally updated vulnerability databases |
+| Offline operation | Stage both `engines install` (version- and hash-pinned tools) and `db update` (rolling Trivy and OSV data) with network access. | Transfer the prepared runtime and cache outside the target; select the cache via `CRAB_CACHE_DIR` or `--cache-dir`. Offline flags do not replace network isolation. |
 | Isolation | Restricted environment, private working directory, timeouts and POSIX resource limits. Containers add `--network none` or an internal network. | Third-party engines parse untrusted repositories |
 
 ## Module layout
@@ -47,22 +47,22 @@ flowchart TD
 
 | Deliverable | Acceptance |
 |---|---|
-| Report schema 3 | Every finding carries category, kind, CWE, CVSS, fixed version and risk type when a producer supplies them. A JSON Schema validates real output. |
-| Line-independent fingerprints | Inserting a line above a finding keeps its fingerprint and its exception |
-| Engine orchestration | `scan` runs installed, applicable engines with offline flags and records complete, partial, failed or skipped status for each |
+| Report schema 3 | Findings carry category and kind. Adapters retain supported evidence such as CWE, CVSS and applicable fixed versions. A JSON Schema validates report structure. |
+| Line-independent fingerprints | Unrelated line shifts preserve source fingerprints. Carrying a credential exception forward also requires exact source evidence and the project key. |
+| Engine orchestration | `auto` skips missing engines. `all` or named engines fail if applicable but missing. Missing required offline data or truncated engine discovery gives incomplete coverage (exit 2). |
 | Generic SARIF import | SARIF 2.1.0 from any producer becomes normalized findings |
-| Policy v1 and exceptions v2 | Gates for severity, secrets, malicious packages, KEV, EPSS, licenses, counts and new findings. Exceptions carry status, expiry and ticket. Stale and expired entries are reported. |
+| Policy v1 and exceptions v2 | Gates include unsuppressed `kind: review` by default (`include_review: true`); opting out leaves those findings visible. Exceptions carry status, optional expiry and ticket. Stale and expired entries are reported. |
 | Prioritization | Offline EPSS and KEV files enrich findings and drive gates |
 | Reports | JSON, SARIF with rule metadata, Markdown, standalone HTML, CSV, DOCX, GitLab Code Quality and CycloneDX VEX |
 | SBOM | CycloneDX and SPDX inventories from one Syft run, license policy findings |
-| Offline databases | `db update` prepares Trivy and OSV databases. Scans make no network requests. |
+| Offline databases | A prepared cache supports Trivy and OSV-Scanner under `--network none`; [PR deployment evidence](release-0.3.0.md#evidence) is not proof of a published image. |
 
 ## Phase 2: container and CI runner
 
 | Deliverable | Acceptance |
 |---|---|
 | Runner | `crab-risk-scan ci` detects GitHub Actions, GitLab CI, Azure Pipelines and Jenkins, writes an artifact folder, a job summary and annotations, and exits with the policy result |
-| Baseline comparison | `--new-since` marks new and fixed findings and can gate on new findings only |
+| Baseline comparison | `--new-since` distinguishes new, unchanged, fixed and unverified findings. A missing result is not a verified fix without comparable coverage. |
 | Scanner image | Pinned engines installed with checksum verification, non-root user, offline by default |
 | CI templates | GitHub Action, GitLab template with separate scan and gate jobs, Azure DevOps steps, Jenkinsfile, pre-commit hook |
 | Connected mode | The runner uploads the report and SBOM to a CRAB server when given a URL and token |
@@ -74,8 +74,8 @@ flowchart TD
 | Deployment | `docker compose up -d` starts the API with the WebUI, one or more workers and optional PostgreSQL |
 | Projects and history | Projects, scan history, upload from runners and scan jobs |
 | Findings | Filtering, triage into exceptions and export of the exceptions file for CI |
-| Comparison | New, fixed and unchanged findings between two scans |
-| Reports | Every report format downloadable per scan |
+| Comparison | New, unchanged, fixed and unverified findings between two scans |
+| Reports | Server downloads render stored scan results; DOCX needs the optional renderer. An SBOM is downloadable only if stored with that scan. |
 
 ## Phase 4: advanced reporting and centralized runners
 

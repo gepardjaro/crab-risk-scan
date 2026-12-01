@@ -5,7 +5,7 @@
 ```sh
 crab-risk-scan engines install --dest /opt/crab/engines      # pinned engines, SHA-256 verified
 export CRAB_ENGINE_DIR=/opt/crab/engines/bin
-crab-risk-scan db update                                      # the only networked step
+crab-risk-scan db update                                      # connected staging, after installing Trivy
 crab-risk-scan scan "$TARGET" --sbom --output-dir results --policy policy.json --exceptions exceptions.json
 crab-risk-scan scan "$TARGET" --engines none --bandit bandit.json --sarif codeql.sarif   # imports only
 ```
@@ -55,7 +55,7 @@ Every engine run uses these controls:
 | Input and output | stdin is closed. stderr is discarded because diagnostics can quote source. Reports are written to the private directory. |
 | Limits | `--engine-timeout` (default 900 seconds) is one deadline for all of an engine's commands, including ShellCheck batches. Expiry kills the process tree. On POSIX, CPU time, core dumps (0) and file size (4 GiB) are also limited. |
 
-`crab-risk-scan engines` lists each engine with its pinned version, resolved path, detected version and status (`ok`, `version_mismatch`, `not_installed`). `--json` prints the same records.
+`crab-risk-scan engines` lists each engine with its pinned version, resolved path, detected version and status (`ok`, `version_mismatch`, `not_installed`). `--json` prints the same records. Check the detected versions on the offline host: a successful version probe during `scan` does not enforce the lock against other executables discovered on `PATH`.
 
 ## Installing engines
 
@@ -69,7 +69,7 @@ Every engine run uses these controls:
 
 Platforms: `linux-x86_64`, `linux-aarch64`, `darwin-x86_64`, `darwin-arm64`, `windows-x86_64`. Digests come from the GitHub release asset `digest` metadata. The PSScriptAnalyzer nupkg has no GitHub digest. Its SHA-256 was recorded after the file matched the PowerShell Gallery SHA-512 package hash.
 
-Pip engine requirement files pin every transitive dependency with SHA-256 hashes for all published wheels, so one file serves every platform and Python 3.11 or newer. To update an engine, change its `version` and `package` in the lock file, then regenerate its file from a one-line input holding the package pin:
+Pip engine requirement files select exact wheel versions and allowed SHA-256 hashes. Hash validation does not check whether the wheels' dependency declarations agree: see the [0.3.0 Checkov release blocker](release-0.3.0.md#conditions-for-release). To update an engine, change its `version` and `package` in the lock file, then regenerate its file from a one-line input holding the package pin:
 
 ```sh
 uv pip compile --universal --generate-hashes --python-version 3.11 --only-binary :all: --no-header checkov.in \
@@ -78,14 +78,14 @@ uv pip compile --universal --generate-hashes --python-version 3.11 --only-binary
 
 ## Offline databases
 
-`crab-risk-scan db update [--cache-dir DIR] [DIRECTORY]` is the only networked step. The cache defaults to `CRAB_CACHE_DIR`, otherwise to the platform user cache folder (`%LOCALAPPDATA%\crab-risk-scan`, `~/Library/Caches/crab-risk-scan` or `$XDG_CACHE_HOME/crab-risk-scan`).
+Use a connected staging host for both engine installation and `crab-risk-scan db update [--cache-dir DIR] [DIRECTORY]`. Engine pins do not pin database contents: record hashes of the prepared database files with the release evidence. The cache defaults to `CRAB_CACHE_DIR`, otherwise to the platform user cache folder (`%LOCALAPPDATA%\crab-risk-scan`, `~/Library/Caches/crab-risk-scan` or `$XDG_CACHE_HOME/crab-risk-scan`).
 
 | Database | Location | Source |
 |---|---|---|
 | Trivy vulnerability and Java index | `CACHE/trivy/db`, `CACHE/trivy/java-db` | `trivy image --download-db-only` and `--download-java-db-only` |
 | OSV per ecosystem | `CACHE/osv/osv-scalibr/<ecosystem>/all.zip` | `https://osv-vulnerabilities.storage.googleapis.com/<ecosystem>/all.zip` |
 
-With DIRECTORY, OSV downloads only the ecosystems whose lockfiles are present. Without it, the defaults are npm, PyPI, crates.io, Go, Maven, NuGet, RubyGems, Packagist, Pub and Hex. Copy the cache folder to air-gapped hosts. An offline scan without the needed database records the engine as `failed` with reason `database_missing`. The cache must not be inside the scanned directory.
+With DIRECTORY, OSV downloads only the ecosystems whose lockfiles are detected. Without it, the defaults are npm, PyPI, crates.io, Go, Maven, NuGet, RubyGems, Packagist, Pub and Hex. Transfer the entire cache to trusted storage outside the checkout. Select it on the offline host with `--cache-dir DIR` or `CRAB_CACHE_DIR`; an empty mount over a prepared image cache hides its data. An installed applicable engine that lacks its required offline database is `failed` with reason `database_missing`, not skipped even in `auto`.
 
 ## Saved-report imports
 
@@ -128,7 +128,7 @@ A malformed or out-of-scope report produces an `invalid_report` error for that i
 | `--epss`, `--kev` | Offline EPSS CSV (optionally gzip) and CISA KEV JSON | Enrichment that drives the `epss` and `kev` gates |
 | `--new-since` | A previous schema-3 report | Marks new, unchanged, fixed and unverified findings |
 
-`--fail-on LEVEL|none` overrides the policy threshold. Without a policy file every unsuppressed finding fails. `crab-risk-scan gate REPORT.json [--policy ...]` re-evaluates a saved report and prints the policy result. Exit status is 2 when the report has errors, 1 when the policy fails and 0 otherwise.
+`--fail-on LEVEL|none` overrides only the severity threshold, not the independent gates. By default every unsuppressed finding (including `kind: review`) fails. Set `include_review` to `false` to keep review findings visible but exclude them from gates. `crab-risk-scan gate REPORT.json [--policy ...]` re-evaluates a saved report. Exit status is 2 when the report has errors, 1 when the policy fails and 0 otherwise.
 
 ## Outputs and SBOMs
 
@@ -136,7 +136,7 @@ A malformed or out-of-scope report produces an `invalid_report` error for that i
 
 ## Pinch parsers
 
-Install `python -m pip install '.[pinch]'` from the trusted scanner checkout. PostgreSQL parsing uses SQLFluff 3.4.2. For Mojo, pass the absolute path to a compiled trusted grammar with `--mojo-grammar`. CI builds commit `99fe918e69f087f910ef3b11eba31eb0d7e54edf` of HerringtonDarkholme/tree-sitter-mojo and uses py-tree-sitter 0.25.2. Keep the library outside the scanned snapshot. A missing parser, a missing grammar or unsupported syntax gives exit 2 for eligible files.
+Install `python -m pip install '.[pinch]'` from the trusted scanner checkout. PostgreSQL parsing uses SQLFluff 4.2.0. For Mojo, pass the absolute path to a compiled trusted grammar with `--mojo-grammar`. CI builds commit `99fe918e69f087f910ef3b11eba31eb0d7e54edf` of HerringtonDarkholme/tree-sitter-mojo and uses py-tree-sitter 0.25.2. Keep the library outside the scanned snapshot. A missing parser, a missing grammar or unsupported syntax gives exit 2 for eligible files.
 
 ```sh
 cc -O2 -fPIC -Isrc -c src/parser.c -o parser.o
@@ -149,7 +149,7 @@ c++ -shared parser.o scanner.o -o mojo.so
 | Risk | Detail |
 |---|---|
 | Inline suppressions | ShellCheck `# shellcheck disable=`, Checkov `checkov:skip=` comments and PowerShell `SuppressMessageAttribute` in the target still suppress results. None of these engines has a flag to ignore them. Bandit `# nosec`, Opengrep `nosemgrep` and `gitleaks:allow` are ignored. |
-| Ignore files in the target | Gitleaks reads `.gitleaksignore` from the scanned directory. It can drop findings by Gitleaks fingerprint. |
+| Ignore files in the target | The orchestrated Gitleaks run sets `--gitleaks-ignore-path` to its private working directory rather than the checkout. Saved-report coverage depends on how its producer was invoked. |
 | Directory-scoped configuration | Checkov 3.2.495 adds `DIR/.checkov.yaml` to its config search only when `--directory` appears as a separate argument. CRAB passes `--directory=DIR` instead. This relies on Checkov internals. Review this, and any new configuration discovery in other engines, before updating the lock file. |
 | Engine parsers | Engines parse untrusted files. Process isolation limits configuration, environment and time. It does not sandbox file system or network access. Use the container image with `--network none` for strong isolation. |
 | Pip engine supply chain | bandit and checkov install only the hash-locked wheels in their requirement files. A compromised release cannot change them, but the locked set must be reviewed when it is regenerated. |

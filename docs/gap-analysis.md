@@ -2,7 +2,7 @@
 
 Reviewed on 20 November 2026 against commit `372f4dd` (v0.2.0). The baseline is SonarQube Server 2026.5 Developer, Enterprise and Data Center, the Advanced Security add-on, and SonarQube Cloud Team and Enterprise. Sources: [editions matrix](https://docs.sonarsource.com/sonarqube-server/discovering/sonarqube-server-editions), [Server pricing](https://www.sonarsource.com/plans-and-pricing/sonarqube/), [Advanced Security](https://docs.sonarsource.com/sonarqube-server/advanced-security/introduction), [dependency risks](https://docs.sonarsource.com/sonarqube-server/advanced-security/reviewing-and-fixing-dependency-risks.md) and [Cloud plans](https://docs.sonarsource.com/sonarqube-cloud/administering-sonarcloud/managing-subscription/subscription-plans).
 
-At the reviewed commit, the local suite ran 21 tests on Windows with Python 3.14 and passed. The six tests that require real external scanners were skipped.
+Sections 1–6 are the historical 0.2.0 assessment, not current behavior. At that commit 21 tests ran on Windows with Python 3.14; six tests requiring external scanners were skipped. For the 0.3.0 candidate, see [current coverage](#7-status-in-030) and the [release decision](release-0.3.0.md).
 
 ## 1. Planned features that are still missing
 
@@ -137,24 +137,18 @@ The findings were checked against the repository source, local CLI probes and th
 
 ## 7. Status in 0.3.0
 
-Version 0.3.0 implements the four phases of the [roadmap](roadmap.md). Every defect in section 2 has a regression test.
+The [0.3.0 decision record](release-0.3.0.md) separates merged fixes and passing tests from release qualification. The following coverage applies to the inputs and producers exercised; a green scan does not establish that an entire language, framework or repository is safe.
 
-| Gap | Status in 0.3.0 |
+| Area | Measured behavior and limits |
 |---|---|
-| Line-dependent fingerprints, exceptions lifecycle | Closed: content-based fingerprints, exceptions v2 with status, VEX justification, expiry, ticket, stale and expired reporting |
-| Secret severity, malicious packages, dropped CVSS, CWE and fixed versions | Closed |
-| EPSS and KEV prioritization, license policy, direct dependencies | Closed: offline EPSS and KEV files, `CRAB-LIC-001` findings from SBOM licenses, `direct` from the dependency graph |
-| Thin SARIF, GitHub and GitLab ingestion, GitLab Code Quality | Closed: rule metadata, `security-severity`, CWE tags, provenance, synthetic locations for image findings, Code Quality JSON |
-| Generic SARIF import | Closed |
-| Custom quality gates, profiles, new-code gating | Closed: policy v1 with gates, rule disabling, severity overrides and `--new-since` |
-| Review signals versus vulnerabilities | Closed: `kind: review` with the `include_review` policy switch |
-| Turnkey engines, offline databases | Closed: `engines install` with SHA-256 verification, `db update`, orchestrated offline scans, scanner image |
-| PR decoration and CI integration | Closed: `ci` runner with GitHub, GitLab, Azure Pipelines and Jenkins support and templates |
-| VEX, SPDX | Closed |
-| Portfolios, dashboards, history | Closed by the self-hosted server: projects, scan history, comparison, organization and project dashboards |
-| PDF and regulatory reports | Partly closed: DOCX technical and executive reports with custom templates. No OWASP, PCI or CRA compliance mapping yet. |
-| JSON Schemas, single-sourced version, Windows and macOS CI, roadmap | Closed. PyPI publishing needs a trusted publisher on PyPI before the first tag. |
-| Opengrep taint packs, reachability, monorepo subprojects, MCP server, signed report attestations | Open, listed under "Later" in the roadmap |
-| Planned language and rule items in section 1 | Open. The orchestrated Checkov run now selects Terraform, Kubernetes, Helm, CloudFormation, ARM, Bicep, Dockerfile and GitHub Actions by file type, but only Terraform has a live fixture. |
+| Source and IaC | Live fixtures cover Opengrep's JS, TS/TSX and Rust rules, Bandit and ShellCheck, Terraform findings from Checkov, PSScriptAnalyzer and redacted Gitleaks results. Checkov also selects Kubernetes, CloudFormation, ARM, Bicep, Dockerfile and GitHub Actions by file type. Selection is not a live fixture for each framework; Helm rendering requires `--online`. |
+| Parsers and rules | The live parser gate covers matching, clean and malformed PostgreSQL and Mojo inputs with the pinned optional parsers. Pattern matches are not cross-file taint or reachability analysis. Section 1's broader language rules, identity catalogers and framework fixtures are not implied by these tests. |
+| Policy | Schema-3 findings distinguish review signals from vulnerabilities. **`include_review` defaults to `true`: unsuppressed review findings gate.** Set it to `false` to report them without gating. The default severity threshold (`unknown`) includes every severity; `--fail-on none` disables only the severity threshold, not the independent gates or incomplete-coverage exit 2. |
+| Comparison and exceptions | Content-based fingerprints survive unrelated line shifts. Expired exceptions stop suppressing; unmatched ones are stale. A credential needs keyed, unchanged source evidence for exception carryover. Missing results without comparable target and producer coverage are `unverified`, not `fixed`. |
+| Dependencies and inventory | Live Trivy and OSV-Scanner fixtures use prepared databases. Adapters keep supported CVSS, CWE, fixed release, secret severity and malicious-package data; OSV upgrade advice requires a matching SemVer interval. Syft emits CycloneDX and SPDX. Canonical package URLs join findings to components; a direct-dependency flag is **not** a dependency-chain or reachability proof. Offline EPSS/KEV and license policy are supported. |
+| Offline installation | Both `engines install` and `db update` need connected staging. Binaries/modules and pip wheels have pinned hashes; databases need a separately recorded snapshot. Transfer the full cache and runtime, use `--cache-dir` or `CRAB_CACHE_DIR`, and check `imports`: `auto` can skip an absent engine without failing. A missing required database for an installed applicable engine gives exit 2. [Preparation instructions](integrations.md#offline-databases). |
+| Reporting and operations | The upstream Test run exercises schema-3 JSON, SARIF, Code Quality, VEX and document renderers, the installed wheel and WebUI. CI templates and server dashboards are implemented; synthetic tests do not attest a production GitLab/GitHub ingestion or a published package. |
+
+Still open: the [later roadmap](roadmap.md#later), including taint packs, reachability, monorepo subprojects, signed report attestations and OWASP/PCI/CRA mappings. No PDF or regulatory qualification is claimed. Release qualification, dependency compatibility, registry publication and post-publication offline checks are tracked separately in [issue #10](https://github.com/jarhu/crab-risk-scan/issues/10).
 
 [Language coverage](coverage.md) · [Architecture](architecture.md) · [Integrations](integrations.md)
