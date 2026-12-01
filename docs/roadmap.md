@@ -109,6 +109,11 @@ For stable credential exceptions, configure `CRAB_CREDENTIAL_KEY` in the trusted
 
 Schema-3 comparisons may include `unverified` for missing findings whose producer or scan target lacks comparable coverage. Older reports can omit this field.
 
+Scans now include an optional schema-3 `container_coverage` field and can exit 2 for unresolved container
+configuration. Historical reports remain readable. Update strict report validators and the receiving CRAB
+server before uploading reports from the new scanner. Install the `compose` extra on standalone scanners
+that evaluate Compose YAML; the scanner image includes it.
+
 ## Later
 
 These items from the gap analysis follow the four phases: Opengrep taint rule packs, reachability, monorepo subprojects, an MCP server, signed report attestations and compliance mappings for OWASP, PCI DSS and the EU Cyber Resilience Act.

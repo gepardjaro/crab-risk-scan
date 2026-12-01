@@ -18,6 +18,7 @@ from unittest import mock
 
 from crab_risk_scan import engines
 from crab_risk_scan.pipeline import ScanOptions
+from crab_risk_scan import rules
 
 
 def context(engine, target, work, **overrides):
@@ -233,6 +234,28 @@ class ClassificationTests(unittest.TestCase):
 
 
 class DiscoveryTests(Folder):
+    def test_native_and_checkov_discover_each_dockerfile_name(self):
+        for name, expected in (("Dockerfile", True), ("Dockerfile.prod", True), ("build.Dockerfile", True),
+                               ("DockerfileBackup", False), ("Dockerfile.dockerignore", False)):
+            with self.subTest(name=name):
+                path = self.target / name
+                path.touch()
+                self.assertEqual(rules.is_dockerfile(path), expected)
+                self.assertEqual("dockerfile" in engines.checkov_frameworks(engines.inventory(self.target)), expected)
+                path.unlink()
+
+    def test_native_final_user_evidence(self):
+        for commands, outcome in (("USER root", "root"), ("USER 0:1000", "root"), ("USER 00", "root"),
+                                  ("USER root\nUSER 1000:0", "clean"), ("USER root\nFROM base:2", "unknown"),
+                                  ("USER root\nFROM base:2\nUSER app", "clean"),
+                                  ("USER root\nUSER ${RUNTIME_USER}", "unknown"),
+                                  ("RUN echo \\\n USER root", "unknown"),
+                                  ("RUN <<EOF\nUSER root\nEOF", "unknown")):
+            with self.subTest(commands=commands):
+                hits, reasons = rules.inspect_dockerfile("FROM base:1\n" + commands)
+                self.assertEqual([(h.rule, h.line) for h in hits], [("CRAB-CTR-001", 2)] if outcome == "root" else [])
+                self.assertEqual(reasons, ["dockerfile_user_unknown"] if outcome == "unknown" else [])
+
     def test_truncated_inventory_fails_the_scan_and_gate(self):
         from crab_risk_scan.pipeline import execute
         from crab_risk_scan.policy import exit_status, reevaluate

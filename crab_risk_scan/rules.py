@@ -27,22 +27,44 @@ def python_tls(source):
                       node.col_offset, node.end_col_offset, node.end_lineno)
 
 
-def docker_user(source):
-    last_user = None
-    for line, instruction in enumerate(source.splitlines(), 1):
-        if re.match(r"^\s*FROM\s", instruction, re.I):
-            last_user = None
-        match = re.fullmatch(r"\s*USER\s+([^\s]+)\s*", instruction, re.I)
-        if match:
-            last_user = (line, match[1].split(":")[0])
-    if last_user and last_user[1] in {"root", "0"}:
-        yield Hit("CRAB-CTR-001", last_user[0], "medium",
-                  "Final stage explicitly selects root. Review whether a non-root USER is sufficient.")
+def is_dockerfile(path):
+    name = path.name
+    return (name == "Dockerfile" or name.startswith("Dockerfile.") or name.endswith(".Dockerfile")) and not (
+        name.endswith((".dockerignore", ".Dockerignore")))
 
 
-def detector(path):
-    if path.suffix == ".py":
-        return python_tls
-    if path.name == "Dockerfile" or path.name.startswith("Dockerfile."):
-        return docker_user
-    return None
+def inspect_dockerfile(source):
+    """Assess explicit final-stage USER only. Never resolve a base image or a build argument."""
+    user = None
+    escape = "\\"
+    continued = False
+    stage = False
+    for line, raw in enumerate(source.splitlines(), 1):
+        instruction = raw.strip()
+        if not instruction or instruction.startswith("#"):
+            if not stage and re.fullmatch(r"#\s*escape\s*=\s*`", instruction, re.I):
+                escape = "`"
+            continue
+        was_continued, continued = continued, instruction.endswith(escape)
+        if "<<" in instruction:
+            # A heredoc body can contain text that looks like top-level FROM/USER.
+            return [], ["dockerfile_user_unknown"]
+        if was_continued:
+            continue
+        parts = instruction.split(None, 1)
+        keyword = parts[0].upper()
+        if keyword == "FROM":
+            stage = True
+            user = None
+        elif keyword == "USER" and stage:
+            user = None
+            if not continued and len(parts) == 2:
+                identity = parts[1].partition(":")[0]
+                if re.fullmatch(r"[A-Za-z0-9_.-]+(?::[A-Za-z0-9_.-]+)?", parts[1]):
+                    user = line, identity
+    if user is None:
+        return [], ["dockerfile_user_unknown"]
+    if user[1] == "root" or re.fullmatch("0+", user[1]):
+        return [Hit("CRAB-CTR-001", user[0], "medium",
+                    "Final stage explicitly selects root. Review whether a non-root USER is sufficient.")], []
+    return [], []

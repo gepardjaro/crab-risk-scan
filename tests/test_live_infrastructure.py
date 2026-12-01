@@ -17,6 +17,42 @@ TOKEN = "ghp_" + "SYNTHETICCANARY0001" + "k7Qz2RmX9vLb4TfNw"  # synthetic, 36 ch
 
 @unittest.skipUnless(os.getenv("CRAB_ENGINE_DIR"), "requires engines installed with `engines install`")
 class InfrastructureTests(unittest.TestCase):
+    def test_dockerfile_user_evidence(self):
+        base = "FROM busybox:1.36\n"
+        health = 'HEALTHCHECK CMD ["true"]\n'
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp)
+            (target / "build files").mkdir()
+            for name, text in {
+                "Dockerfile": base + "USER root\n" + health,
+                "Dockerfile.numeric": base + "USER 0\n" + health,
+                "group.Dockerfile": base + "USER root:root\n" + health,
+                "inherited.Dockerfile": base + health,
+                "build files/service.Dockerfile": "FROM busybox:latest\nUSER app\nEXPOSE 22\n",
+                "Dockerfile.corrected": base + "USER root\n" + base + "USER 1000\n" + health,
+            }.items():
+                (target / name).write_text(text)
+            report = engine_run(self, target, "checkov", 2)  # inherited runtime user is unknown
+            self.assertEqual(report["imports"][0]["producer_version"], "3.2.495")
+            hits = report["findings"]
+            self.assertEqual({(h["path"], h["line"]) for h in hits if h["rule"] == "CRAB-CTR-001"},
+                             {("Dockerfile", 2), ("Dockerfile.numeric", 2), ("group.Dockerfile", 2)})
+            self.assertEqual({(h["path"], h["line"]) for h in hits if h["rule"] == "CKV_DOCKER_8"},
+                             {("Dockerfile", 2)})
+            self.assertEqual({h["path"] for h in hits if h["rule"] == "CKV_DOCKER_3"}, {"inherited.Dockerfile"})
+            nested = [h for h in hits if h["path"] == "build files/service.Dockerfile"]
+            self.assertEqual({(h["rule"], h["resource"]) for h in nested}, {
+                ("CKV_DOCKER_7", "/build files/service.Dockerfile.FROM"),
+                ("CKV_DOCKER_2", "/build files/service.Dockerfile."),
+                ("CKV_DOCKER_1", "/build files/service.Dockerfile.EXPOSE")})
+            self.assertNotIn("Dockerfile.corrected", {h["path"] for h in hits})
+            overlapping = [h for h in hits if h["path"] == "Dockerfile" and h["rule"] in {
+                "CRAB-CTR-001", "CKV_DOCKER_8"}]
+            self.assertEqual({(h["producer"], h["rule"]) for h in overlapping},
+                             {("crab", "CRAB-CTR-001"), ("checkov", "CKV_DOCKER_8")})
+            singletons = {g["observations"][0] for g in report["groups"] if len(g["observations"]) == 1}
+            self.assertTrue(all(h["fingerprint"] in singletons for h in overlapping))
+
     def test_terraform_powershell_and_redacted_secret(self):
         with tempfile.TemporaryDirectory() as tmp:
             target = Path(tmp) / "src"

@@ -14,6 +14,16 @@ Each row describes evidence CRAB can collect. A positive result identifies a rev
 | Bash | ShellCheck JSON imports SC2046, SC2068, SC2086 and SC2294. | Selected argument-splitting and evaluation diagnostics. ShellCheck selects the dialect and handles quoting and here-documents. Report producer failures via the run manifest. |
 | PowerShell | Imports projected PSScriptAnalyzer diagnostic extents. The supplied exporter selects the built-in plaintext-password rule. | Dynamic execution and remoting need additional rules. Review the exported rule selection when changing the ruleset. |
 | Terraform | Checkov imports retain the check ID, framework, logical resource and line range. The live fixture compares open SSH ingress with a restricted CIDR. | Precision depends on Checkov's evaluations and available module/variable data. Unresolved deployment inputs do not imply deployed exposure. |
+| Dockerfile | Final explicit `USER` in `Dockerfile`, `Dockerfile.*` and `*.Dockerfile`; pinned Checkov findings retain their upstream IDs. | A missing or unresolved final user is unknown, not evidence of root. |
+| Compose | Service-scoped privileged mode, socket mounts, host namespaces and explicit capability additions. | Requires the `compose` extra. Checks declarations, not the result of interpolation or merging deployment files. |
+| OCI image configuration | `--image-archive FILE` reads a local single-image OCI tar, verifies its manifest and configuration digests and checks the Linux runtime user. | No daemon, registry, layer extraction, package scan or deployment overrides. Unsupported cases are incomplete, not passes. |
+
+`container_coverage` records the native Dockerfile, Compose and image configuration scopes separately
+in JSON. `complete` with zero findings means evaluated; `skipped` means no applicable file or no archive
+supplied; `partial` records why the scope could not be fully evaluated and sets exit 2 even when another
+scope found a risk. Counts precede policy filtering. Checkov and Trivy keep their separate `imports` entries.
+See the [rule catalog](detection-rules.md), [mixed scan/CI fixture](../tests/test_container_scan.py),
+[live Checkov regression](../tests/test_live_infrastructure.py) and [network-isolated harness](../tests/deployment/smoke.py).
 
 ## Cross-cutting coverage
 
