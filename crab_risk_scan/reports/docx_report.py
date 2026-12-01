@@ -27,13 +27,18 @@ DETAIL_LIMIT = 200
 EXECUTIVE_TOP = 10
 SUMMARY_TOP = 5
 
-_ILLEGAL_XML = re.compile("[\x00-\x08\x0b\x0c\x0e-\x1f\ud800-\udfff\ufffe\uffff]")
+# XML 1.0 excludes C0 controls except tab, LF and CR, plus surrogate code
+# points and the two final code points of the Basic Multilingual Plane.
+_XML_REPLACEMENTS = dict.fromkeys(
+    (*range(0x09), 0x0B, 0x0C, *range(0x0E, 0x20), *range(0xD800, 0xE000), 0xFFFE, 0xFFFF),
+    " ",
+)
 
 
 def clean(value):
     if value is None:
         return ""
-    return _ILLEGAL_XML.sub(" ", str(value))
+    return str(value).translate(_XML_REPLACEMENTS)
 
 
 def load_docx():

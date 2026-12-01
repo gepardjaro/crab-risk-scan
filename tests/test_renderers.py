@@ -298,6 +298,14 @@ class DocxTests(unittest.TestCase):
                 parts.extend(cell.text for cell in row.cells)
         return "\n".join(parts)
 
+    def test_docx_replaces_only_xml_forbidden_characters(self):
+        report = load()
+        valid = "Ω\ud7ff\ue000\ufffd\U00010000\U0010ffff"
+        forbidden = "\x00\x08\x0b\x0c\x0e\x1f\ud800\udfff\ufffe\uffff"
+        report["target"] = valid + forbidden + "\t\nend"
+        document = self.docx.Document(io.BytesIO(reports.render(report, "docx")))
+        self.assertEqual(document.core_properties.subject, valid + " " * len(forbidden) + "\t\nend")
+
     def test_builtin_templates_open(self):
         report = load()
         for template, heading in (("technical", "Detailed findings"), ("executive", "Key metrics")):
