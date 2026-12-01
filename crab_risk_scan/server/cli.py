@@ -81,8 +81,9 @@ def run_admin(args):
             name, removed = admin.unlock(settings, args.username)
             print(f"Sign-in lockout cleared for {name}." if removed else f"{name} had no recorded sign-in failures.")
         elif args.admin_command == "create-token":
-            print(admin.create_token(settings, args.name, args.scope, args.project))
-            print("Store this token now. It is not shown again.", file=sys.stderr)
+            admin.create_token(settings, args.name, args.scope, args.project)
+            print("Token created.", file=sys.stderr)
+            print("The token secret is not displayed to avoid clear-text exposure.", file=sys.stderr)
         else:
             rows = admin.list_tokens(settings, args.project)
             print(f"{'ID':>4}  {'NAME':<24} {'PREFIX':<13} {'SCOPES':<26} {'PROJECT':<20} LAST USED")
