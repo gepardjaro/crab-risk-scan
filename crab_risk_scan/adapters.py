@@ -4,8 +4,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from urllib.parse import unquote, urlsplit
 
-from .evidence import (CATEGORIES, LEVELS, array, cwe_id, cwe_list, fingerprint, http_uri, mapping, number,
-                       package_url, positive_integer, relative_path, token)
+from .evidence import (CATEGORIES, LEVELS, array, cwe_id, cwe_list, fingerprint, flow_path, http_uri, mapping,
+                       number, package_url, positive_integer, relative_path, token)
 
 SECRET_CWE = ["CWE-798"]
 # Gitleaks rule IDs rated critical: private keys and cloud or provider credentials.
@@ -97,6 +97,35 @@ def first_reference(metadata):
     return None
 
 
+def _opengrep_steps(nodes):
+    for node in array(nodes):
+        kind = mapping(node)["kind"]
+        children = array(node["children"])
+        # A returned source flows out to the call site; arguments flow into the callee.
+        if kind == "source_in_call":
+            yield from _opengrep_steps(children)
+        elif kind not in ("through_call", "sink_in_call"):
+            if children or kind not in ("source", "sink", "through", "parameter", "return"):
+                raise ValueError("unsupported trace step")
+        yield kind, mapping(node["location"])
+        if kind in ("sink_in_call", "through_call"):
+            yield from _opengrep_steps(children)
+
+
+def _opengrep_flow(trace, root):
+    flow = []
+    previous = None
+    for kind, location in _opengrep_steps(trace):
+        if (kind == "source") != (not flow) or previous == "sink":
+            raise ValueError("invalid trace endpoints")
+        flow.append({"path": flow_path(location["path"], root),
+                     "line": positive_integer(mapping(location["start"])["line"])})
+        previous = kind
+    if previous != "sink":
+        raise ValueError("missing trace sink")
+    return flow
+
+
 def opengrep(doc, root):
     result = ImportResult(version=token(doc["version"]), partial=bool(array(doc["errors"])))
     for row in array(doc["results"]):
@@ -115,6 +144,12 @@ def opengrep(doc, root):
             reference = first_reference(metadata)
             if reference:
                 hit["help_uri"] = reference
+        if "dataflow_trace" in row["extra"]:
+            try:
+                hit["data_flow"] = _opengrep_flow(row["extra"]["dataflow_trace"], root)
+            except (KeyError, ValueError, RecursionError):
+                # Keep the independent primary finding; never publish a truncated path.
+                result.partial = True
         result.findings.append(hit)
     return result
 

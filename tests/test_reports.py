@@ -84,6 +84,45 @@ class ReportTests(unittest.TestCase):
         self.assertEqual(data["target"], "demo")
         self.assertEqual(data["tool"]["name"], "crab-risk-scan")
 
+    def test_trace_survives_duplicate_import_without_changing_identity(self):
+        fixture = ROOT / "tests/fixtures/opengrep-flow"
+        capture = fixture / "native.json"
+        native = json.loads(capture.read_bytes())
+        del native["results"][0]["extra"]["dataflow_trace"]
+        with tempfile.TemporaryDirectory() as tmp:
+            legacy = save(tmp, "no-trace.json", native)
+            root = fixture / "target"
+            original, = self.scan(1, root, "--opengrep", legacy)["findings"]
+            for first, second in ((legacy, capture), (capture, legacy)):
+                with self.subTest(first=first.name):
+                    hit, = self.scan(1, root, "--opengrep", first, "--opengrep", second)["findings"]
+                    self.assertEqual(hit["fingerprint"], original["fingerprint"])
+                    self.assertEqual(hit["inputs"], [1, 2])
+                    self.assertEqual(hit["data_flow"][0], {"path": "handler.py", "line": 5})
+                    self.assertEqual(hit["data_flow"][-1], {"path": "database.py", "line": 7})
+
+    def test_schema_and_cli_reject_unsafe_flow_before_writing_outputs(self):
+        report = json.loads((ROOT / "tests/fixtures/report-v3.json").read_bytes())
+        source = {"path": "src/source.py", "line": 3}
+        sink = {"path": "sink.py", "line": 7}
+        bad_paths = ("/host/file.py", "C:/host/file.py", r"\\server\file.py", "a/../file.py",
+                     "./file.py", "a//file.py", "bad\ud800.py")
+        with tempfile.TemporaryDirectory() as tmp:
+            output, sarif = Path(tmp) / "output.json", Path(tmp) / "output.sarif"
+            for flow in ([source], [source, dict(sink, content="SYNTHETIC_CANARY")],
+                         [source, dict(sink, line=0)], *([source, dict(sink, path=p)] for p in bad_paths)):
+                with self.subTest(flow=flow):
+                    report["findings"][0]["data_flow"] = flow
+                    with self.assertRaises(jsonschema.ValidationError):
+                        validate(report)
+                    saved = save(tmp, "input.json", report)
+                    run = cli("report", saved, "--output", output, "--output", sarif)
+                    self.assertEqual(run.returncode, 2)
+                    self.assertNotIn("SYNTHETIC_CANARY", run.stderr)
+                    self.assertEqual(run.stdout, "")
+                    self.assertFalse(output.exists())
+                    self.assertFalse(sarif.exists())
+
     def test_invalid_and_clean_reports(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "report.json"

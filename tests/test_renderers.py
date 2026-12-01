@@ -149,6 +149,25 @@ class SarifTests(unittest.TestCase):
                          (True, 0.9731, 9.8, "1.0.1", True, "vulnerability"))
         self.assertEqual(cve["package"], "pkg:npm/widget@1.0.0")
 
+    def test_code_flow_preserves_order_repeated_steps_and_encoded_paths(self):
+        finding = by_rule(self.report, "G204")
+        finding["data_flow"] = [
+            {"path": "src/é #1%.go", "line": 31},
+            {"path": "lib/value.go", "line": 9},
+            {"path": "lib/value.go", "line": 9},
+            {"path": finding["path"], "line": finding["line"]},
+        ]
+        results = json.loads(reports.render(self.report, "sarif"))["runs"][0]["results"]
+        traced = next(result for result in results if result["ruleId"] == "gosec/G204")
+        expected = [("src/%C3%A9%20%231%25.go", 31), ("lib/value.go", 9),
+                    ("lib/value.go", 9), ("cmd/run.go", 27)]
+        locations = [{"location": {"physicalLocation": {"artifactLocation": {"uri": uri},
+                                                        "region": {"startLine": line}}}}
+                     for uri, line in expected]
+        self.assertEqual(traced.pop("codeFlows"), [{"threadFlows": [{"locations": locations}]}])
+        self.assertTrue(all("codeFlows" not in result for result in self.run["results"]))
+        self.assertEqual(results, self.run["results"])
+
     def test_image_findings_use_synthetic_locations(self):
         result = next(r for r in self.run["results"] if r["ruleId"] == "trivy/CVE-2099-0002")
         location = result["locations"][0]

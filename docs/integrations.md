@@ -108,6 +108,17 @@ Paths in imported reports are checked without touching the file system. An absol
 
 A malformed or out-of-scope report produces an `invalid_report` error for that input and keeps results from the others.
 
+To try a saved Opengrep 2.0.0 trace without installing the engine, import the captured two-file Python fixture:
+
+```sh
+crab-risk-scan scan tests/fixtures/opengrep-flow/target --engines none \
+  --opengrep tests/fixtures/opengrep-flow/native.json --output report.json --output report.sarif
+```
+
+The default policy exits 1 for the finding. Compare its JSON `data_flow` with its SARIF `codeFlows`; neither contains the native trace's source snippets.
+
+If a supplied trace is malformed, refers outside the checkout, or lacks a source or sink, CRAB keeps the primary finding without `data_flow` and marks the import partial (exit 2). A finding with no supplied trace is not an error.
+
 ## Run manifest
 
 `--run-manifest run.json` lists reports produced elsewhere (schema: [run-manifest-v1](../crab_risk_scan/schemas/run-manifest-v1.schema.json)). Files are relative to the manifest folder. Status is complete, partial or failed. A failed producer can be listed without a file. Inputs from the manifest have origin `manifest`.

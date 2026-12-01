@@ -152,6 +152,8 @@ def collect(local, *, root, inputs=(), run_manifest=None, revision=None, branch=
         kept = unique.setdefault(hit["fingerprint"], hit)
         if kept is not hit and "inputs" in hit:
             kept.setdefault("inputs", []).extend(hit["inputs"])
+            if "data_flow" not in kept and "data_flow" in hit:
+                kept["data_flow"] = hit["data_flow"]
             if "aliases" in hit:
                 kept["aliases"] = sorted(set(kept.get("aliases", []) + hit["aliases"]))
     observations = list(unique.values())
