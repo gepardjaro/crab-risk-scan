@@ -46,7 +46,9 @@ def bootstrap_admin(sessions, settings, stream=None):
             db.rollback()
             return None
     if generated:
-        print(f"CRAB created the administrator account '{username}'. Initial password (shown once): {password}",
+        print(f"CRAB created the administrator account '{username}'. "
+              "An initial password was generated and is not displayed. "
+              "Please set or reset the admin password through a secure channel.",
               file=stream or sys.stderr, flush=True)
     return username
 
