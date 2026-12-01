@@ -71,7 +71,7 @@ class OpengrepFlowTests(unittest.TestCase):
                 (intermediate, "kind", ["unknown", "sink", "source"]),
                 (trace[0], "children", [None, []]),
                 (location, "path", ["../PRIVATE", str(TARGET.parent.resolve() / "PRIVATE"),
-                                    r"\\PRIVATE\share", "PRIVATE\npath", "x" * 4097]),
+                                    r"\\PRIVATE\share", "PRIVATE\npath", "PRIVATE\ud800", "x" * 4097]),
                 (location["start"], "line", [0, -1, True, "1"])):
             original = obj[key]
             for value in values:

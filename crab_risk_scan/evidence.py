@@ -105,6 +105,24 @@ def relative_path(value, root=None):
     return path.as_posix()
 
 
+def flow_path(value, root=None):
+    """Normalize native paths; saved evidence (no root) must already be canonical."""
+    path = relative_path(value, root)
+    if len(path) > 4096 or (root is None and path != value) or re.search(r"[\ud800-\udfff]", path):
+        raise ValueError("invalid trace path")
+    return path
+
+
+def validate_saved_flow(flow):
+    if len(array(flow)) < 2:
+        raise ValueError("incomplete data flow")
+    for step in flow:
+        if mapping(step).keys() != {"path", "line"}:
+            raise ValueError("invalid data flow location")
+        flow_path(step["path"])
+        positive_integer(step["line"])
+
+
 def positive_integer(value):
     if type(value) is not int or value < 1:
         raise ValueError("invalid position")

@@ -97,6 +97,8 @@ Install the extra first: `pip install 'crab-risk-scan[docx]'`. Without it, DOCX 
 
 In CRAB JSON, `findings[].data_flow` starts at the source, follows the intermediate steps reported by the engine, and ends at the sink. Each step contains only a repository-relative `path` and a one-based `line`; repeated locations are kept. Findings without a trace omit the field. Existing schema-3 reports need no migration.
 
+When loading a saved report, `crab-risk-scan report` rejects malformed `data_flow` evidence before writing any output. It does not repair paths or forward extra fields such as source snippets.
+
 Findings without a checkout location are image-internal packages and inventory license findings. GitHub rejects the whole SARIF file when one result lacks a physical location ([codeql-action#1738](https://github.com/github/codeql-action/issues/1738)), and GitLab drops such results. CRAB therefore gives them a synthetic, repository-relative location:
 
 | Finding | `artifactLocation.uri` |

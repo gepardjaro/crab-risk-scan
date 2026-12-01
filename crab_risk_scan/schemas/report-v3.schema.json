@@ -42,7 +42,7 @@
         "path": {
           "type": "string", "minLength": 1, "maxLength": 4096,
           "description": "Repository-relative path with forward slashes and no dot segments.",
-          "not": {"pattern": "^/|/$|//|[\\\\:\\u0000-\\u001f]|(^|/)\\.{1,2}(/|$)"}
+          "not": {"pattern": "^/|/$|//|[\\\\:\\u0000-\\u001f\\ud800-\\udfff]|(^|/)\\.{1,2}(/|$)"}
         },
         "line": {"$ref": "#/$defs/position"}
       }

@@ -101,17 +101,27 @@ class ReportTests(unittest.TestCase):
                     self.assertEqual(hit["data_flow"][0], {"path": "handler.py", "line": 5})
                     self.assertEqual(hit["data_flow"][-1], {"path": "database.py", "line": 7})
 
-    def test_schema_rejects_unsafe_flow_evidence_in_saved_reports(self):
+    def test_schema_and_cli_reject_unsafe_flow_before_writing_outputs(self):
         report = json.loads((ROOT / "tests/fixtures/report-v3.json").read_bytes())
         source = {"path": "src/source.py", "line": 3}
         sink = {"path": "sink.py", "line": 7}
-        for flow in ([source], [source, dict(sink, content="snippet")], [source, dict(sink, line=0)],
-                     *([source, dict(sink, path=p)] for p in ("/host/file.py", "C:/host/file.py",
-                                                               r"\\server\file.py", "a/../file.py"))):
-            with self.subTest(flow=flow):
-                report["findings"][0]["data_flow"] = flow
-                with self.assertRaises(jsonschema.ValidationError):
-                    validate(report)
+        bad_paths = ("/host/file.py", "C:/host/file.py", r"\\server\file.py", "a/../file.py",
+                     "./file.py", "a//file.py", "bad\ud800.py")
+        with tempfile.TemporaryDirectory() as tmp:
+            output, sarif = Path(tmp) / "output.json", Path(tmp) / "output.sarif"
+            for flow in ([source], [source, dict(sink, content="SYNTHETIC_CANARY")],
+                         [source, dict(sink, line=0)], *([source, dict(sink, path=p)] for p in bad_paths)):
+                with self.subTest(flow=flow):
+                    report["findings"][0]["data_flow"] = flow
+                    with self.assertRaises(jsonschema.ValidationError):
+                        validate(report)
+                    saved = save(tmp, "input.json", report)
+                    run = cli("report", saved, "--output", output, "--output", sarif)
+                    self.assertEqual(run.returncode, 2)
+                    self.assertNotIn("SYNTHETIC_CANARY", run.stderr)
+                    self.assertEqual(run.stdout, "")
+                    self.assertFalse(output.exists())
+                    self.assertFalse(sarif.exists())
 
     def test_invalid_and_clean_reports(self):
         with tempfile.TemporaryDirectory() as tmp:

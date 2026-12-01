@@ -4,8 +4,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from urllib.parse import unquote, urlsplit
 
-from .evidence import (CATEGORIES, LEVELS, array, cwe_id, cwe_list, fingerprint, http_uri, mapping, number,
-                       package_url, positive_integer, relative_path, token)
+from .evidence import (CATEGORIES, LEVELS, array, cwe_id, cwe_list, fingerprint, flow_path, http_uri, mapping,
+                       number, package_url, positive_integer, relative_path, token)
 
 SECRET_CWE = ["CWE-798"]
 # Gitleaks rule IDs rated critical: private keys and cloud or provider credentials.
@@ -118,10 +118,8 @@ def _opengrep_flow(trace, root):
     for kind, location in _opengrep_steps(trace):
         if (kind == "source") != (not flow) or previous == "sink":
             raise ValueError("invalid trace endpoints")
-        path = relative_path(location["path"], root)
-        if len(path) > 4096:
-            raise ValueError("invalid trace path")
-        flow.append({"path": path, "line": positive_integer(mapping(location["start"])["line"])})
+        flow.append({"path": flow_path(location["path"], root),
+                     "line": positive_integer(mapping(location["start"])["line"])})
         previous = kind
     if previous != "sink":
         raise ValueError("missing trace sink")
