@@ -1,0 +1,13 @@
+{
+  "engine": "checkov",
+  "findings": [
+    {
+      "rule": "CKV_K8S_22",
+      "kind": "vulnerability",
+      "path": "pod.yaml",
+      "line": 1,
+      "framework": "kubernetes",
+      "resource": "Pod.fixture.filesystem-example"
+    }
+  ]
+}

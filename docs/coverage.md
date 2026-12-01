@@ -15,6 +15,20 @@ Each row describes evidence CRAB can collect. A positive result identifies a rev
 | PowerShell | Imports projected PSScriptAnalyzer diagnostic extents. The supplied exporter selects the built-in plaintext-password rule. | Dynamic execution and remoting need additional rules. Review the exported rule selection when changing the ruleset. |
 | Terraform | Checkov imports retain the check ID, framework, logical resource and line range. The live fixture compares open SSH ingress with a restricted CIDR. | Precision depends on Checkov's evaluations and available module/variable data. Unresolved deployment inputs do not imply deployed exposure. |
 
+## Offline milestone verification
+
+The [offline deployment job](../.github/workflows/offline-deployment.yml) runs the installed `crab-risk-scan scan` and `crab-risk-scan ci` on each [fixture pair](../tests/deployment/milestone/) in the same prefetched scanner image, with `--network none`. Each pair's `expected.json` names the rule, finding kind, repository-relative path and start line; Checkov cases also name the framework and resource. Both JSON and SARIF must contain the positive location and omit the rule on the corrected input. Other Checkov findings can remain. Both inputs must have a completed run of the pinned engine; an empty report alone is not evidence.
+
+To repeat the deployment check on a Linux Docker host, run `python3 tests/deployment/smoke.py /tmp/crab-offline-evidence` from the repository root with a **new** evidence directory. In CI, download the `offline-deployment-<run_id>-<attempt>` artifact: `qualification.json` identifies the image and run; `milestone/reports/<case>/<positive|corrected>/<scan|ci>/` contains the reports.
+
+This is **partial** verification of [#15](https://github.com/jarhu/crab-risk-scan/issues/15). Checkov findings establish that specific resources were evaluated, not that every selected framework ran. DOM/React and Bandit warnings identify API use, not a traced XSS flow. Outstanding acceptance checks:
+
+| Evidence not yet verified here | Prerequisite |
+|---|---|
+| Ordered cross-file Python source, intermediate and sink in installed JSON and SARIF | [Python rule #27](https://github.com/jarhu/crab-risk-scan/pull/27) and [trace export #25](https://github.com/jarhu/crab-risk-scan/pull/25) |
+| Kubernetes complete with zero findings alongside Helm skipped offline, distinct from incomplete evaluation | [Framework coverage #29](https://github.com/jarhu/crab-risk-scan/pull/29) |
+| Browser-input flows and sanitizers, template escape bypasses and context-specific encoding controls | [#21](https://github.com/jarhu/crab-risk-scan/issues/21), [#22](https://github.com/jarhu/crab-risk-scan/issues/22), [#23](https://github.com/jarhu/crab-risk-scan/issues/23) |
+
 ## Cross-cutting coverage
 
 Gitleaks rule IDs and redacted locations can be imported for any text format. Checkov accepts Kubernetes results through the same configuration adapter. Trivy image imports cover OS and language packages with an immutable manifest digest. Source manifests and images with the same package stay in distinct correlation scopes.
