@@ -1,4 +1,6 @@
 """Administrative operations behind `crab-risk-scan admin`."""
+import os
+
 from sqlalchemy import delete, select
 
 from .auth import SCOPES
@@ -61,7 +63,7 @@ def unlock(settings, username):
     return name, bool(removed)
 
 
-def create_token(settings, name, scopes, project=None):
+def create_token(settings, name, scopes, project=None, *, output_file):
     scopes = sorted(set(scopes))
     if not scopes or any(scope not in SCOPES for scope in scopes):
         raise AdminError("scopes must be scan:upload, worker or read")
@@ -79,8 +81,20 @@ def create_token(settings, name, scopes, project=None):
         secret = new_secret(TOKEN_PREFIX)
         db.add(ApiToken(name=name, token_hash=digest(secret), prefix=secret[:12], scopes=scopes,
                         project_id=project_id, created_at=utcnow()))
-        db.commit()
-    return secret
+        # Deliver the secret before committing so a failed write cannot activate it.
+        try:
+            fd = os.open(output_file, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        except OSError as exc:
+            raise AdminError(f"cannot create token file: {exc.strerror}") from None
+        try:
+            with os.fdopen(fd, "w", encoding="ascii") as stream:
+                stream.write(secret + "\n")
+            db.commit()
+        except BaseException as exc:
+            output_file.unlink(missing_ok=True)
+            if isinstance(exc, OSError):
+                raise AdminError(f"cannot write token file: {exc.strerror}") from None
+            raise
 
 
 def list_tokens(settings, project=None):

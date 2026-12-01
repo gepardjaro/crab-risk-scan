@@ -5,7 +5,7 @@
 #
 # Workers need a worker token. Create one once, put it in .env as CRAB_WORKER_TOKEN, then start the workers:
 #
-#   docker compose exec api crab-risk-scan admin create-token compose-workers --scope worker
+#   docker compose exec api crab-risk-scan admin create-token compose-workers --scope worker --output-file /var/lib/crab/worker.token
 #
 # See docs/server.md for configuration, backups and security notes.
 
