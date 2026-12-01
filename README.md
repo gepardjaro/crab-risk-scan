@@ -49,6 +49,8 @@ crab-risk-scan scan /path/to/checkout --sbom --output-dir crab-results
 
 The output format follows the file name. Repeat `--output`, or use `--output-dir` for the standard set.
 
+To look up a finding by its rule ID, see the [detection rule reference](docs/detection-rules.md).
+
 | Format | File name | Use |
 |---|---|---|
 | JSON | `report.json` | Schema 3, validated by `crab_risk_scan/schemas/report-v3.schema.json`. Automation and the server. |
