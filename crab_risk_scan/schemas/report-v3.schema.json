@@ -60,9 +60,26 @@
         "reason": {"$ref": "#/$defs/identifier"},
         "producer_version": {"$ref": "#/$defs/nullableIdentifier"},
         "rule_pack": {"$ref": "#/$defs/nullableIdentifier"},
+        "frameworks": {"type": "array", "items": {"$ref": "#/$defs/frameworkCoverage"}},
         "targets": {"type": ["integer", "null"], "minimum": 0}
       },
       "allOf": [{"if": {"properties": {"status": {"enum": ["skipped", "failed"]}}}, "then": {"required": ["reason"]}}]
+    },
+    "frameworkCoverage": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["framework", "status"],
+      "properties": {
+        "framework": {"$ref": "#/$defs/identifier"},
+        "status": {"enum": ["complete", "skipped", "partial", "failed"]},
+        "findings": {"type": "integer", "minimum": 0},
+        "reason": {"$ref": "#/$defs/identifier"}
+      },
+      "allOf": [
+        {"if": {"properties": {"status": {"const": "complete"}}},
+         "then": {"required": ["findings"], "not": {"required": ["reason"]}}, "else": {"required": ["reason"]}},
+        {"if": {"properties": {"status": {"enum": ["skipped", "failed"]}}}, "then": {"not": {"required": ["findings"]}}}
+      ]
     },
     "package": {
       "type": "object",
@@ -216,6 +233,7 @@
             "properties": {
               "fingerprint": {"$ref": "#/$defs/fingerprint"},
               "producer": {"$ref": "#/$defs/identifier"},
+              "framework": {"$ref": "#/$defs/identifier"},
               "rule": {"$ref": "#/$defs/identifier"},
               "severity": {"$ref": "#/$defs/level"},
               "category": {"enum": ["sast", "secrets", "iac", "sca", "container"]},

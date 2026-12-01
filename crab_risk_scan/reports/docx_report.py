@@ -141,7 +141,6 @@ def policy_headline(status):
 def key_metrics(model):
     counts = model["counts"]
     found = model["signals"]
-    covered = sum(1 for row in model["coverage"] if row["status"] in ("complete", "imported"))
     return [
         ["Open findings", str(counts["total"])],
         ["Critical and high", str(counts["severity"]["critical"] + counts["severity"]["high"])],
@@ -151,7 +150,7 @@ def key_metrics(model):
         ["Fix available", str(found["fixable"])],
         ["New since base", str(found["new"]) if model["comparison"] else "not compared"],
         ["Suppressed by exception", str(counts["suppressed"])],
-        ["Scanner coverage", f"{covered} of {len(model['coverage'])} inputs complete"],
+        ["Scanner coverage", f"{model['complete_inputs']} of {len(model['coverage'])} inputs complete"],
     ]
 
 
@@ -288,6 +287,12 @@ def write_exceptions(w, model):
             w.bullet(fingerprint)
 
 
+def write_frameworks(w, model):
+    if model["frameworks"]:
+        w.heading("Framework coverage", 2)
+        w.table(summary.FRAMEWORK_HEADERS, model["frameworks"])
+
+
 def write_scope(w, report, model):
     w.heading("Scope and coverage", 1)
     w.fields(metadata_pairs(model) + [("Files checked by built-in rules", str(report["files_scanned"]))])
@@ -295,8 +300,9 @@ def write_scope(w, report, model):
         w.table(["Input", "Producer", "Origin", "Status", "Reason", "Version", "Findings"],
                 [[str(r["input"]), r["producer"], r["origin"], r["status"], r["reason"], r["version"],
                   str(r["findings"])] for r in model["coverage"]])
+    write_frameworks(w, model)
     w.paragraph("Coverage is complete." if model["coverage_complete"] else
-                "Coverage is incomplete. Skipped, partial or failed inputs did not contribute every result.")
+                "Coverage is incomplete. See the input and framework statuses and scan errors.")
     if model["errors"]:
         w.heading("Errors", 2)
         w.table(["Reason", "Producer", "Input", "Path"],
@@ -398,6 +404,7 @@ def executive(w, report, model):
     write_posture(w, model)
     w.heading("Key metrics", 1)
     w.table(["Metric", "Value"], key_metrics(model))
+    write_frameworks(w, model)
     w.heading("Top risks", 1)
     write_top(w, model, EXECUTIVE_TOP)
     w.heading("Recommendations", 1)

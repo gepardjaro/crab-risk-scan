@@ -293,6 +293,27 @@ class Publishing(unittest.TestCase):
                          "https://github.com/example/demo-service/actions/runs/123/attempts/2")
         self.assertNotIn("workspace", self.run_record()["platform"])
 
+    def test_github_framework_coverage(self):
+        scan = result()
+        checkov = next(i for i in scan.report["imports"] if i["producer"] == "checkov")
+        checkov["frameworks"] = [
+            {"framework": "kubernetes", "status": "complete", "findings": 0},
+            {"framework": "helm", "status": "skipped", "reason": "offline"},
+            {"framework": "terraform", "status": "partial", "findings": 2, "reason": "parse_error"},
+            {"framework": "bicep", "status": "failed", "reason": "timeout"},
+        ]
+        summary = self.root / "summary.md"
+        _, stdout, _ = self.finish(scan, environ=GITHUB | {"GITHUB_STEP_SUMMARY": str(summary)})
+        console = stdout.splitlines()
+        self.assertIn("Framework (input 6): checkov/kubernetes complete; findings: 0", console)
+        self.assertIn("Framework (input 6): checkov/helm skipped (offline)", console)
+        self.assertIn("Framework (input 6): checkov/terraform partial (parse_error); findings: 2", console)
+        self.assertIn("Framework (input 6): checkov/bicep failed (timeout)", console)
+        self.assertIn("Coverage: 8 of 10 inputs complete", stdout)
+        text = summary.read_text(encoding="utf-8")
+        self.assertIn("| 6 | checkov | kubernetes | complete | 0 |  |", text)
+        self.assertIn("| 6 | checkov | helm | skipped |  | offline |", text)
+
     def test_github_annotation_paths_follow_the_workspace(self):
         directory = self.root / "services" / "api"
         directory.mkdir(parents=True)
@@ -309,6 +330,16 @@ class Publishing(unittest.TestCase):
         compact = runner.compact_markdown(FIXTURE, 1)
         self.assertTrue(compact.startswith("## CRAB scan"))
         self.assertIn("exceeds the job summary size limit", compact)
+
+    def test_compact_summary_escapes_framework_details(self):
+        scan = result()
+        checkov = next(i for i in scan.report["imports"] if i["producer"] == "checkov")
+        checkov["frameworks"] = [{"framework": "helm", "status": "skipped",
+                                  "reason": "<offline>\n@team ##vso[task.logissue]"}]
+        lines = runner.summary_lines(scan.report, exit_code=0)
+        self.assertIn("Framework (input 6): checkov/helm skipped (<offline>?@team # #vso[task.logissue])", lines)
+        compact = runner.compact_markdown(scan.report, 0)
+        self.assertIn(r"checkov/helm skipped \(&lt;offline&gt;?\@team \# \#vso\[task.logissue\]\)", compact)
 
     def test_azure_commands(self):
         environ = {"TF_BUILD": "True", "BUILD_SOURCESDIRECTORY": str(self.root)}

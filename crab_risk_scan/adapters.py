@@ -26,6 +26,7 @@ class ImportResult:
     version: str | None = None
     partial: bool = False
     targets: int | None = None
+    frameworks: dict | None = None
 
 
 def secret_severity(rule):
@@ -168,17 +169,75 @@ def gitleaks(doc, root):
     return result
 
 
+@dataclass
+class _FrameworkEvidence:
+    evaluated: bool = False
+    failed: int = 0
+    skipped: bool = False
+    empty: bool = False
+    parsing_errors: bool = False
+
+    def row(self, framework):
+        row = {"framework": framework}
+        if self.evaluated:
+            row["findings"] = self.failed
+        if self.parsing_errors:
+            return dict(row, status="partial", reason="parsing_errors")
+        if self.skipped or self.empty:
+            return dict(row, status="partial" if self.evaluated else "skipped",
+                        reason="checks_skipped" if self.skipped else "no_checks")
+        return dict(row, status="complete")
+
+
+def _checkov_count(summary, key, records=None):
+    """Quiet reports omit pass/skip/error details but still include their summary counts."""
+    size = len(records) if records is not None else 0
+    count = summary.get(key, size)
+    if type(count) is not int or count < 0 or (records is not None and count != size):
+        raise ValueError("invalid Checkov summary")
+    return count
+
+
+def _checkov_details(checks, key):
+    if key not in checks:
+        return None
+    rows = array(checks[key])
+    for row in rows:
+        token(mapping(row)["check_id"])
+    return rows
+
+
 def checkov(doc, root):
-    result = ImportResult()
+    result = ImportResult(frameworks={})
+    if isinstance(doc, dict) and "results" not in doc and "check_type" not in doc:
+        # With no framework results Checkov emits an unattributed summary instead of a block.
+        if not {"passed", "failed", "skipped", "parsing_errors"} <= doc.keys():
+            raise ValueError("invalid Checkov summary")
+        for key in ("passed", "failed", "skipped"):
+            if _checkov_count(doc, key):
+                raise ValueError("unexpected unattributed checks")
+        result.partial = _checkov_count(doc, "parsing_errors") > 0
+        return result
     for block in doc if isinstance(doc, list) else [doc]:
-        checks = block["results"]
-        result.partial |= bool(array(checks.get("parsing_errors", [])))
-        count = block.get("summary", {}).get("parsing_errors", 0)
-        if type(count) is not int or count < 0:
-            raise ValueError("invalid parser error count")
-        result.partial |= count > 0
-        framework = token(block["check_type"])
-        for row in array(checks["failed_checks"]):
+        checks = mapping(block["results"])
+        summary = mapping(block.get("summary", {}))
+        framework = block["check_type"]
+        if not isinstance(framework, str) or not re.fullmatch(r"[a-z0-9][a-z0-9_]{0,63}", framework):
+            raise ValueError("invalid Checkov framework")
+        failed = array(checks["failed_checks"])
+        _checkov_count(summary, "failed", failed)
+        passed = _checkov_count(summary, "passed", _checkov_details(checks, "passed_checks"))
+        skipped = _checkov_count(summary, "skipped", _checkov_details(checks, "skipped_checks"))
+        errors = array(checks["parsing_errors"]) if "parsing_errors" in checks else None
+        parsing_errors = _checkov_count(summary, "parsing_errors", errors)
+        evidence = result.frameworks.setdefault(framework, _FrameworkEvidence())
+        evidence.evaluated |= bool(failed or passed)
+        evidence.failed += len(failed)
+        evidence.skipped |= bool(skipped)
+        evidence.empty |= not (failed or passed or skipped or parsing_errors)
+        evidence.parsing_errors |= bool(parsing_errors)
+        result.partial |= bool(parsing_errors)
+        for row in failed:
             path = checkov_path(row, root)
             start, end = array(row["file_line_range"])
             if framework == "secrets":

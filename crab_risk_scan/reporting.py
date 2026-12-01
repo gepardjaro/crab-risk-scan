@@ -88,6 +88,25 @@ def snapshot(revision, branch, repository, errors):
     return values
 
 
+def _checkov_coverage(entry, meta, batch=None):
+    """Combine the runner's selection with evidence, never inferring evaluation from selection."""
+    selected = meta.get("selected_frameworks", ())
+    evidence = batch.frameworks if batch is not None else {}
+    rows = []
+    for name in sorted(set(selected) | evidence.keys()):
+        row = evidence[name].row(name) if name in evidence else {
+            "framework": name, "status": "skipped", "reason": "not_reported"}
+        if batch is None or meta.get("status") == "partial":
+            row.update(status=entry["status"], reason=entry["reason"])
+        elif batch.partial and not evidence:
+            row.update(status="partial", reason="parsing_errors")
+        rows.append(row)
+    if meta.get("offline_helm"):
+        rows.append({"framework": "helm", "status": "skipped", "reason": "offline"})
+    if rows or batch is not None:
+        entry["frameworks"] = rows
+
+
 def collect(local, *, root, inputs=(), run_manifest=None, revision=None, branch=None, repository=None,
             inventory=None, policy=None, exceptions=None, fail_on=None, new_since=None,
             epss=None, kev=None, today=None):
@@ -121,16 +140,23 @@ def collect(local, *, root, inputs=(), run_manifest=None, revision=None, branch=
             continue
         if status == "skipped":
             entry.update(status="skipped", reason=identifier(meta.get("reason")) or "not_applicable")
+            if name == "checkov":
+                _checkov_coverage(entry, meta)
             continue
         if status == "failed" or path is None:
             entry["reason"] = identifier(meta.get("reason")) or "producer_failed"
             errors.append({"input": index, "producer": name,
                            "reason": "inventory_truncated" if entry["reason"] == "inventory_truncated" else "producer_failed"})
+            if name == "checkov":
+                _checkov_coverage(entry, meta)
             continue
         try:
             batch = ADAPTERS[name](load_json(path), root)
             if batch.version and version and batch.version != version:
                 raise ValueError("version mismatch")
+            if (name == "checkov" and "selected_frameworks" in meta
+                    and not batch.frameworks.keys() <= set(meta["selected_frameworks"])):
+                raise ValueError("unexpected Checkov framework")
             version = batch.version or version
             entry.update(producer_version=version, targets=batch.targets,
                          status=status if status in {"complete", "partial"} else "imported")
@@ -142,8 +168,12 @@ def collect(local, *, root, inputs=(), run_manifest=None, revision=None, branch=
                 hit.setdefault("producer_version", version)
                 hit.update(rule_pack=rule_pack, inputs=[index])
             findings.extend(assign_fingerprints(batch.findings, root, sources))
+            if name == "checkov":
+                _checkov_coverage(entry, meta, batch)
         except INVALID:
-            entry["reason"] = "invalid_report"
+            entry.update(status="failed", reason="invalid_report")
+            if name == "checkov":
+                _checkov_coverage(entry, meta)
             errors.append({"input": index, "producer": name, "reason": "invalid_report"})
     findings.sort(key=lambda f: (LEVELS.index(f["severity"]), f["path"] or "", f.get("line") or 0,
                                  f["rule"], f["fingerprint"], f.get("inputs", [0])))

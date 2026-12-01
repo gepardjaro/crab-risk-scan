@@ -28,6 +28,16 @@ def by_rule(report, rule):
     return next(f for f in report["findings"] if f["rule"] == rule)
 
 
+def framework_report():
+    report = load()
+    report["imports"] = [i for i in report["imports"] if i["producer"] == "checkov"]
+    report["imports"][0]["frameworks"] = [
+        {"framework": "kubernetes", "status": "complete", "findings": 0},
+        {"framework": "helm", "status": "skipped", "reason": "offline"},
+    ]
+    return report
+
+
 class RenderAllFormatsTests(unittest.TestCase):
     def test_every_format_renders_the_fixture_deterministically(self):
         report = load()
@@ -237,6 +247,23 @@ class MarkdownTests(unittest.TestCase):
         self.assertNotIn("![", markdown)
         self.assertNotIn("|", markdown)
 
+    def test_framework_coverage_distinguishes_zero_from_skipped(self):
+        report = framework_report()
+        report["imports"][0]["frameworks"][1]["reason"] = "off|line\n<unsafe>"
+        for variant in ("technical", "executive"):
+            with self.subTest(variant=variant):
+                text = reports.render(report, "markdown", template=variant).decode()
+                self.assertIn("| 6 | checkov | kubernetes | complete | 0 |  |", text)
+                self.assertIn(r"| 6 | checkov | helm | skipped |  | off\|line &lt;unsafe&gt; |", text)
+                self.assertIn("Coverage is incomplete", text)
+
+    def test_empty_framework_evidence_does_not_claim_complete_coverage(self):
+        report = framework_report()
+        report["imports"][0].update(origin="report", status="imported", frameworks=[])
+        text = reports.render(report, "markdown").decode()
+        self.assertIn("Coverage is incomplete", text)
+        self.assertNotIn("Coverage is complete.", text)
+
     def test_sections_and_executive_variant(self):
         report = load()
         text = reports.render(report, "markdown").decode("utf-8")
@@ -273,6 +300,13 @@ class HtmlTests(unittest.TestCase):
         self.assertIn(f"style-src 'sha256-{style_digest}'", csp)
         self.assertIn("@media print", style)
         self.assertIn("prefers-color-scheme:dark", style)
+
+    def test_framework_table_data_preserves_unknown_count(self):
+        page = reports.render(framework_report(), "html").decode()
+        data = json.loads(re.search(r'id="crab-data">(.*?)</script>', page, re.S).group(1))
+        self.assertEqual(data["frameworks"], [[6, "checkov", "kubernetes", "complete", 0, None],
+                                              [6, "checkov", "helm", "skipped", None, "offline"]])
+        self.assertFalse(data["coverage_complete"])
 
     def test_executive_variant(self):
         page = reports.render(load(), "html", template="executive").decode("utf-8")
@@ -342,6 +376,15 @@ class DocxTests(unittest.TestCase):
         for section in ("Executive summary", "Scope and coverage", "Policy", "Findings by severity",
                         "Exceptions", "Appendix: methodology"):
             self.assertIn(section, technical)
+
+    def test_framework_coverage_table(self):
+        for variant in ("technical", "executive"):
+            with self.subTest(variant=variant):
+                data = reports.render(framework_report(), "docx", template=variant)
+                document = self.docx.Document(io.BytesIO(data))
+                rows = [[cell.text for cell in row.cells] for table in document.tables for row in table.rows]
+                self.assertIn(["6", "checkov", "kubernetes", "complete", "0", ""], rows)
+                self.assertIn(["6", "checkov", "helm", "skipped", "", "offline"], rows)
 
     def make_template(self, folder, marker=True):
         document = self.docx.Document()
