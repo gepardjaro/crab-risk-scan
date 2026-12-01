@@ -35,3 +35,24 @@ rules:
       category: security
       cwe:
         - "CWE-843: Access of Resource Using Incompatible Type ('Type Confusion')"
+  # Flask query values -> SQL text, including calls into imported Python helpers.
+  # Only the first positional execute argument is a sink; its receiver is not
+  # type-checked. No general-purpose validator or ORM API is modeled.
+  - id: crab-python-request-sql
+    languages: [python]
+    severity: WARNING
+    message: Request input reaches SQL text. Bind values and select identifiers from fixed literals.
+    mode: taint
+    options:
+      taint_interfile: true
+    pattern-sources:
+      - pattern: flask.request.args.get(...)
+        exact: true
+    pattern-sinks:
+      - patterns:
+          - pattern: $CURSOR.execute($SQL, ...)
+          - focus-metavariable: $SQL
+    metadata:
+      category: security
+      cwe:
+        - "CWE-89: Improper Neutralization of Special Elements used in an SQL Command ('SQL Injection')"
