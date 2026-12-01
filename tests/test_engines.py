@@ -483,7 +483,7 @@ class LockFileTests(unittest.TestCase):
 
     def test_rule_pack_languages(self):
         suffixes = engines.rule_pack_suffixes()
-        self.assertTrue({".js", ".ts", ".rs"} <= suffixes)
+        self.assertTrue({".py", ".js", ".ts", ".rs"} <= suffixes)
 
 
 class CacheTests(unittest.TestCase):

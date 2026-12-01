@@ -4,7 +4,7 @@ Each row describes evidence CRAB can collect. A positive result identifies a rev
 
 | Language | Available evidence | Precision boundary |
 |---|---|---|
-| Python | Native TLS rule and Bandit JSON with confidence. Identical TLS call spans can correlate. | Native check matches the literal ssl name. Aliases and locally rebound names affect precision. Bandit rules bring their own semantics. |
+| Python | Native TLS rule and Bandit JSON with confidence. Identical TLS call spans can correlate. Opengrep follows Flask `request.args.get(...)` through imported helpers to SQL text (the first positional argument of `.execute(...)`); see [`crab-python-request-sql`](../crab_risk_scan/opengrep-v1.yml). | The TLS rule matches the literal `ssl` name. For SQL, bound values alone are not sinks; choosing between fixed identifiers does not propagate request text. Other request APIs and ORM sinks are not modeled. Dynamic dispatch can hide flows; non-database methods named `execute` can match. |
 | JavaScript | Opengrep pack covers DOM innerHTML writes, child_process.exec calls and React HTML sinks. Trivy/OSV and Syft cover supported npm manifests. | Review signals. The pack does not establish whether input was sanitized before it reached the sink. |
 | TypeScript | Same pack parses TypeScript and TSX, including typed wrappers and React markup. | A clean component using textContent or rendered text stays clean under these rules. Cross-file framework flows require additional rules. |
 | Rust | Opengrep matches explicit std::mem::transmute calls. OSV and Trivy ingest Cargo advisories. | Macros, aliases and other unsafe operations exceed the source rule. A conversion using from_bits is a clean fixture. |

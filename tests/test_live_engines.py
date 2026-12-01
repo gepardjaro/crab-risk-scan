@@ -8,7 +8,8 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from crab_risk_scan.engines import load_lock
+from crab_risk_scan.engines import load_lock, run_engines
+from crab_risk_scan.pipeline import ScanOptions
 from test_reports import cli
 
 
@@ -50,6 +51,33 @@ class LiveEngineTests(unittest.TestCase):
             self.assertEqual({hit["path"] for hit in hits}, set(files))
             self.assertEqual(len(hits), len(files))
             self.assertTrue(all(hit["rule"].startswith("crab-") for hit in hits))
+
+    def test_python_sql_interfile_trace(self):
+        target = Path(__file__).resolve().parent / "fixtures" / "python_sql"
+        with tempfile.TemporaryDirectory() as work:
+            (_, path, meta), = run_engines(ScanOptions(target, engines="opengrep", offline=True), Path(work))
+            self.assertEqual(meta["status"], "complete", meta)
+            self.assertEqual(meta["version"], load_lock()["engines"]["opengrep"]["version"])
+            report = json.loads(path.read_bytes())
+        self.assertEqual(report["errors"], [])
+
+        def span(loc):
+            return (Path(loc["path"]).name, loc["start"]["line"], loc["start"]["col"],
+                    loc["end"]["line"], loc["end"]["col"])
+
+        def endpoints(steps):
+            for step in steps:
+                if step["kind"] in ("source", "sink"):
+                    yield step["kind"], span(step["location"])
+                yield from endpoints(step["children"])
+
+        hits = [row for row in report["results"] if row["check_id"] == "crab-python-request-sql"]
+        # Only the constructed SQL argument, not the bound value on the same line
+        # or either of the parameterized and fixed-identifier control queries.
+        sql = ("database.py", 2, 20, 2, 80)
+        self.assertEqual([span(row) for row in hits], [sql])
+        self.assertEqual(list(endpoints(hits[0]["extra"]["dataflow_trace"])),
+                         [("source", ("handler.py", 7, 14, 7, 38)), ("sink", sql)])
 
     def test_pinned_powershell_module_scans_a_clean_script(self):
         with tempfile.TemporaryDirectory() as tmp:

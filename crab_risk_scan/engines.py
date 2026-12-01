@@ -468,6 +468,7 @@ def build_opengrep(ctx):
     # Opengrep prefixes rule IDs with the config file's folder relative to cwd, so the pack is copied into cwd.
     shutil.copyfile(RULE_PACK, ctx.work.cwd / RULE_PACK.name)
     return [Command([str(ctx.executable), "scan", "--config", RULE_PACK.name, "--json",
+                     "--enable-interfile", "--project-root", str(ctx.target),
                      "--output", str(ctx.report), "--no-git-ignore", "--disable-nosem",
                      "--x-ignore-semgrepignore-files", "--quiet", str(ctx.target)])]
 
