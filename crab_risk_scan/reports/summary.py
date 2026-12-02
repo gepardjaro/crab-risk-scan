@@ -296,6 +296,10 @@ def coverage(report):
             "targets": entry.get("targets"),
             "findings": by_input.get(entry["input"], 0),
         })
+    for name, scope in report.get("container_coverage", {}).items():
+        rows.append({"input": "—", "producer": f"crab/{name}", "origin": "built-in", "status": scope["status"],
+                     "reason": ", ".join(scope["reasons"]), "version": report["tool"]["version"],
+                     "rule_pack": "pinch-v1", "targets": scope["targets"], "findings": scope["findings"]})
     return rows
 
 

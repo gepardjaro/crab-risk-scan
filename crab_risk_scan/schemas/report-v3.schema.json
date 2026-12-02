@@ -19,6 +19,15 @@
     "branch": {"type": ["string", "null"], "maxLength": 256},
     "repository": {"anyOf": [{"$ref": "#/$defs/httpUri"}, {"type": "null"}]},
     "files_scanned": {"type": "integer", "minimum": 0},
+    "container_coverage": {
+      "type": "object", "additionalProperties": false,
+      "required": ["dockerfile", "compose", "image-config"],
+      "properties": {
+        "dockerfile": {"$ref": "#/$defs/containerScope"},
+        "compose": {"$ref": "#/$defs/containerScope"},
+        "image-config": {"$ref": "#/$defs/containerScope"}
+      }
+    },
     "imports": {"type": "array", "items": {"$ref": "#/$defs/import"}},
     "findings": {"type": "array", "items": {"$ref": "#/$defs/finding"}},
     "groups": {"type": "array", "items": {"$ref": "#/$defs/group"}},
@@ -28,6 +37,17 @@
     "errors": {"type": "array", "items": {"$ref": "#/$defs/error"}}
   },
   "$defs": {
+    "containerScope": {
+      "type": "object", "additionalProperties": false,
+      "required": ["status", "targets", "findings", "reasons"],
+      "properties": {
+        "status": {"enum": ["complete", "skipped", "partial"]},
+        "targets": {"type": "integer", "minimum": 0},
+        "findings": {"type": "integer", "minimum": 0},
+        "reasons": {"type": "array", "uniqueItems": true, "items": {"$ref": "#/$defs/identifier"}},
+        "image_digest": {"type": "string", "pattern": "^sha256:[0-9a-f]{64}(?!\\n)$"}
+      }
+    },
     "level": {"enum": ["critical", "high", "medium", "low", "info", "unknown"]},
     "fingerprint": {"type": "string", "pattern": "^[0-9a-f]{64}(?!\\n)$"},
     "identifier": {"type": "string", "pattern": "^[\\w@.+:/~^!-]{1,256}(?!\\n)$"},

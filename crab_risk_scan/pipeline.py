@@ -10,11 +10,13 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 from . import engines, reports
+from .compose import inspect_compose, is_compose
 from .evidence import LEVELS, token
+from .image_config import inspect_image
 from .pinch import html, mojo, postgres
 from .policy import exit_status
 from .reporting import collect
-from .rules import detector
+from .rules import inspect_dockerfile, is_dockerfile, python_tls
 from .sbom import SbomError, generate
 
 EXCLUDE = {".git", ".venv", "__pycache__", "node_modules"}
@@ -49,6 +51,7 @@ class ScanOptions:
     engine_paths: dict[str, Path] = field(default_factory=dict)
     engine_timeout: int = 900
     mojo_grammar: Path | None = None
+    image_archive: Path | None = None
 
 
 @dataclass
@@ -58,27 +61,51 @@ class ScanResult:
     exit_code: int
 
 
+def _scope(reason="not_applicable"):
+    return {"status": "skipped", "targets": 0, "findings": 0, "reasons": [reason]}
+
+
+def _record(scope, findings, reasons, targets=1):
+    if scope["status"] == "skipped":
+        scope["reasons"] = []
+    scope["targets"] += targets
+    scope["findings"] += findings
+    if reasons:
+        scope["reasons"] = sorted(set(scope["reasons"]).union(reasons))
+    scope["status"] = "partial" if scope["reasons"] else "complete"
+
+
 def scan(root, *, grammar=None):
     """Run the trusted built-in rules. Target files are read as text and never executed."""
     findings = []
     errors = []
     scanned = 0
+    coverage = {"dockerfile": _scope(), "compose": _scope()}
+
+    def check_mojo(source):
+        return mojo(source, grammar)
+
+    text_checks = {".html": html, ".htm": html, ".sql": postgres, ".mojo": check_mojo, ".🔥": check_mojo}
 
     def walk_error(exc):
         errors.append({"path": Path(exc.filename).relative_to(root).as_posix(), "reason": "walk_error"})
+        for scope in coverage.values():
+            _record(scope, 0, ["walk_error"], targets=0)
 
     if root.is_symlink() or not root.is_dir():
         errors.append({"path": ".", "reason": "expected_directory"})
+        for scope in coverage.values():
+            _record(scope, 0, ["expected_directory"], targets=0)
     else:
         for folder, dirs, files in os.walk(root, onerror=walk_error):
             dirs[:] = sorted(d for d in dirs if d not in EXCLUDE and not (Path(folder) / d).is_symlink())
             for name in sorted(files):
                 path = Path(folder) / name
-                check = {".html": html, ".htm": html, ".sql": postgres,
-                         ".mojo": lambda source: mojo(source, grammar),
-                         ".🔥": lambda source: mojo(source, grammar)}.get(path.suffix.lower(), detector(path))
-                if check is None:
-                    continue
+                scope = "dockerfile" if is_dockerfile(path) else "compose" if is_compose(path) else None
+                if scope is None:
+                    check = python_tls if path.suffix == ".py" else text_checks.get(path.suffix.lower())
+                    if check is None:
+                        continue
                 rel = path.relative_to(root).as_posix()
                 try:
                     if not stat.S_ISREG(path.lstat().st_mode):
@@ -87,16 +114,28 @@ def scan(root, *, grammar=None):
                         raw = stream.read(LIMIT + 1)
                     if len(raw) > LIMIT:
                         errors.append({"path": rel, "reason": "size_limit"})
+                        if scope:
+                            _record(coverage[scope], 0, ["size_limit"])
                         continue
-                    for hit in list(check(raw.decode("utf-8-sig"))):
-                        fields = {k: v for k, v in asdict(hit).items()
-                                  if v is not None or k not in ("byte_offset", "end_byte_offset", "end_line")}
-                        findings.append(dict(path=rel, **fields))
+                    source = raw.decode("utf-8-sig")
+                    if scope:
+                        hits, reasons = (inspect_dockerfile(source) if scope == "dockerfile"
+                                         else inspect_compose(source, path))
+                        _record(coverage[scope], len(hits), reasons)
+                        errors.extend({"path": rel, "reason": reason} for reason in reasons)
+                    else:
+                        hits = list(check(source))
+                    for hit in hits:
+                        findings.append(dict(path=rel, **{k: v for k, v in asdict(hit).items() if v is not None}))
                     scanned += 1
                 except (SyntaxError, ValueError, RecursionError, OSError, ImportError, AttributeError) as exc:
                     errors.append({"path": rel, "reason": type(exc).__name__})
+                    if scope:
+                        _record(coverage[scope], 0, [type(exc).__name__])
     findings.sort(key=lambda f: (f["path"], f["line"], f["rule"]))
-    return {"files_scanned": scanned, "findings": findings, "errors": sorted(errors, key=lambda e: e["path"])}
+    coverage["image-config"] = _scope("no_image_archive")
+    return {"files_scanned": scanned, "findings": findings, "container_coverage": coverage,
+            "errors": sorted(errors, key=lambda e: (e["path"], e["reason"]))}
 
 
 class _Import(argparse.Action):
@@ -181,6 +220,8 @@ def add_scan_arguments(parser):
     parser.add_argument("--repository", type=repository_url, help="repository URL (http/https)")
     parser.add_argument("--image", type=image_reference, metavar="REF",
                         help="run the trivy-image engine against an image reference")
+    parser.add_argument("--image-archive", type=Path, metavar="FILE",
+                        help="inspect the runtime user of a local OCI image tar, without running or pulling it")
     inventory = parser.add_mutually_exclusive_group()
     inventory.add_argument("--inventory", type=Path, metavar="FILE", help="link an existing CycloneDX JSON SBOM")
     inventory.add_argument("--sbom", action="store_true", help="generate CycloneDX with Syft and link it")
@@ -252,6 +293,7 @@ def options_from_args(args):
     return ScanOptions(
         directory=directory, engines=selection, imports=list(args.imports), run_manifest=args.run_manifest,
         revision=args.revision, branch=args.branch, repository=args.repository, image=args.image,
+        image_archive=args.image_archive,
         inventory=args.inventory, sbom_formats=_sbom_formats(args), policy=args.policy,
         exceptions=args.exceptions, fail_on=args.fail_on, new_since=args.new_since, epss=args.epss,
         kev=args.kev, offline=args.offline, cache_dir=args.cache_dir, engine_paths=paths,
@@ -262,6 +304,19 @@ def execute(options):
     """Run built-in checks, engines and imports for one snapshot and evaluate the policy."""
     root = options.directory
     local = scan(root, grammar=options.mojo_grammar)
+    scope = local["container_coverage"]["image-config"]
+    if options.image_archive is not None:
+        digest, root_user, reason = inspect_image(options.image_archive)
+        if digest:
+            scope["image_digest"] = digest
+        _record(scope, int(root_user), [reason] if reason else [])
+        if reason:
+            local["errors"].append({"producer": "crab", "reason": reason})
+        elif root_user:
+            local["findings"].append({
+                "rule": "CRAB-IMG-001", "severity": "medium", "image_digest": digest, "path": None, "line": None,
+                "message": "The Linux image configuration selects root. Configure a non-root runtime USER.",
+            })
     sboms = {}
     inventory = options.inventory
     with tempfile.TemporaryDirectory(prefix="crab-run-") as work:

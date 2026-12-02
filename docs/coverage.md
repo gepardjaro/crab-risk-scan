@@ -18,6 +18,16 @@ Use the [detection rule reference](detection-rules.md) to look up an emitted ID,
 | Terraform | Checkov imports retain the check ID, framework, logical resource and line range. The live fixture compares open SSH ingress with a restricted CIDR. | Precision depends on Checkov's evaluations and available module/variable data. Unresolved deployment inputs do not imply deployed exposure. |
 | Kubernetes | Offline Checkov 3.2.495 reports `CKV_K8S_21` on a ConfigMap in the default namespace. The [corrected ConfigMap](../tests/fixtures/checkov/corrected/configmap.yaml) produces zero Kubernetes findings. | Literal manifests only in this test; Helm templates were not rendered and no cluster was queried. |
 | CloudFormation | The same engine reports `CKV_AWS_21` on an S3 bucket with suspended versioning. The [corrected template](../tests/fixtures/checkov/corrected/bucket.yaml) removes that finding. | This verifies the literal versioning property, not other bucket checks, unresolved parameters or deployed AWS state. |
+| Dockerfile | Final explicit `USER` in `Dockerfile`, `Dockerfile.*` and `*.Dockerfile`; pinned Checkov findings retain their upstream IDs. | A missing or unresolved final user is unknown, not evidence of root. |
+| Compose | Service-scoped privileged mode, socket mounts, host namespaces and explicit capability additions. | Requires the `compose` extra. Checks declarations, not the result of interpolation or merging deployment files. |
+| OCI image configuration | `--image-archive FILE` reads a local single-image OCI tar, verifies its manifest and configuration digests and checks the Linux runtime user. | No daemon, registry, layer extraction, package scan or deployment overrides. Unsupported cases are incomplete, not passes. |
+
+`container_coverage` records the native Dockerfile, Compose and image configuration scopes separately
+in JSON. `complete` with zero findings means evaluated; `skipped` means no applicable file or no archive
+supplied; `partial` records why the scope could not be fully evaluated and sets exit 2 even when another
+scope found a risk. Counts precede policy filtering. Checkov and Trivy keep their separate `imports` entries.
+See the [rule catalog](detection-rules.md), [mixed scan/CI fixture](../tests/test_container_scan.py),
+[live Checkov regression](../tests/test_live_infrastructure.py) and [network-isolated harness](../tests/deployment/smoke.py).
 
 ## Checkov framework coverage
 

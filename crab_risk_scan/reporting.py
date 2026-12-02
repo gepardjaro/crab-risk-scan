@@ -6,14 +6,16 @@ from urllib.parse import urlsplit, urlunsplit
 from . import __version__
 from .adapters import ADAPTERS
 from .evidence import (CATEGORIES, INVALID, LEVELS, SourceLines, array, assign_fingerprints, http_uri, load_json,
-                       mapping, relative_path, token)
+                       fingerprint, mapping, relative_path, token)
 from .policy import evaluate
 from .triage import link_inventory
 
 INVENTORY_LIMIT = 32 * 1024 * 1024
 # CWE for each built-in rule.
 BUILTIN_CWE = {"CRAB-PY-001": ["CWE-295"], "CRAB-CTR-001": ["CWE-250"], "CRAB-HTML-001": ["CWE-319"],
-               "CRAB-SQL-001": ["CWE-732"]}
+               "CRAB-SQL-001": ["CWE-732"], "CRAB-IMG-001": ["CWE-250"],
+               "CRAB-COMPOSE-001": ["CWE-250"], "CRAB-COMPOSE-002": ["CWE-668"],
+               "CRAB-COMPOSE-003": ["CWE-668"], "CRAB-COMPOSE-004": ["CWE-250"]}
 STATUSES = {"complete", "partial", "failed", "skipped"}
 
 
@@ -47,7 +49,12 @@ def manifest(path):
 def builtin(local, root, sources):
     findings = []
     for hit in local:
-        module = "Burrow" if hit["rule"] == "CRAB-CTR-001" else "Claws"
+        if "image_digest" in hit:
+            module = "Exoskeleton"
+        elif hit["rule"] == "CRAB-CTR-001" or hit["rule"].startswith("CRAB-COMPOSE-"):
+            module = "Burrow"
+        else:
+            module = "Claws"
         entry = {"producer": "crab", "producer_version": __version__, "rule_pack": "pinch-v1", "module": module,
                  "category": CATEGORIES[module], "kind": "review", "rule": hit["rule"],
                  "severity": hit["severity"], "original_severity": hit["severity"], "message": hit["message"],
@@ -55,6 +62,11 @@ def builtin(local, root, sources):
         for key in ("end_line", "byte_offset", "end_byte_offset"):
             if hit.get(key) is not None:
                 entry[key] = hit[key]
+        if "image_digest" in hit:
+            entry["image_digest"] = hit["image_digest"]
+            entry["fingerprint"] = fingerprint(["crab", hit["rule"], hit["image_digest"]])
+        elif "resource" in hit:
+            entry.update(framework="compose", resource=hit["resource"], _identity=hit["resource"])
         if hit["rule"] in BUILTIN_CWE:
             entry["cwe"] = list(BUILTIN_CWE[hit["rule"]])
         findings.append(entry)
@@ -195,6 +207,8 @@ def collect(local, *, root, inputs=(), run_manifest=None, revision=None, branch=
               "target": target, "revision": revision, "branch": branch, "repository": repository,
               "files_scanned": local["files_scanned"], "imports": imports, "findings": observations,
               "groups": [], "errors": errors}
+    if "container_coverage" in local:
+        report["container_coverage"] = local["container_coverage"]
     if inventory is not None:
         try:
             doc = inventory if isinstance(inventory, dict) else load_json(Path(inventory), INVENTORY_LIMIT)

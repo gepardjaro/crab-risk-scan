@@ -25,6 +25,7 @@ from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath, PureWindowsPath
 
 from .evidence import token
+from .rules import is_dockerfile
 
 PACKAGE = Path(__file__).resolve().parent
 LOCK_FILE = PACKAGE / "engines.lock.json"
@@ -372,7 +373,7 @@ def inventory(root):
             files.paths.append(rel)
             files.names.add(name)
             files.suffixes.add(PurePosixPath(name).suffix.lower())
-            if name.startswith("Dockerfile") or name.endswith(".Dockerfile"):
+            if is_dockerfile(path):
                 files.names.add("Dockerfile")
     return files
 

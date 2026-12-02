@@ -187,6 +187,10 @@ def main(evidence, supplied=None, *, verify_dependencies=False):
             report = offline(images["scanner"], directory, evidence)
             record["tests"]["network_none"] = {"exit": 1, "findings": len(report["findings"]),
                                                 "engines": ["trivy", "osv"]}
+            run("docker", "run", "--rm", "--network", "none", "-v", f"{ROOT / 'tests'}:/checks:ro",
+                "--entrypoint", "python", images["scanner"], "-m", "unittest", "discover",
+                "-s", "/checks", "-p", "test_container_scan.py", "-v")
+            record["tests"]["container_configuration_network_none"] = {"commands": ["scan", "ci"], "passed": True}
             # Docker exposes the mounted directory's own mode to the non-root API and worker.
             # Keep the private TemporaryDirectory outside the mount.
             scan_root = directory / "scan"

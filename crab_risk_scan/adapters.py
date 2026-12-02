@@ -169,6 +169,10 @@ def gitleaks(doc, root):
     return result
 
 
+DOCKERFILE_INSTRUCTIONS = {"", "ADD", "ARG", "CMD", "COPY", "ENTRYPOINT", "ENV", "EXPOSE", "FROM", "HEALTHCHECK",
+                           "LABEL", "MAINTAINER", "ONBUILD", "RUN", "SHELL", "STOPSIGNAL", "USER", "VOLUME", "WORKDIR"}
+
+
 @dataclass
 class _FrameworkEvidence:
     evaluated: bool = False
@@ -252,7 +256,16 @@ def checkov(doc, root):
                 result.findings.append(hit)
                 continue
             resource = row["resource"]
-            if not isinstance(resource, str) or not re.fullmatch(r"""[\w.:/@+\[\]"'=-]{1,512}""", resource):
+            if framework == "dockerfile":
+                # Checkov uses '<file_path>.<instruction>' (empty instruction for file-wide
+                # checks). Only echo the validated checkout path, never a report-supplied prefix.
+                prefix, dot, instruction = resource.rpartition(".") if isinstance(resource, str) else ("", "", "")
+                if not dot or prefix != row.get("file_path") or instruction not in DOCKERFILE_INSTRUCTIONS:
+                    raise ValueError("invalid Dockerfile resource")
+                resource = f"/{path}.{instruction}"
+                if len(resource) > 512:  # path is already preserved separately
+                    resource = f"Dockerfile.{instruction}"
+            elif not isinstance(resource, str) or not re.fullmatch(r"""[\w.:/@+\[\]"'=-]{1,512}""", resource):
                 raise ValueError("invalid resource address")
             hit = source("checkov", "Burrow", row["check_id"], path,
                          start, end, row.get("severity") or "unknown", identity=resource)

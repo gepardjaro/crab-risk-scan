@@ -113,6 +113,11 @@ For stable credential exceptions, configure `CRAB_CREDENTIAL_KEY` in the trusted
 
 Schema-3 comparisons may include `unverified` for missing findings whose producer or scan target lacks comparable coverage. Older reports can omit this field.
 
+Scans now include an optional schema-3 `container_coverage` field and can exit 2 for unresolved container
+configuration. Historical reports remain readable. Update strict report validators and the receiving CRAB
+server before uploading reports from the new scanner. Install the `compose` extra on standalone scanners
+that evaluate Compose YAML; the scanner image includes it.
+
 Checkov imports can now carry per-framework coverage. A comparison needs a completed head evaluation for the missing finding's framework to call it fixed; older reports still load, but an older head cannot provide that evidence. Upgrade schema-validating consumers (including the CRAB server) before uploading reports from newer scanners.
 
 ## Later

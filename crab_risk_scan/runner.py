@@ -294,6 +294,10 @@ def summary_lines(report, *, exit_code, output_dir=None, upload=None):
                   for item in imports if item.get("status") not in ("complete", "imported")]
     lines.append(f"Coverage: {done} of {len(imports)} inputs complete"
                  + (f"; {', '.join(incomplete)}" if incomplete else ""))
+    for name, scope in report.get("container_coverage", {}).items():
+        reasons = ", ".join(plain(r) for r in scope["reasons"])
+        lines.append(f"Native {plain(name)}: {plain(scope['status'])}; {scope['targets']} targets, "
+                     f"{scope['findings']} findings" + (f" ({reasons})" if reasons else ""))
     for ordinal, producer, framework, status, findings, reason in summary.framework_rows(imports):
         lines.append(f"Framework (input {plain(ordinal)}): {plain(producer)}/{plain(framework)} {plain(status)}"
                      + (f" ({plain(reason)})" if reason else "")
