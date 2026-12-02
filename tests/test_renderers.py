@@ -289,7 +289,7 @@ class HtmlTests(unittest.TestCase):
         data = re.search(r'<script type="application/json" id="crab-data">(.*?)</script>', page, re.S).group(1)
         self.assertIn("\\u003c/script\\u003e", data)
         self.assertIn(hostile, json.loads(data)["findings"][7]["location"])
-        scripts = re.findall(r"<script>(.*?)</script>", page, re.S)
+        scripts = re.findall(r"<script>(.*?)</script>", page, re.S | re.IGNORECASE)
         self.assertEqual(len(scripts), 1)
         digest = base64.b64encode(hashlib.sha256(scripts[0].encode("utf-8")).digest()).decode()
         csp = re.search(r'<meta http-equiv="Content-Security-Policy" content="([^"]+)">', page).group(1)
