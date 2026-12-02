@@ -245,6 +245,20 @@ class DiscoveryTests(Folder):
         self.assertEqual(result.report["imports"][0]["reason"], "inventory_truncated")
         self.assertEqual(exit_status(reevaluate(result.report)), 2)
 
+    def test_checkov_without_report_preserves_framework_failure_and_offline_skip(self):
+        from crab_risk_scan.pipeline import execute
+        (self.target / "Chart.yaml").write_text("apiVersion: v2\n")
+        (self.target / "other.yaml").write_text("{}\n")
+        for limit, reason in ((1, "inventory_truncated"), (2, "not_installed")):
+            with self.subTest(reason=reason), mock.patch.object(engines, "FILE_LIMIT", limit), \
+                    mock.patch.object(engines, "discover", return_value=(None, "not_installed")):
+                result = execute(ScanOptions(self.target, engines="checkov"))
+                self.assertEqual(result.exit_code, 2)
+                self.assertEqual(result.report["imports"][0]["frameworks"], [
+                    {"framework": "cloudformation", "status": "failed", "reason": reason},
+                    {"framework": "kubernetes", "status": "failed", "reason": reason},
+                    {"framework": "helm", "status": "skipped", "reason": "offline"}])
+
     def fake(self, folder):
         folder.mkdir(parents=True, exist_ok=True)
         path = folder / engines.executable_name("gitleaks")
@@ -483,7 +497,7 @@ class LockFileTests(unittest.TestCase):
 
     def test_rule_pack_languages(self):
         suffixes = engines.rule_pack_suffixes()
-        self.assertTrue({".js", ".ts", ".rs"} <= suffixes)
+        self.assertTrue({".py", ".js", ".ts", ".rs"} <= suffixes)
 
 
 class CacheTests(unittest.TestCase):

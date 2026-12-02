@@ -201,6 +201,14 @@ def main(evidence, supplied=None, *, verify_dependencies=False):
             for backend in ("sqlite", "postgres"):
                 record["tests"][backend] = run_stack(backend, project + "-" + backend, env, scan_root, report, ids)
             record["tests"]["git_pinning"] = git_pinning(images["scanner"], project)
+            # Use the same installed scanner and image digest as the database-backed check.
+            milestone = evidence / "milestone"
+            milestone.mkdir()
+            run("docker", "run", "--rm", "--network", "none", "--user", f"{os.getuid()}:{os.getgid()}",
+                "-e", "HOME=/tmp", "-v", f"{ROOT / 'tests/deployment'}:/checks:ro",
+                "-v", f"{milestone}:/evidence", "--entrypoint", "python", images["scanner"],
+                "-I", "/checks/milestone.py", "/evidence/reports")
+            record["tests"]["milestone_pairs"] = "passed"
         if verify_dependencies:
             record["tests"]["pip_check"] = []
             check_dependencies(images, record["tests"]["pip_check"])

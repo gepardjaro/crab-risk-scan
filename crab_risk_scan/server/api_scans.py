@@ -5,7 +5,7 @@ from fastapi import APIRouter, Depends, Query
 from fastapi.responses import Response
 from sqlalchemy import func, not_, or_, select
 
-from ..policy import comparable_producers, stable_ids, verified_absence
+from ..policy import comparable_scopes, stable_ids, verified_absence
 from . import service
 from .auth import Paging, Principal, get_db, get_principal, load_project
 from .db import Finding, Project, ProjectException, Scan, utcnow
@@ -118,7 +118,7 @@ def compare(scan_id: int, base: int = Query(...), db=Depends(get_db), principal:
     keys = {project.id: project.key}
     base_summary, head_summary = service.summaries(db, [base_scan, head_scan], keys)
     head_report = service.unpack(head_scan.report_gz)
-    covered = comparable_producers(service.unpack(base_scan.report_gz), head_report)
+    covered = comparable_scopes(service.unpack(base_scan.report_gz), head_report)
     disabled = set(head_report["policy"].get("disabled_rules", []))
     missing = [(f, row) for f, row in previous if f["fingerprint"] not in same]
     return {

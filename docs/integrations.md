@@ -32,7 +32,7 @@ An engine without matching files is `skipped` with reason `not_applicable` in ev
 
 | Engine | Producer | Pinned | Runs when the target has | Offline and isolation flags | Exit status classification |
 |---|---|---|---|---|---|
-| opengrep | opengrep | 2.0.0 | Files in the languages of the packaged `opengrep-v1.yml` pack | `--no-git-ignore`, `--disable-nosem`, `--x-ignore-semgrepignore-files`. The pack is copied into the private cwd. | 0 complete, any other value failed |
+| opengrep | opengrep | 2.0.0 | Files in the languages of the packaged `opengrep-v1.yml` pack | `--enable-interfile` for rules that opt in; `--project-root` resolves modules from the scan target, even inside a larger checkout. `--no-git-ignore`, `--disable-nosem`, `--x-ignore-semgrepignore-files`. The pack is copied into the private cwd. | 0 complete, any other value failed |
 | bandit | bandit | 1.9.4 | `.py`, `.pyw` | `--ini` with an empty private file (ignores the target `.bandit`), `--ignore-nosec` | 0 or 1 complete, other failed |
 | gitleaks | gitleaks | 8.28.0 | Any file | `dir` mode, `--redact`, `--config` with a private `[extend] useDefault = true` file (ignores the target `.gitleaks.toml`), `--ignore-gitleaks-allow`, `--exit-code 99` | 0 or 99 complete, other failed |
 | checkov | checkov | 3.2.495 | Terraform, Bicep, Dockerfile, GitHub Actions, YAML or JSON; Helm charts only with `--online` | `--directory=DIR` as one token plus an empty private `--config-file`, so Checkov does not load the target `.checkov.yaml`. Also `--skip-download`, `--skip-results-upload`, `--download-external-modules false`, `--compact`, `--soft-fail`, and `--framework` limited to the file types present. The `helm` framework runs `helm template --dependency-update`, which downloads chart dependencies and writes them into the target, so it is selected only with `--online`. | 0 complete, other failed |
@@ -101,12 +101,23 @@ Paths in imported reports are checked without touching the file system. An absol
 | `--trivy` | Trivy schema 2 filesystem JSON with language-package results | Use `--scanners vuln --pkg-types library` |
 | `--trivy-image` | Trivy schema 2 `container_image` JSON | Requires one manifest digest in `Metadata.RepoDigests` |
 | `--gitleaks` | Gitleaks v8 JSON array | Secret values, matches and commit metadata are discarded |
-| `--checkov` | Checkov JSON block or array of framework blocks | Imports failed_checks and flags parsing errors |
+| `--checkov` | Checkov JSON block or array of framework blocks | Imports failed checks and [coverage by framework](coverage.md#checkov-framework-coverage); parsing errors mark the input partial |
 | `--shellcheck` | ShellCheck JSON array | Imports a security-relevant subset |
 | `--psscriptanalyzer` | JSON from the packaged exporter | `pwsh -NoProfile -File "$(dirname "$(crab-risk-scan rules)")/engines/psscriptanalyzer.ps1" "$TARGET" ps.json -ModuleManifest "$TRUSTED_PSSA_MANIFEST"` |
 | `--sarif` | SARIF 2.1.0 from any producer | Normalized into findings by rule ID, level and location |
 
 A malformed or out-of-scope report produces an `invalid_report` error for that input and keeps results from the others.
+
+To try a saved Opengrep 2.0.0 trace without installing the engine, import the captured two-file Python fixture:
+
+```sh
+crab-risk-scan scan tests/fixtures/opengrep-flow/target --engines none \
+  --opengrep tests/fixtures/opengrep-flow/native.json --output report.json --output report.sarif
+```
+
+The default policy exits 1 for the finding. Compare its JSON `data_flow` with its SARIF `codeFlows`; neither contains the native trace's source snippets.
+
+If a supplied trace is malformed, refers outside the checkout, or lacks a source or sink, CRAB keeps the primary finding without `data_flow` and marks the import partial (exit 2). A finding with no supplied trace is not an error.
 
 ## Run manifest
 

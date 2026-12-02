@@ -220,6 +220,8 @@ def fixed_entry(hit):
             or entry["category"] not in CATEGORIES.values()
             or not (entry["line"] is None or (type(entry["line"]) is int and entry["line"] >= 1))):
         raise ValueError("invalid base finding")
+    if hit["producer"] == "checkov" and "framework" in hit:
+        entry["framework"] = token(hit["framework"])
     if hit.get("package") is not None:
         pkg = hit["package"]
         purl = pkg.get("purl")
@@ -230,8 +232,8 @@ def fixed_entry(hit):
     return entry
 
 
-def comparable_producers(base, head):
-    """Producers with evidence of equivalent scope and successful head coverage."""
+def comparable_scopes(base, head):
+    """Comparable (producer, framework) pairs; only Checkov subdivides by framework."""
     if (not head.get("target") or base.get("target") != head["target"]
             or base.get("repository") != head.get("repository")
             or (head.get("policy", {}).get("disabled_findings") and "disabled_rules" not in head["policy"])
@@ -240,7 +242,7 @@ def comparable_producers(base, head):
     blocked = {e.get("producer", "crab") for e in head["errors"]}
     covered = set()
     if base.get("tool") == head.get("tool") and "crab" not in blocked:
-        covered.add("crab")
+        covered.add(("crab", None))
     for producer in {entry["producer"] for entry in head["imports"]} - blocked:
         old = [e for e in base.get("imports", []) if e["producer"] == producer]
         new = [e for e in head["imports"] if e["producer"] == producer]
@@ -251,7 +253,12 @@ def comparable_producers(base, head):
         if (a["origin"] == b["origin"] == "engine" and a["status"] == b["status"] == "complete"
                 and a.get("rule_pack") == b.get("rule_pack") and a.get("producer_version") == b.get("producer_version")
                 and (a.get("targets") is None or (b.get("targets") or 0) >= a["targets"])):
-            covered.add(producer)
+            if producer == "checkov":
+                # The engine may have completed without evaluating the base finding's framework.
+                covered.update((producer, row["framework"]) for row in b.get("frameworks", [])
+                               if row["status"] == "complete")
+            else:
+                covered.add((producer, None))
     return covered
 
 
@@ -260,7 +267,9 @@ def stable_ids(findings):
 
 
 def verified_absence(finding, covered, stable, disabled):
-    return (finding["fingerprint"] in stable and finding["producer"] in covered and finding["rule"] != LICENSE_RULE
+    producer = finding["producer"]
+    scope = (producer, finding.get("framework") if producer == "checkov" else None)
+    return (finding["fingerprint"] in stable and scope in covered and finding["rule"] != LICENSE_RULE
             and finding["category"] != "container" and f"{finding['producer']}/{finding['rule']}" not in disabled)
 
 
@@ -487,7 +496,7 @@ def evaluate(report, *, policy=None, exceptions=None, fail_on=None, new_since=No
     # 4. Comparison with a base report.
     if "base" in loaded:
         base_revision, base, base_report = loaded["base"]
-        covered = comparable_producers(base_report, report)
+        covered = comparable_scopes(base_report, report)
         stable = stable_ids(base_report["findings"])
         same = stable & stable_ids(kept)
         for hit in kept:

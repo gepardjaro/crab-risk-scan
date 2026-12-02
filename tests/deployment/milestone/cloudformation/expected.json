@@ -1,0 +1,13 @@
+{
+  "engine": "checkov",
+  "findings": [
+    {
+      "rule": "CKV_AWS_21",
+      "kind": "vulnerability",
+      "path": "bucket.yaml",
+      "line": 3,
+      "framework": "cloudformation",
+      "resource": "AWS::S3::Bucket.ExampleBucket"
+    }
+  ]
+}

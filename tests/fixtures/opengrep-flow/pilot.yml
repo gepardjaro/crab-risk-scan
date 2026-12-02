@@ -1,0 +1,13 @@
+# Fixture-only rule; the cursor is a no-op, not a database connection.
+rules:
+  - id: fixture-request-to-stub
+    message: Synthetic request reaches the stub sink.
+    severity: WARNING
+    languages: [python]
+    mode: taint
+    options:
+      interfile: true
+    pattern-sources:
+      - pattern: request.args.get(...)
+    pattern-sinks:
+      - pattern: StubCursor().execute(...)
