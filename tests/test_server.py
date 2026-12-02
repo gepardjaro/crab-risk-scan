@@ -730,13 +730,31 @@ class DashboardTests(ServerCase):
 
 class WebUiTests(ServerCase):
     def test_rejects_unsafe_route_paths_before_filesystem_access(self):
-        with mock.patch.object(Path, "is_file", side_effect=AssertionError("filesystem lookup")), \
-                mock.patch.object(Path, "resolve", side_effect=AssertionError("filesystem lookup")):
+        with mock.patch("starlette.staticfiles.StaticFiles.lookup_path",
+                        side_effect=AssertionError("filesystem lookup")):
             for path in ("%2F%2Fexample.invalid/share", "%5C%5Cexample.invalid%5Cshare",
                          "%2Fabsolute", "C%3Arelative", "assets/%2E%2E/other", "assets/NUL.txt",
                          "assets/file%20", "assets/file."):
                 with self.subTest(path=path):
                     self.assertEqual(self.client.get("/" + path).status_code, 404)
+
+    def test_static_symlinks_stay_inside_web_root(self):
+        static = self.settings.static_dir
+        (static / "assets").mkdir(parents=True)
+        index = static / "index.html"
+        outside = self.base / "outside.txt"
+        outside.write_text(CANARY, encoding="utf-8")
+        try:
+            index.symlink_to(outside)
+        except OSError as error:
+            self.skipTest(f"symlink creation unavailable: {error}")
+        self.assertNotIn(CANARY, self.client.get("/").text)
+        self.assertEqual(self.client.get("/projects/demo").status_code, 404)
+        index.unlink()
+        index.write_text("SPA", encoding="utf-8")
+        (static / "assets" / "link.txt").symlink_to(outside)
+        self.assertEqual(self.client.get("/assets/link.txt").status_code, 404)
+        self.assertEqual(self.client.get("/projects/demo").text, "SPA")
 
     def test_placeholder_without_assets(self):
         response = self.client.get("/")
