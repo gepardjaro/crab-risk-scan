@@ -1,5 +1,4 @@
 """Serve the built WebUI with an SPA fallback to index.html for non-API paths."""
-from pathlib import Path
 
 try:
     from ntpath import isreserved as windows_reserved
@@ -9,7 +8,10 @@ except ImportError:  # Python 3.11 and 3.12
     def windows_reserved(part):
         return part.endswith((" ", ".")) or PureWindowsPath(part).is_reserved()
 
-from fastapi.responses import FileResponse, HTMLResponse
+from fastapi import Request
+from fastapi.responses import HTMLResponse
+from starlette.exceptions import HTTPException
+from starlette.staticfiles import StaticFiles
 
 from .service import ApiError
 
@@ -30,25 +32,31 @@ NO_CACHE = {"Cache-Control": "no-cache"}
 
 
 def register(app, static_dir):
-    static_dir = Path(static_dir)
+    files = StaticFiles(directory=static_dir, check_dir=False, follow_symlink=False)
 
     @app.api_route("/{path:path}", methods=["GET", "HEAD"], include_in_schema=False)
-    def webui(path: str):
+    async def webui(path: str, request: Request):
         # The router supplies decoded URL paths. Reject filesystem syntax before any lookup.
         if (path == "api" or path.startswith(("api/", "/")) or "\\" in path or ":" in path
                 or "\x00" in path or any(part == ".." or windows_reserved(part) for part in path.split("/"))):
             raise ApiError(404, "Not Found")
-        index = static_dir / "index.html"
-        if not index.is_file():
-            if path == "":
+        try:
+            index = await files.get_response("index.html", request.scope)
+        except HTTPException as error:
+            if error.status_code != 404:
+                raise
+            if not path:
                 return HTMLResponse(PLACEHOLDER)
-            raise ApiError(404, "Not Found")
-        root = static_dir.resolve()
+            raise ApiError(404, "Not Found") from None
+
         if path:
-            candidate = (static_dir / path).resolve()
-            if candidate.is_relative_to(root) and candidate.is_file():
-                headers = IMMUTABLE if path.startswith("assets/") else NO_CACHE
-                return FileResponse(candidate, headers=headers)
-            if path.startswith("assets/"):
-                raise ApiError(404, "Not Found")
-        return FileResponse(index, headers=NO_CACHE)
+            try:
+                response = await files.get_response(path, request.scope)
+            except HTTPException as error:
+                if error.status_code != 404 or path.startswith("assets/"):
+                    raise
+            else:
+                response.headers.update(IMMUTABLE if path.startswith("assets/") else NO_CACHE)
+                return response
+        index.headers.update(NO_CACHE)
+        return index
