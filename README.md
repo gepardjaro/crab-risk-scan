@@ -16,16 +16,18 @@ crab-risk-scan scan examples/demo --engines none --trivy examples/trivy-fs.json 
 
 The first scan reports two medium review findings from the built-in rules. The second imports a saved Trivy report, ranks its synthetic high-severity advisory first and writes Markdown and SARIF files. Both exit 1 because the default policy fails on any finding. For scanning another checkout, run the installed command from a trusted working directory.
 
-To run the external engines as well, install the pinned versions once, prepare the offline vulnerability databases and scan:
+Prepare external engines and databases on a **connected** staging system. The following commands assume the installed CLI is on `PATH`:
 
 ```sh
-crab-risk-scan engines install --dest ~/.crab/engines
-export CRAB_ENGINE_DIR=~/.crab/engines/bin
-crab-risk-scan db update
-crab-risk-scan scan /path/to/checkout --sbom --output-dir crab-results
+crab-risk-scan engines install --dest "$HOME/.crab/engines"
+export CRAB_ENGINE_DIR="$HOME/.crab/engines/bin"
+export CRAB_CACHE_DIR="$HOME/.crab/cache"
+crab-risk-scan db update --cache-dir "$CRAB_CACHE_DIR"
 ```
 
-`engines install` verifies every download against the SHA-256 digests in `crab_risk_scan/engines.lock.json`. `db update` is the only networked step. Scans run engines with offline flags, and engines that are not installed are recorded as skipped.
+The [engine lock](crab_risk_scan/engines.lock.json) pins release assets by SHA-256; Bandit and Checkov use separate hash-locked wheel lists. The database contents roll independently. Transfer the prepared runtime and the **whole cache** to the offline host, outside the target checkout. Use a matching platform and installation paths (the pip-engine launchers reference their virtual environments), or transfer a scanner image built with `PREFETCH_DB=true`. Point `CRAB_ENGINE_DIR` and `CRAB_CACHE_DIR` at the transferred directories; `--cache-dir` overrides the cache location.
+
+Run `crab-risk-scan scan /path/to/checkout --sbom --output-dir crab-results` from a trusted directory. Scans use offline flags by default; use `--network none` with the container to enforce isolation. The default `--engines auto` skips missing engines; use `--engines all` or name required engines to fail on a missing applicable engine. An installed database-backed engine missing its required offline database fails the scan (exit 2), even in `auto`. See [installation and engine selection](docs/integrations.md) and the [0.3.0 release decision](docs/release-0.3.0.md).
 
 ## Execution modes
 
@@ -65,7 +67,7 @@ To look up a finding by its rule ID, see the [detection rule reference](docs/det
 
 ## Policy and exceptions
 
-A versioned policy file sets the severity threshold and gates for secrets, malicious packages, known exploited vulnerabilities, EPSS scores, denied licenses, per-severity counts and new findings only. It can disable rules and override severities. A versioned exceptions file records reviewed findings as accepted, false positive or not affected, with a reviewer, reason, optional ticket and optional expiry. Fingerprints do not depend on line numbers, so an exception survives unrelated edits. Expired and unmatched exceptions are reported. See [integrations and policy](docs/integrations.md).
+A versioned policy file sets the severity threshold and gates for secrets, malicious packages, known exploited vulnerabilities, EPSS scores, denied licenses, per-severity counts and new findings only. By default unsuppressed review signals count (`include_review: true`); setting it to `false` leaves them in the report but excludes them from gates. A versioned exceptions file records reviewed findings as accepted, false positive or not affected, with a reviewer, reason, optional ticket and optional expiry. Source fingerprints survive unrelated line shifts. Credential exceptions additionally require readable source and a project-specific key; expired and unmatched exceptions are reported. See [integrations and policy](docs/integrations.md).
 
 ```sh
 crab-risk-scan scan . --policy crab-policy.json --exceptions crab-exceptions.json --new-since main-report.json --epss epss.csv.gz --kev kev.json

@@ -19,7 +19,7 @@ Release wheels and the server image contain the WebUI. A source checkout needs `
 
 From a clean checkout on a Linux Docker host with Buildx, Compose v2 and Python 3.10+, run `python3 tests/deployment/smoke.py /tmp/crab-offline-evidence` with a new output directory. The build needs network access for the pinned images, engines and rolling advisory databases. The scanner runs the dependency fixture with `--network none`. The harness then exercises the shipped Compose services with fresh SQLite and PostgreSQL volumes, checks both report exports and the SBOM, and verifies a real Git checkout on a separate internal network. It removes its own containers, volumes, networks and image tags when finished.
 
-The [Offline deployment workflow](https://github.com/jarhu/crab-risk-scan/actions/workflows/offline-deployment.yml) runs the same command. Its artifact contains the tested commit, CI attempt URL, build arguments, base image references, Docker tooling versions, dependency lock hashes, image manifest and config digests, database hashes, offline report and per-backend results. Use a passing artifact for the exact candidate commit during release qualification. Rolling database updates can change advisory counts between builds.
+The [Offline deployment workflow](https://github.com/jarhu/crab-risk-scan/actions/workflows/offline-deployment.yml) records the commit, CI attempt URL, build inputs, Docker versions, digests, database hashes, offline report and per-backend results. Release checks also verify installed package versions and dependency compatibility. To repeat against registry artifacts, add `--check-dependencies --scanner-image REPO@sha256:DIGEST --server-image REPO@sha256:DIGEST`. This mode pulls the native platform from each release index and never builds, retags or removes the supplied images. Only a passing run for the exact release artifacts counts; rolling advisory counts can change between builds.
 
 ## Docker Compose
 
@@ -47,11 +47,9 @@ export CRAB_WORKER_TOKEN="$(docker compose exec -T api cat /var/lib/crab/worker.
 docker compose up -d worker
 ```
 
-The worker network is internal, so workers have no internet access. Prepare the vulnerability databases into the cache volume from a networked container, for example `docker compose run --rm --no-deps --network bridge --entrypoint crab-risk-scan worker db update`, or build the scanner image with `PREFETCH_DB=true`. Git jobs need network access to the git host: attach the worker to a network that reaches it, add `--allow-git` to its command and list the host in `CRAB_GIT_HOSTS`. `CRAB_WORKERS` sets the number of worker replicas.
+The worker network is internal. For the default Compose project `crab`, build the worker and seed its cache from a connected host: `docker compose build worker`, then `docker run --rm --network bridge -v crab_crab-cache:/opt/crab/cache crab-risk-scan:local db update`. If you override the Compose project name, substitute its cache volume. Alternatively use `docker compose build --build-arg PREFETCH_DB=true worker` before creating a fresh cache volume; an existing volume masks the image's cache. Git jobs need a network that reaches the allow-listed Git host, `--allow-git` on the worker command and the host in `CRAB_GIT_HOSTS`. `CRAB_WORKERS` sets the number of worker replicas.
 
 For PostgreSQL, set `POSTGRES_PASSWORD` and `CRAB_DATABASE_URL=postgresql+psycopg://crab:<password>@db:5432/crab` in `.env`, then run `docker compose --profile postgres up -d --build`.
-
-The Docker files were written for this release but are not exercised by the test suite.
 
 ## Configuration
 
