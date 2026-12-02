@@ -2,6 +2,11 @@ name: Offline deployment
 on:
   workflow_dispatch:
   workflow_call:
+    inputs:
+      release-checks:
+        type: boolean
+        default: false
+        description: Test both release architectures and check installed dependency metadata
   pull_request:
     paths:
       - '.github/workflows/offline-deployment.yml'
@@ -18,19 +23,28 @@ permissions:
 
 jobs:
   smoke:
-    name: Offline scanner, SQLite and PostgreSQL
-    runs-on: ubuntu-latest
+    name: Offline scanner, SQLite and PostgreSQL (${{ matrix.runner }})
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: ${{ fromJSON(inputs.release-checks && '["ubuntu-latest","ubuntu-24.04-arm"]' || '["ubuntu-latest"]') }}
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - name: Build images and exercise deployed services
-        run: python3 tests/deployment/smoke.py "$RUNNER_TEMP/offline-evidence"
+        env:
+          RELEASE_CHECKS: ${{ inputs.release-checks }}
+        run: |
+          args=()
+          if [[ "$RELEASE_CHECKS" == true ]]; then args+=(--check-dependencies); fi
+          python3 tests/deployment/smoke.py "$RUNNER_TEMP/offline-evidence" "${args[@]}"
       - name: Save image digests, build inputs and smoke results
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: offline-deployment-${{ github.run_id }}-${{ github.run_attempt }}
+          name: offline-deployment-${{ runner.arch }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/offline-evidence/
           if-no-files-found: error

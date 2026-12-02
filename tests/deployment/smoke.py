@@ -1,9 +1,12 @@
-"""Build the operator images, exercise them, and write release qualification evidence."""
+"""Exercise locally built or digest-pinned operator images and write qualification evidence."""
 import argparse
 import hashlib
+import ipaddress
 import json
 import os
 import platform
+import re
+import runpy
 import shutil
 import subprocess
 import tempfile
@@ -36,6 +39,54 @@ def build(role, image, evidence):
             "build_args": args, "dockerfile": str(dockerfile.relative_to(ROOT)),
             "base_images": [line.split("=", 1)[1] for line in dockerfile.read_text().splitlines()
                             if line.startswith("ARG ") and "_IMAGE=" in line]}
+
+
+def image_ref(value):
+    # Docker repository path components; a registry (including its optional port) precedes the path.
+    component = r"[a-z0-9]+(?:(?:[._]|__|-+)[a-z0-9]+)*"
+    label = r"[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?"
+    host = rf"(?:{label}(?:\.{label})*|\[[A-Fa-f0-9:]+\])"
+    repository = rf"(?:{host}(?::[0-9]+)?/)?{component}(?:/{component})*"
+    if not re.fullmatch(rf"{repository}@sha256:[0-9a-f]{{64}}", value) or len(value.split("@")[0]) > 255:
+        raise argparse.ArgumentTypeError("expected REPO@sha256:<64 lowercase hexadecimal digits> (no tag)")
+    if value.startswith("["):
+        try:
+            ipaddress.IPv6Address(value[1:value.index("]")])
+        except ValueError as exc:
+            raise argparse.ArgumentTypeError("invalid IPv6 registry address") from exc
+    return value
+
+
+def pull(image, native):
+    run("docker", "pull", "--platform", native, image)
+    info, = json.loads(output("docker", "image", "inspect", image))
+    repo, digest = image.split("@")
+    if f"{info['Os']}/{info['Architecture']}" != native:
+        raise RuntimeError(f"pulled image is not the native {native} image: {image}")
+    if not any(ref.endswith("@" + digest) for ref in info["RepoDigests"]):
+        raise RuntimeError(f"pulled image does not list the requested registry digest: {image}")
+    # On a containerd-backed daemon .Id can be the index, not the platform config.
+    # Fetch only manifest metadata by digest (no layers and no build).
+    inspect = ("docker", "buildx", "imagetools", "inspect", "--raw")
+    index = json.loads(output(*inspect, image))
+    children = index.get("manifests", [])
+    platforms = {(p.get("os"), p.get("architecture")) for m in children if (p := m.get("platform"))}
+    if not {("linux", "amd64"), ("linux", "arm64")} <= platforms:
+        raise RuntimeError(f"release index lacks linux/amd64 or linux/arm64: {image}")
+    candidates = [m for m in children if m.get("platform", {}).get("os") == info["Os"]
+                  and m["platform"].get("architecture") == info["Architecture"]]
+    if len(candidates) != 1:
+        candidates = [m for m in candidates if m["platform"].get("variant") == info.get("Variant")]
+    if len(candidates) != 1:
+        raise RuntimeError(f"cannot identify a unique pulled platform for {image}")
+    manifest_digest = candidates[0]["digest"]
+    manifest = json.loads(output(*inspect, f"{repo}@{manifest_digest}"))
+    config_digest = manifest["config"]["digest"]
+    if info["Id"] not in (digest, manifest_digest, config_digest):
+        raise RuntimeError(f"local image ID does not match the pulled artifact: {image}")
+    return {"pulled_ref": image, "registry_digest": digest, "image_id": info["Id"],
+            "platform_manifest_digest": manifest_digest, "config_digest": config_digest,
+            "os": info["Os"], "architecture": info["Architecture"]}
 
 
 def offline(image, directory, evidence):
@@ -82,23 +133,55 @@ def git_pinning(image, project):
         run("docker", "network", "rm", network)
 
 
-def main(evidence):
+def check_dependencies(images, results):
+    lock = json.loads((ROOT / "crab_risk_scan/engines.lock.json").read_text())
+    venvs = [(role, "/opt/crab/venv") for role in images]
+    venvs.extend(("scanner", f"/opt/crab/engines/venvs/{name}") for name, engine in lock["engines"].items()
+                 if engine["install"] == "pip")
+    for role, venv in venvs:
+        result = subprocess.run(["docker", "run", "--rm", "--network", "none", "--entrypoint",
+                                 f"{venv}/bin/python", images[role], "-m", "pip", "check"],
+                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        results.append({"role": role, "venv": venv, "exit": result.returncode, "output": result.stdout.strip()})
+    failures = [f"{r['role']}:{r['venv']}" for r in results if r["exit"] != 0]
+    if failures:
+        raise RuntimeError(f"pip check failed in {', '.join(failures)}; see qualification.json")
+
+
+def main(evidence, supplied=None, *, verify_dependencies=False):
+    if not __debug__:
+        raise RuntimeError("deployment qualification requires Python assertions; disable optimization")
     evidence.mkdir(parents=True, exist_ok=False)
     project = "crab-smoke-" + uuid.uuid4().hex[:12]
-    images = {role: project + ":" + role for role in ("server", "scanner")}
+    images = supplied or {role: project + ":" + role for role in ("server", "scanner")}
     inputs = ["compose.yaml", "pyproject.toml", "web/package-lock.json", "crab_risk_scan/engines.lock.json",
               *[str(p.relative_to(ROOT)) for p in sorted((ROOT / "deployments/docker").glob("requirements-*.txt"))],
               *[str(p.relative_to(ROOT)) for p in sorted((ROOT / "crab_risk_scan/engines").glob("*-requirements.txt"))]]
-    record = {"commit": output("git", "rev-parse", "HEAD"), "architecture": platform.machine(),
-              "docker": output("docker", "--version"), "compose": output("docker", "compose", "version"),
-              "buildx": output("docker", "buildx", "version"), "images": {}, "tests": {},
-              "input_sha256": {p: hashlib.sha256((ROOT / p).read_bytes()).hexdigest() for p in inputs}}
+    record = {"image_source": "published" if supplied else "local_build", "architecture": platform.machine(),
+              "images": {}, "tests": {}, "passed": False}
+    if supplied:
+        record["requested_images"] = supplied
     if os.getenv("GITHUB_RUN_ID"):
         record["ci_run"] = (f"{os.environ['GITHUB_SERVER_URL']}/{os.environ['GITHUB_REPOSITORY']}"
                             f"/actions/runs/{os.environ['GITHUB_RUN_ID']}/attempts/{os.environ['GITHUB_RUN_ATTEMPT']}")
     try:
+        record["commit"] = output("git", "rev-parse", "HEAD")
+        record["docker"] = output("docker", "--version")
+        record["compose"] = output("docker", "compose", "version")
+        record["buildx"] = output("docker", "buildx", "version")
+        record["input_sha256"] = {p: hashlib.sha256((ROOT / p).read_bytes()).hexdigest() for p in inputs}
+        if supplied:
+            record["docker_platform"] = output("docker", "version", "--format", "{{.Server.Os}}/{{.Server.Arch}}")
         for role, image in images.items():
-            record["images"][role] = build(role, image, evidence)
+            record["images"][role] = pull(image, record["docker_platform"]) if supplied else build(role, image, evidence)
+        if supplied or verify_dependencies:
+            expected = runpy.run_path(str(ROOT / "crab_risk_scan/__init__.py"))["__version__"]
+            for role, image in images.items():
+                version = output("docker", "run", "--rm", "--network", "none", "--entrypoint", "/opt/crab/venv/bin/python",
+                                 image, "-I", "-c", "from importlib.metadata import version; print(version('crab-risk-scan'))")
+                record["images"][role]["version"] = version
+                if version != expected:
+                    raise RuntimeError(f"{role}: expected CRAB {expected}, found {version}")
         with tempfile.TemporaryDirectory() as tmp:
             directory = Path(tmp)
             report = offline(images["scanner"], directory, evidence)
@@ -117,19 +200,46 @@ def main(evidence):
             shutil.copytree(ROOT / "examples/inventory", target)
             shutil.copy(ROOT / "examples/demo/client.py", target)
             env = dict(os.environ, SMOKE_SERVER_IMAGE=images["server"], SMOKE_SCANNER_IMAGE=images["scanner"])
+            ids = {role: {data[key] for key in ("image_id", "config_digest", "platform_manifest_digest", "registry_digest")}
+                   for role, data in record["images"].items()} if supplied else None
             for backend in ("sqlite", "postgres"):
-                record["tests"][backend] = run_stack(backend, project + "-" + backend, env, scan_root, report)
+                record["tests"][backend] = run_stack(backend, project + "-" + backend, env, scan_root, report, ids)
             record["tests"]["git_pinning"] = git_pinning(images["scanner"], project)
+            # Use the same installed scanner and image digest as the database-backed check.
+            milestone = evidence / "milestone"
+            milestone.mkdir()
+            run("docker", "run", "--rm", "--network", "none", "--user", f"{os.getuid()}:{os.getgid()}",
+                "-e", "HOME=/tmp", "-v", f"{ROOT / 'tests/deployment'}:/checks:ro",
+                "-v", f"{milestone}:/evidence", "--entrypoint", "python", images["scanner"],
+                "-I", "/checks/milestone.py", "/evidence/reports")
+            record["tests"]["milestone_pairs"] = "passed"
+        if verify_dependencies:
+            record["tests"]["pip_check"] = []
+            check_dependencies(images, record["tests"]["pip_check"])
         record["passed"] = True
     finally:
-        record.setdefault("passed", False)
         (evidence / "qualification.json").write_text(json.dumps(record, indent=2) + "\n")
-        for image in images.values():
-            subprocess.run(["docker", "image", "rm", image], check=False)
+        if not supplied and "docker" in record:
+            for image in images.values():
+                subprocess.run(["docker", "image", "rm", image], check=False)
     print(json.dumps(record["tests"], indent=2))
 
 
-if __name__ == "__main__":
+def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("evidence", type=Path, help="new directory for build metadata, reports and test results")
-    main(parser.parse_args().evidence.resolve())
+    parser.add_argument("evidence", type=Path, help="new directory for image evidence, reports and test results")
+    parser.add_argument("--check-dependencies", action="store_true",
+                        help="also run offline pip check in the application and pip engine environments")
+    for role in ("scanner", "server"):
+        parser.add_argument(f"--{role}-image", type=image_ref, metavar="REPO@sha256:DIGEST",
+                            help=f"pull this exact published {role} image instead of building")
+    args = parser.parse_args(argv)
+    if (args.scanner_image is None) != (args.server_image is None):
+        parser.error("--scanner-image and --server-image must be supplied together")
+    return args
+
+
+if __name__ == "__main__":
+    args = parse_args()
+    supplied = {"server": args.server_image, "scanner": args.scanner_image} if args.server_image else None
+    main(args.evidence.resolve(), supplied, verify_dependencies=args.check_dependencies)

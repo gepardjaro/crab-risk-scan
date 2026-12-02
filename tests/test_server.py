@@ -141,7 +141,7 @@ class HealthAndAuthTests(ServerCase):
         self.assertEqual(locked.status_code, 429)
         self.assertGreater(int(locked.headers["retry-after"]), 0)
 
-    def test_bootstrap_prints_generated_password_once(self):
+    def test_bootstrap_keeps_generated_password_out_of_diagnostics(self):
         settings = Settings(database_url=f"sqlite:///{(self.base / 'boot.db').as_posix()}", data_dir=self.base,
                             scheduler=False, static_dir=self.base / "static")
         from crab_risk_scan.server.db import initialize, make_engine
@@ -149,9 +149,11 @@ class HealthAndAuthTests(ServerCase):
         try:
             sessions = initialize(engine)
             stream = io.StringIO()
-            self.assertEqual(bootstrap_admin(sessions, settings, stream), "admin")
-            password = stream.getvalue().rsplit(": ", 1)[1].strip()
-            self.assertGreaterEqual(len(password), 20)
+            password = "generated-bootstrap-test-secret"
+            with mock.patch("crab_risk_scan.server.app.generated_password", return_value=password):
+                self.assertEqual(bootstrap_admin(sessions, settings, stream), "admin")
+            self.assertNotIn(password, stream.getvalue())
+            self.assertIn("admin set-password admin", stream.getvalue())
             again = io.StringIO()
             self.assertIsNone(bootstrap_admin(sessions, settings, again))
             self.assertEqual(again.getvalue(), "")
@@ -1243,12 +1245,20 @@ class CliTests(unittest.TestCase):
             changed = self.run_cli("admin", "set-password", "frank", "--password-stdin", *common,
                                    stdin="another-password-1\n", env=env)
             self.assertEqual(changed.returncode, 0, changed.stderr)
-            token = self.run_cli("admin", "create-token", "ci-worker", "--scope", "worker", *common, env=env)
+            token_file = Path(temp) / "worker.token"
+            command = ("admin", "create-token", "ci-worker", "--scope", "worker", "--output-file", str(token_file))
+            token = self.run_cli(*command, *common, env=env)
             self.assertEqual(token.returncode, 0, token.stderr)
-            secret = token.stdout.strip()
+            secret = token_file.read_text(encoding="ascii").strip()
+            self.assertEqual(token.stdout, "")
+            self.assertNotIn(secret, token.stderr)
+            if os.name == "posix":
+                self.assertEqual(token_file.stat().st_mode & 0o077, 0)
+            self.assertEqual(self.run_cli(*command, *common, env=env).returncode, 2)
+            self.assertEqual(token_file.read_text(encoding="ascii").strip(), secret)
             self.assertTrue(secret.startswith("crab_"))
             listed = self.run_cli("admin", "list-tokens", *common, env=env)
-            self.assertIn("ci-worker", listed.stdout)
+            self.assertEqual(listed.stdout.count("ci-worker"), 1)
             self.assertIn(secret[:12], listed.stdout)
             self.assertNotIn(secret, listed.stdout)
             settings = Settings.from_env(data_dir=temp, environ={})

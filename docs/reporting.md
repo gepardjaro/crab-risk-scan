@@ -25,7 +25,7 @@ Every human-readable format uses the same summary model.
 |---|---|
 | Counts | Open (unsuppressed) findings by severity, category and kind |
 | Policy status | `incomplete` when the report has errors, else `passed` or `failed` |
-| Coverage | One row per import, with the findings that cite it |
+| Coverage | One row per import with the findings that cite it; Checkov also lists [framework status and observed counts](coverage.md#checkov-framework-coverage) |
 | Prioritization | KEV and malicious findings first, then severity, EPSS score and CVSS score |
 | Titles | `<advisory> in <package> <version>`, `Malicious package ...`, `Denied license ...`, or `producer/rule` |
 | Recommendations | Written by CRAB per category and signal; producer descriptions are never used |
@@ -40,7 +40,7 @@ Posture rating, first match wins:
 | Low | Open findings are low or informational only |
 | Minimal | No open findings |
 
-When a scanner was skipped for a reason other than `not_applicable`, failed or ran partially, or the report has errors, the rating is a lower bound and the report says so. A scanner skipped as `not_applicable` had nothing to scan and leaves coverage complete.
+When a scanner or framework was skipped for a reason other than `not_applicable`, failed or ran partially, or the report has errors, the rating is a lower bound and the report says so. A scanner skipped as `not_applicable` had nothing to scan and leaves coverage complete.
 
 ## Templates
 
@@ -89,10 +89,15 @@ Install the extra first: `pip install 'crab-risk-scan[docx]'`. Without it, DOCX 
 | `rules[].properties.security-severity` | The highest CVSS score in the rule's severity band, else critical 9.5, high 8.0, medium 5.5, unknown 5.0, low 3.0, info 1.0 |
 | `level` | critical and high `error`, medium and unknown `warning`, low and info `note` |
 | `partialFingerprints` | `crab/v2`: the CRAB fingerprint |
+| `codeFlows` | When an Opengrep finding has `data_flow`, one thread flow contains those locations in the same order |
 | `suppressions` | `external`, `accepted`, the exception reason as justification, and `exceptionStatus` in properties |
 | `versionControlProvenance` | When the report has a repository and a revision |
 | `automationDetails.id` | `crab-risk-scan/` |
 | `invocations` | `executionSuccessful` is false when the report has errors; errors and skipped scanners become notifications |
+
+In CRAB JSON, `findings[].data_flow` starts at the source, follows the intermediate steps reported by the engine, and ends at the sink. Each step contains only a repository-relative `path` and a one-based `line`; repeated locations are kept. Findings without a trace omit the field. Existing schema-3 reports need no migration.
+
+When loading a saved report, `crab-risk-scan report` rejects malformed `data_flow` evidence before writing any output. It does not repair paths or forward extra fields such as source snippets.
 
 Findings without a checkout location are image-internal packages and inventory license findings. GitHub rejects the whole SARIF file when one result lacks a physical location ([codeql-action#1738](https://github.com/github/codeql-action/issues/1738)), and GitLab drops such results. CRAB therefore gives them a synthetic, repository-relative location:
 

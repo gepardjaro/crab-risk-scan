@@ -84,6 +84,45 @@ class ReportTests(unittest.TestCase):
         self.assertEqual(data["target"], "demo")
         self.assertEqual(data["tool"]["name"], "crab-risk-scan")
 
+    def test_trace_survives_duplicate_import_without_changing_identity(self):
+        fixture = ROOT / "tests/fixtures/opengrep-flow"
+        capture = fixture / "native.json"
+        native = json.loads(capture.read_bytes())
+        del native["results"][0]["extra"]["dataflow_trace"]
+        with tempfile.TemporaryDirectory() as tmp:
+            legacy = save(tmp, "no-trace.json", native)
+            root = fixture / "target"
+            original, = self.scan(1, root, "--opengrep", legacy)["findings"]
+            for first, second in ((legacy, capture), (capture, legacy)):
+                with self.subTest(first=first.name):
+                    hit, = self.scan(1, root, "--opengrep", first, "--opengrep", second)["findings"]
+                    self.assertEqual(hit["fingerprint"], original["fingerprint"])
+                    self.assertEqual(hit["inputs"], [1, 2])
+                    self.assertEqual(hit["data_flow"][0], {"path": "handler.py", "line": 5})
+                    self.assertEqual(hit["data_flow"][-1], {"path": "database.py", "line": 7})
+
+    def test_schema_and_cli_reject_unsafe_flow_before_writing_outputs(self):
+        report = json.loads((ROOT / "tests/fixtures/report-v3.json").read_bytes())
+        source = {"path": "src/source.py", "line": 3}
+        sink = {"path": "sink.py", "line": 7}
+        bad_paths = ("/host/file.py", "C:/host/file.py", r"\\server\file.py", "a/../file.py",
+                     "./file.py", "a//file.py", "bad\ud800.py")
+        with tempfile.TemporaryDirectory() as tmp:
+            output, sarif = Path(tmp) / "output.json", Path(tmp) / "output.sarif"
+            for flow in ([source], [source, dict(sink, content="SYNTHETIC_CANARY")],
+                         [source, dict(sink, line=0)], *([source, dict(sink, path=p)] for p in bad_paths)):
+                with self.subTest(flow=flow):
+                    report["findings"][0]["data_flow"] = flow
+                    with self.assertRaises(jsonschema.ValidationError):
+                        validate(report)
+                    saved = save(tmp, "input.json", report)
+                    run = cli("report", saved, "--output", output, "--output", sarif)
+                    self.assertEqual(run.returncode, 2)
+                    self.assertNotIn("SYNTHETIC_CANARY", run.stderr)
+                    self.assertEqual(run.stdout, "")
+                    self.assertFalse(output.exists())
+                    self.assertFalse(sarif.exists())
+
     def test_invalid_and_clean_reports(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "report.json"
@@ -324,6 +363,75 @@ class ReportTests(unittest.TestCase):
             self.assertEqual(bom["bomFormat"], "CycloneDX")
             self.assertIn(("crab-demo-leaf", "1.0.0"),
                           [(pkg["name"], pkg.get("version")) for pkg in bom["components"]])
+
+
+class FrameworkCoverageTests(unittest.TestCase):
+    def report(self, doc, **meta):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            path = save(root, "checkov.json", doc)
+            return validate(collect({"files_scanned": 0, "errors": [], "findings": []}, root=root,
+                                    inputs=[("checkov", path, meta)]))
+
+    def test_quiet_summary_is_evidence_but_selection_is_not(self):
+        block = {"check_type": "kubernetes", "results": {"failed_checks": []}, "summary": {"passed": 3}}
+        report = self.report(block, origin="engine", status="complete", selected_frameworks=["kubernetes", "arm"],
+                             offline_helm=True)
+        self.assertEqual(report["errors"], [])
+        self.assertCountEqual(report["imports"][0]["frameworks"], [
+            {"framework": "arm", "status": "skipped", "reason": "not_reported"},
+            {"framework": "kubernetes", "status": "complete", "findings": 0},
+            {"framework": "helm", "status": "skipped", "reason": "offline"}])
+
+    def test_suppressed_checks_do_not_erase_evaluated_checks_or_leak_comments(self):
+        block = {"check_type": "kubernetes", "results": {"failed_checks": [],
+                 "skipped_checks": [{"check_id": "CKV_1", "suppress_comment": "SYNTHETIC_CANARY"}]}}
+        passed = {"check_type": "kubernetes", "results": {"failed_checks": []}, "summary": {"passed": 1}}
+        report = self.report([block, passed])
+        self.assertEqual(report["errors"], [])
+        self.assertEqual(report["imports"][0]["frameworks"], [
+            {"framework": "kubernetes", "status": "partial", "reason": "checks_skipped", "findings": 0}])
+        self.assertNotIn("SYNTHETIC_CANARY", json.dumps(report))
+
+    def test_multiple_blocks_preserve_evidence_and_incompleteness(self):
+        hit = {"check_id": "CKV_1", "file_path": "/main.tf", "file_line_range": [1, 1], "resource": "demo.test"}
+        blocks = [{"check_type": "terraform", "results": {"failed_checks": [hit]}},
+                  {"check_type": "terraform", "results": {"failed_checks": [], "parsing_errors": ["SYNTHETIC_CANARY"]}},
+                  {"check_type": "kubernetes", "results": {"failed_checks": [],
+                                                           "passed_checks": [{"check_id": "CKV_2"}]}},
+                  {"check_type": "helm", "results": {"failed_checks": []}, "summary": {"skipped": 1}},
+                  {"check_type": "arm", "results": {"failed_checks": []}}]
+        for doc in (blocks, list(reversed(blocks))):
+            report = self.report(doc)
+            self.assertEqual(report["imports"][0]["status"], "partial")
+            self.assertEqual(report["imports"][0]["frameworks"], [
+                {"framework": "arm", "status": "skipped", "reason": "no_checks"},
+                {"framework": "helm", "status": "skipped", "reason": "checks_skipped"},
+                {"framework": "kubernetes", "status": "complete", "findings": 0},
+                {"framework": "terraform", "status": "partial", "reason": "parsing_errors", "findings": 1}])
+            self.assertNotIn("SYNTHETIC_CANARY", json.dumps(report))
+
+    def test_unattributed_errors_and_truncation_are_not_clean(self):
+        meta = {"origin": "engine", "selected_frameworks": ["kubernetes"]}
+        report = self.report({"passed": 0, "failed": 0, "skipped": 0, "parsing_errors": 2}, **meta)
+        self.assertEqual(report["imports"][0]["frameworks"], [
+            {"framework": "kubernetes", "status": "partial", "reason": "parsing_errors"}])
+        block = {"check_type": "kubernetes", "results": {"failed_checks": []}, "summary": {"passed": 1}}
+        report = self.report(block, **meta, status="partial", reason="inventory_truncated")
+        self.assertEqual(report["imports"][0]["frameworks"], [
+            {"framework": "kubernetes", "status": "partial", "reason": "inventory_truncated", "findings": 0}])
+
+    def test_invalid_evidence_never_manufactures_coverage(self):
+        for results, summary in (({}, {"passed": -1}), ({}, {"passed": True}), ({}, {"failed": 2}),
+                                 ({"passed_checks": "SYNTHETIC_CANARY"}, {}),
+                                 ({"passed_checks": [None]}, {}), ({"passed_checks": []}, {"passed": 3})):
+            with self.subTest(results=results, summary=summary):
+                block = {"check_type": "arm", "results": {"failed_checks": [], **results}, "summary": summary}
+                report = self.report(block, origin="engine", status="complete", selected_frameworks=["arm"])
+                self.assertEqual(report["imports"][0]["frameworks"], [
+                    {"framework": "arm", "status": "failed", "reason": "invalid_report"}])
+                self.assertEqual(report["errors"][0]["reason"], "invalid_report")
+                self.assertNotIn("SYNTHETIC_CANARY", json.dumps(report))
 
 
 class NetworkPathTests(unittest.TestCase):

@@ -86,8 +86,7 @@ SIGNAL_RECOMMENDATIONS = {
            "use them in the wild.",
     "license": "Replace dependencies whose licenses the policy denies, or obtain approval and "
                "update the policy.",
-    "coverage": "Install or fix the skipped and failed scanners so the next scan covers every "
-                "file type in the target.",
+    "coverage": "Review the reasons for skipped or incomplete coverage before relying on the findings.",
     "errors": "Resolve the scan errors. Results are incomplete until every input completes.",
     "expired": "Renew or remove expired exceptions. Expired exceptions no longer suppress findings.",
     "stale": "Remove stale exceptions. They match no current finding.",
@@ -304,11 +303,32 @@ def coverage(report):
     return rows
 
 
-def coverage_gap(entry):
-    """True when an input did not fully cover its scope. An engine skipped as not applicable had nothing to scan."""
+FRAMEWORK_HEADERS = ("Input", "Producer", "Framework", "Status", "Findings", "Reason")
+
+
+def framework_rows(imports):
+    """Table cells in input order. An absent count is not evidence of zero findings."""
+    for entry in imports:
+        for row in entry.get("frameworks", ()):
+            yield (entry["input"], entry["producer"], row["framework"], row["status"],
+                   row.get("findings"), row.get("reason"))
+
+
+def _scope_gap(entry):
     if entry["status"] == "skipped":
         return entry.get("reason") != "not_applicable"
     return entry["status"] in ("failed", "partial")
+
+
+def coverage_gap(entry):
+    """An input can finish successfully without evaluating all its frameworks."""
+    if entry["status"] in ("complete", "imported") and entry.get("frameworks") == []:
+        return True  # An unattributed Checkov summary cannot establish what ran.
+    return _scope_gap(entry) or any(_scope_gap(row) for row in entry.get("frameworks", ()))
+
+
+def complete_inputs(imports):
+    return sum(entry["status"] in ("complete", "imported") and not coverage_gap(entry) for entry in imports)
 
 
 def coverage_complete(report):
@@ -490,6 +510,8 @@ def build(report, generated_at=None):
         "signals": signals(report),
         "policy": policy_summary(report),
         "coverage": coverage(report),
+        "complete_inputs": complete_inputs(report["imports"]),
+        "frameworks": list(framework_rows(report["imports"])),
         "coverage_complete": coverage_complete(report),
         "posture": posture(report),
         "top": top_risks(report),

@@ -62,6 +62,8 @@ Tag pipelines have no branch. When several variables are present, the order of t
 | GitLab CI | Console summary with the top findings. Code Quality and SARIF artifacts through the template. |
 | Jenkins and local runs | Console summary with the top findings |
 
+For Checkov, the CI summary separates engine completion from [framework coverage](coverage.md#checkov-framework-coverage). For example, an offline chart can be skipped in the same run that evaluates Kubernetes manifests. The skip alone does not change the exit status.
+
 Annotation paths are relative to the checkout root (`GITHUB_WORKSPACE`, `BUILD_SOURCESDIRECTORY`), so subdirectory scans annotate the right files. Annotation data and properties are escaped, so file names and messages cannot inject workflow or logging commands. Console text has control characters replaced.
 
 GitHub outputs: `exit-code`, `passed`, `actionable`, `suppressed`, `findings`, `errors`, one count per severity (`critical` ... `unknown`, unsuppressed only), `results-dir`, `json`, `sarif`, `markdown`, `html`, `csv`, `codequality`, `sbom`, `run`, `upload-status` (`uploaded`, `failed` or `not_configured`) and `scan-url`.
@@ -120,7 +122,7 @@ Create a project token with the `scan:upload` scope in the WebUI project setting
 | Build argument | Default | Effect |
 |---|---|---|
 | `INSTALL_PWSH` | `false` | Install PowerShell 7.6 LTS (checksum-pinned) so the PSScriptAnalyzer engine runs. The published image sets it to `true`. |
-| `PREFETCH_DB` | `false` | Run `crab-risk-scan db update` during the build so scans work offline without a cache volume |
+| `PREFETCH_DB` | `false` | Run `db update` during the build. Release builds set this to `true` so the databases are usable with `--network none` and no cache mount. |
 | `PYTHON_IMAGE` | pinned digest | Alternative base image |
 
 ```sh
@@ -172,7 +174,7 @@ Use the verified digest as `ghcr.io/jarhu/crab-risk-scan:0.3.0@sha256:...` in `i
 
 ### Release settings
 
-The release workflow publishes only tags whose commit is an ancestor of `origin/main`. It also needs these repository settings:
+The first offline candidate is **0.3.0**. The [release decision and findings ledger](release-0.3.0.md) distinguishes merged fixes from release evidence. A successful PR smoke, a matching version or a tag alone is not approval.
 
 | Setting | Value |
 |---|---|
@@ -180,6 +182,11 @@ The release workflow publishes only tags whose commit is an ancestor of `origin/
 | Environment `release` | Required reviewers. Deployment tag rule `v*`. Gates the image publication. |
 | Tag ruleset | Restrict creation, update and deletion of `v*` tags to maintainers |
 | PyPI | Trusted publisher for this repository, workflow `release.yml`, environment `pypi` |
+
+1. Rehearse without publishing. Run **Release** via `workflow_dispatch` on the proposed commit's branch, or push a `release/**` branch. It runs the upstream suite, builds the wheel **from the sdist** after compiling the WebUI, installs the wheel without an index, and builds and smokes the scanner and server on native Linux amd64 and arm64. The release scanner includes PowerShell and prefetched databases. `pip check` must pass in the installed application and pip-engine environments; a valid download hash does not prove that dependencies are compatible.
+2. Before tagging, run `python tests/deployment/release_controls.py jarhu/crab-risk-scan` with a GitHub CLI login. It checks for actual required reviewers, a single `v*` **tag** deployment policy on each environment, and enforced creation, update and deletion rules covering `refs/tags/v*` (or all tags) without exclusions. A maintainer must separately review who can bypass those rules and confirm the exact owner, project, workflow and environment in the PyPI trusted-publisher settings. A public PyPI lookup cannot verify a pending publisher. Do not tag if any check is missing.
+3. Record the reviewed full SHA, passing run/attempt URLs, evidence files, and any explicitly accepted residual finding with its owner and rationale. Create `v0.3.0` only on the approved commit on `main`. The tag run repeats qualification before requesting either publishing environment. Approve only that SHA and run. Do not use a fork tag, a PyPI API token or a manual registry upload as a substitute.
+4. Make both GHCR packages publicly pullable. The tag run fetches the wheel and sdist from PyPI, compares their SHA-256s with the built files and installs the downloaded wheel in a fresh offline environment. On both architectures it pulls the scanner and server using the **index digests returned by the pushes** and repeats the network-isolated scan and the SQLite/PostgreSQL deployment checks without rebuilding. Archive `built-dist-evidence`, `offline-deployment-*`, both `image-ref-*` files and `published-evidence-*` with the release decision. A partial upload or failed post-publication check is **not** a qualified release: retain the evidence; do not move the tag or replace published bytes.
 
 ## GitHub Actions
 
@@ -313,7 +320,7 @@ repos:
 
 ## Offline databases in CI
 
-Trivy and OSV-Scanner read local databases. `crab-risk-scan db update` is the only networked step. Choose one approach:
+Install the checksum-pinned engines and fetch the Trivy and OSV-Scanner databases during connected preparation. Scans read the databases locally; `db update` refreshes them. Choose one approach:
 
 | Approach | How |
 |---|---|

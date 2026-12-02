@@ -1,6 +1,8 @@
 name: Release
 on:
+  workflow_dispatch:
   push:
+    branches: ["release/**"]
     tags: ["v*"]
 permissions:
   contents: read
@@ -9,6 +11,34 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  suite:
+    uses: ./.github/workflows/test.yml
+
+  deployment:
+    uses: ./.github/workflows/offline-deployment.yml
+    with:
+      release-checks: true
+
+  controls:
+    name: Require a protected upstream release tag
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Check protection before requesting publishing environments
+        env:
+          PROTECTED: ${{ github.ref_protected }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          test "$GITHUB_REPOSITORY" = jarhu/crab-risk-scan
+          test "$PROTECTED" = true
+          python3 tests/deployment/release_controls.py "$GITHUB_REPOSITORY"
+
   build:
     name: Build the WebUI, sdist and wheel
     runs-on: ubuntu-latest
@@ -18,12 +48,14 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
       - name: Check that the tagged commit is on main
+        if: github.ref_type == 'tag'
         run: |
           if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/main; then
             echo "::error title=Untrusted tag::$GITHUB_SHA is not an ancestor of origin/main"
             exit 1
           fi
       - name: Check that the tag matches the package version
+        if: github.ref_type == 'tag'
         env:
           TAG: ${{ github.ref_name }}
         run: |
@@ -48,17 +80,14 @@ jobs:
         run: |
           python -m pip install build==1.6.1
           python -m build
-      - name: Check that the wheel ships the WebUI and schemas
-        run: |
-          python - <<'PY'
-          import zipfile
-          from pathlib import Path
-          wheel = next(Path("dist").glob("*.whl"))
-          names = zipfile.ZipFile(wheel).namelist()
-          for required in ("crab_risk_scan/server/static/index.html", "crab_risk_scan/schemas/report-v3.schema.json",
-                           "crab_risk_scan/engines.lock.json", "crab_risk_scan/opengrep-v1.yml"):
-              assert required in names, required
-          PY
+      - name: Qualify the built distributions outside the checkout
+        run: python tests/deployment/distribution.py dist "$RUNNER_TEMP/built-dist-evidence"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: built-dist-evidence
+          path: ${{ runner.temp }}/built-dist-evidence/
+          if-no-files-found: warn
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: dist
@@ -67,7 +96,7 @@ jobs:
 
   pypi:
     name: Publish to PyPI
-    needs: build
+    needs: [build, suite, deployment, controls]
     runs-on: ubuntu-latest
     environment:
       name: pypi
@@ -83,7 +112,7 @@ jobs:
 
   images:
     name: Publish the ${{ matrix.name }} image
-    needs: build
+    needs: [build, suite, deployment, controls]
     runs-on: ubuntu-latest
     environment:
       name: release
@@ -102,6 +131,7 @@ jobs:
             image: crab-risk-scan
             build-args: |
               INSTALL_PWSH=true
+              PREFETCH_DB=true
           - name: server
             dockerfile: deployments/docker/server.Dockerfile
             image: crab-risk-scan-server
@@ -109,14 +139,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          fetch-depth: 0
           persist-credentials: false
-      - name: Check that the tagged commit is on main
-        run: |
-          if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/main; then
-            echo "::error title=Untrusted tag::$GITHUB_SHA is not an ancestor of origin/main"
-            exit 1
-          fi
       - name: Resolve the image name
         id: name
         env:
@@ -158,3 +181,55 @@ jobs:
           subject-name: ${{ steps.name.outputs.image }}
           subject-digest: ${{ steps.push.outputs.digest }}
           push-to-registry: true
+      - name: Save the pushed index reference for verification
+        env:
+          IMAGE: ${{ steps.name.outputs.image }}
+          DIGEST: ${{ steps.push.outputs.digest }}
+          ROLE: ${{ matrix.name }}
+        run: printf '%s@%s\n' "$IMAGE" "$DIGEST" > "$RUNNER_TEMP/$ROLE.ref"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: image-ref-${{ matrix.name }}
+          path: ${{ runner.temp }}/${{ matrix.name }}.ref
+          if-no-files-found: error
+
+  verify-published:
+    name: Verify public artifacts (${{ matrix.runner }})
+    needs: [pypi, images]
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-latest, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.13"
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: runner.arch == 'X64'
+        with:
+          name: dist
+          path: ${{ runner.temp }}/dist
+      - name: Fetch from PyPI, compare both hashes and install the public wheel offline
+        if: runner.arch == 'X64'
+        run: python tests/deployment/distribution.py "$RUNNER_TEMP/dist" "$RUNNER_TEMP/published/dist" --published
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: image-ref-*
+          merge-multiple: true
+          path: ${{ runner.temp }}/refs
+      - name: Smoke both published images by digest without rebuilding or registry credentials
+        run: |
+          python tests/deployment/smoke.py "$RUNNER_TEMP/published/images" --check-dependencies \
+            --scanner-image "$(cat "$RUNNER_TEMP/refs/scanner.ref")" \
+            --server-image "$(cat "$RUNNER_TEMP/refs/server.ref")"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: published-evidence-${{ runner.arch }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/published/
+          if-no-files-found: warn

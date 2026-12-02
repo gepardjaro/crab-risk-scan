@@ -19,6 +19,7 @@ from pathlib import Path
 
 from . import __version__
 from .evidence import LEVELS
+from .reports import markdown, summary
 
 ARTIFACTS = ("report.json", "report.sarif", "report.md", "report.html", "report.csv",
              "gl-code-quality-report.json")
@@ -34,6 +35,7 @@ GITHUB_LEVELS = {"critical": "error", "high": "error", "medium": "warning"}
 AZURE_LEVELS = {"critical": "error", "high": "error"}
 IDENTIFIER = re.compile(r"[\w@.+:/~^!-]{1,256}", re.ASCII)
 CONTROL = re.compile(r"[\x00-\x1f\x7f-\x9f]")
+CI_COMMAND_PREFIX = re.compile(r"##(?=(?:vso)?\[)", re.ASCII | re.IGNORECASE)
 
 
 @dataclass(frozen=True)
@@ -154,8 +156,8 @@ def path_prefix(directory, workspace):
 
 
 def plain(value):
-    """Single-line console text with control characters removed."""
-    return CONTROL.sub("?", str(value))
+    """Single-line console data; CI agents recognize ##[...] and ##vso[...] even mid-line."""
+    return CI_COMMAND_PREFIX.sub("# #", CONTROL.sub("?", str(value)))
 
 
 def _position(value):
@@ -286,7 +288,7 @@ def summary_lines(report, *, exit_code, output_dir=None, upload=None):
                  + (f"; violations: {violations}" if violations else ""))
     lines.append("Unsuppressed findings: " + ", ".join(f"{level} {counts[level]}" for level in LEVELS))
     imports = report.get("imports", [])
-    done = sum(1 for item in imports if item.get("status") in ("complete", "imported"))
+    done = summary.complete_inputs(imports)
     incomplete = [f"{plain(item.get('producer'))} {plain(item.get('status'))}"
                   + (f" ({plain(item['reason'])})" if item.get("reason") else "")
                   for item in imports if item.get("status") not in ("complete", "imported")]
@@ -296,6 +298,10 @@ def summary_lines(report, *, exit_code, output_dir=None, upload=None):
         reasons = ", ".join(plain(r) for r in scope["reasons"])
         lines.append(f"Native {plain(name)}: {plain(scope['status'])}; {scope['targets']} targets, "
                      f"{scope['findings']} findings" + (f" ({reasons})" if reasons else ""))
+    for ordinal, producer, framework, status, findings, reason in summary.framework_rows(imports):
+        lines.append(f"Framework (input {plain(ordinal)}): {plain(producer)}/{plain(framework)} {plain(status)}"
+                     + (f" ({plain(reason)})" if reason else "")
+                     + (f"; findings: {plain(findings)}" if findings is not None else ""))
     errors = report.get("errors", [])
     if errors:
         reasons = sorted({plain(error.get("reason")) for error in errors})
@@ -327,7 +333,7 @@ def finding_lines(report, limit):
 
 def compact_markdown(report, exit_code):
     lines = ["## CRAB scan", ""]
-    lines += [f"- {line}" for line in summary_lines(report, exit_code=exit_code)]
+    lines += [f"- {markdown.esc(line)}" for line in summary_lines(report, exit_code=exit_code)]
     lines += ["", "The full report exceeds the job summary size limit. Download `report.md` or "
               "`report.html` from the run artifacts."]
     return "\n".join(lines)

@@ -1,0 +1,7 @@
+{
+  "engine": "opengrep",
+  "findings": [
+    {"rule": "crab-dom-html", "kind": "review", "path": "preview.jsx", "line": 4},
+    {"rule": "crab-react-html", "kind": "review", "path": "preview.jsx", "line": 8}
+  ]
+}

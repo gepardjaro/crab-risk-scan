@@ -227,6 +227,13 @@ SCRIPT = r"""
     add(parent, table(["#", "Severity", "Risk", "Area", "Signals"], rows));
   }
 
+  function frameworkCoverage(parent) {
+    if (data.frameworks.length) {
+      add(parent, el("h3", null, "Framework coverage"));
+      add(parent, table(data.frameworkHeaders, data.frameworks));
+    }
+  }
+
   function coverage() {
     var s = section("Coverage");
     var rows = data.coverage.map(function (r) {
@@ -235,8 +242,9 @@ SCRIPT = r"""
     if (rows.length) {
       add(s, table(["Input", "Producer", "Origin", "Status", "Reason", "Version", "Rule pack", "Findings"], rows));
     }
+    frameworkCoverage(s);
     para(s, data.coverage_complete ? "Coverage is complete." :
-      "Coverage is incomplete. Skipped, partial or failed inputs did not contribute every result.", "muted");
+      "Coverage is incomplete. See the input and framework statuses and scan errors.", "muted");
   }
 
   function findingDetails(f) {
@@ -394,7 +402,9 @@ SCRIPT = r"""
   if (data.variant === "executive") {
     var p = section("Posture");
     posture(p);
-    metrics(section("Key metrics"));
+    var keyMetrics = section("Key metrics");
+    metrics(keyMetrics);
+    frameworkCoverage(keyMetrics);
     topRisks(section("Top risks"), data.executiveTop);
     recommendations(section("Recommendations"));
   } else {
@@ -527,7 +537,6 @@ def payload(report, variant, generated_at):
         }
     counts = model["counts"]
     found = model["signals"]
-    covered = sum(1 for row in model["coverage"] if row["status"] in ("complete", "imported"))
     metrics = [
         ["Open findings", str(counts["total"])],
         ["Critical and high", str(counts["severity"]["critical"] + counts["severity"]["high"])],
@@ -537,7 +546,7 @@ def payload(report, variant, generated_at):
         ["Fix available", str(found["fixable"])],
         ["New since base", str(found["new"]) if model["comparison"] else "not compared"],
         ["Suppressed by exception", str(counts["suppressed"])],
-        ["Scanner coverage", f"{covered} of {len(model['coverage'])} complete"],
+        ["Scanner coverage", f"{model['complete_inputs']} of {len(model['coverage'])} inputs complete"],
     ]
     return {
         "variant": variant,
@@ -548,6 +557,8 @@ def payload(report, variant, generated_at):
         "counts": {key: counts[key] for key in ("severity", "category", "kind", "total", "suppressed")},
         "metrics": metrics,
         "coverage": model["coverage"],
+        "frameworkHeaders": summary.FRAMEWORK_HEADERS,
+        "frameworks": model["frameworks"],
         "coverage_complete": model["coverage_complete"],
         "comparison": comparison,
         "recommendations": [{"label": summary.TOPIC_LABELS[r["topic"]], "count": r["count"], "text": r["text"]}

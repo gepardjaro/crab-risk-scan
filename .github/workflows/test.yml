@@ -1,5 +1,10 @@
 name: Test
-on: [push, pull_request]
+on:
+  workflow_call:
+  pull_request:
+  push:
+    # Release runs this same suite for release branches and version tags.
+    branches-ignore: ["release/**"]
 permissions:
   contents: read
 jobs:
@@ -152,16 +157,32 @@ jobs:
           crab-risk-scan scan "$GITHUB_WORKSPACE/examples/demo" --engines none --trivy "$GITHUB_WORKSPACE/examples/trivy-fs.json" \
             --output demo.sarif --output demo.json --output demo.docx --output demo.html || status=$?
           test "$status" = 1
+          fixture="$GITHUB_WORKSPACE/tests/fixtures/opengrep-flow"
+          status=0
+          crab-risk-scan scan "$fixture/target" --engines none --opengrep "$fixture/native.json" \
+            --output flow.json --output flow.sarif || status=$?
+          test "$status" = 1
           python - <<'PY'
           import json
           from importlib.resources import files
           from pathlib import Path
           import jsonschema
           sarif = json.loads(Path("demo.sarif").read_text())
-          jsonschema.validate(sarif, json.loads(Path("sarif-schema.json").read_text()))
+          sarif_schema = json.loads(Path("sarif-schema.json").read_text())
+          jsonschema.validate(sarif, sarif_schema)
           assert len(sarif["runs"][0]["results"]) == 3
+          flow = json.loads(Path("flow.sarif").read_text())
+          jsonschema.validate(flow, sarif_schema)
+          code_flow, = (cf for result in flow["runs"][0]["results"] for cf in result.get("codeFlows", []))
+          thread, = code_flow["threadFlows"]
+          steps = [step["location"]["physicalLocation"] for step in thread["locations"]]
+          report = json.loads(Path("flow.json").read_text())
+          finding, = report["findings"]
+          assert [(s["artifactLocation"]["uri"], s["region"]["startLine"]) for s in steps] == [
+              (s["path"], s["line"]) for s in finding["data_flow"]]
           schema = json.loads(files("crab_risk_scan").joinpath("schemas/report-v3.schema.json").read_text())
           jsonschema.Draft202012Validator(schema).validate(json.loads(Path("demo.json").read_text()))
+          jsonschema.Draft202012Validator(schema).validate(report)
           assert Path("demo.docx").stat().st_size > 0 and Path("demo.html").stat().st_size > 0
           PY
       - name: Serve the packaged WebUI and API from the installed wheel
