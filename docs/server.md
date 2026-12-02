@@ -11,7 +11,7 @@ pip install 'crab-risk-scan[server,docx]'
 crab-risk-scan serve --host 127.0.0.1 --port 8080
 ```
 
-On the first start with an empty user table, the server creates an administrator. It uses `CRAB_ADMIN_USERNAME` (default `admin`) and `CRAB_ADMIN_PASSWORD`. Without a password, it generates one and prints it once to stderr. Only the scrypt hash is stored.
+On the first start with an empty user table, the server creates an administrator. It uses `CRAB_ADMIN_USERNAME` (default `admin`) and `CRAB_ADMIN_PASSWORD`. If the variable is unset, the server generates an undisclosed password. Run `crab-risk-scan admin set-password admin` against the same database to choose your password. Substitute the configured username if needed. Only the scrypt hash is stored.
 
 Release wheels and the server image contain the WebUI. A source checkout needs `npm ci && npm run build` in `web/` first. Without the assets, `/` shows a page that explains this, and the API keeps working.
 
@@ -41,7 +41,7 @@ The [Offline deployment workflow](https://github.com/jarhu/crab-risk-scan/action
 ```sh
 mkdir -p scan
 docker compose up -d --build api
-docker compose logs api                       # initial admin password when CRAB_ADMIN_PASSWORD is unset
+docker compose exec api crab-risk-scan admin set-password admin  # if CRAB_ADMIN_PASSWORD was unset
 docker compose exec api crab-risk-scan admin create-token compose-workers --scope worker --output-file /var/lib/crab/worker.token
 export CRAB_WORKER_TOKEN="$(docker compose exec -T api cat /var/lib/crab/worker.token)"
 docker compose up -d worker

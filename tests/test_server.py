@@ -141,7 +141,7 @@ class HealthAndAuthTests(ServerCase):
         self.assertEqual(locked.status_code, 429)
         self.assertGreater(int(locked.headers["retry-after"]), 0)
 
-    def test_bootstrap_prints_generated_password_once(self):
+    def test_bootstrap_keeps_generated_password_out_of_diagnostics(self):
         settings = Settings(database_url=f"sqlite:///{(self.base / 'boot.db').as_posix()}", data_dir=self.base,
                             scheduler=False, static_dir=self.base / "static")
         from crab_risk_scan.server.db import initialize, make_engine
@@ -149,9 +149,11 @@ class HealthAndAuthTests(ServerCase):
         try:
             sessions = initialize(engine)
             stream = io.StringIO()
-            self.assertEqual(bootstrap_admin(sessions, settings, stream), "admin")
-            password = stream.getvalue().rsplit(": ", 1)[1].strip()
-            self.assertGreaterEqual(len(password), 20)
+            password = "generated-bootstrap-test-secret"
+            with mock.patch("crab_risk_scan.server.app.generated_password", return_value=password):
+                self.assertEqual(bootstrap_admin(sessions, settings, stream), "admin")
+            self.assertNotIn(password, stream.getvalue())
+            self.assertIn("admin set-password admin", stream.getvalue())
             again = io.StringIO()
             self.assertIsNone(bootstrap_admin(sessions, settings, again))
             self.assertEqual(again.getvalue(), "")
