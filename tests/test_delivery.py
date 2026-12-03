@@ -443,7 +443,12 @@ class ReleaseWorkflowTests(unittest.TestCase):
             section = job_section(text, job)
             self.assertIn(f"\n    environment:\n      name: {environment}\n", section)
             needs = re.search(r"^    needs: \[(.+)\]$", section, re.MULTILINE)
-            self.assertTrue({"build", "suite", "deployment", "controls"} <= set(needs[1].split(", ")), job)
+            self.assertTrue({"build", "suite", "deployment", "controls", "public"} <= set(needs[1].split(", ")), job)
+        # Publishing waits until both staged indexes resolve without credentials.
+        public = job_section(text, "public")
+        self.assertIn('imagetools inspect --raw "$ref"', public)
+        self.assertNotIn("login-action", public)
+        self.assertNotIn("packages:", public)
 
 
 class RequirementTests(unittest.TestCase):

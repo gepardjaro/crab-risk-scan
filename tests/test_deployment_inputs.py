@@ -106,3 +106,38 @@ class PublishedSmokeInputs(unittest.TestCase):
         self.assertEqual(by_env["server", "/opt/crab/venv"]["output"], "incompatible version")
         for path in ("/opt/crab/venv", "/opt/crab/engines/venvs/checkov", "/opt/crab/engines/venvs/bandit"):
             self.assertEqual(by_env["scanner", path]["exit"], 0)
+
+    def test_engine_drift_fails_qualification_and_keeps_every_status(self):
+        with patch.object(sys, "path", [str(DEPLOYMENT), *sys.path]):
+            check = runpy.run_path(str(DEPLOYMENT / "smoke.py"))["check_engines"]
+        rows = [{"name": "checkov", "pinned": "3.2.495+crab.1", "version": "3.2.495+crab.1", "status": "ok"},
+                {"name": "psscriptanalyzer", "pinned": "1.24.0", "version": None, "status": "not_installed"}]
+
+        def engines(cmd, **kwargs):
+            self.assertEqual(cmd, ("docker", "run", "--rm", "--network", "none", SCANNER, "engines", "--json"))
+            return json.dumps(rows)
+
+        record = {}
+        with patch.object(subprocess, "check_output", engines), \
+                self.assertRaisesRegex(RuntimeError, "psscriptanalyzer: not_installed"):
+            check(SCANNER, record)
+        self.assertEqual(record["engines"], rows)
+
+    def test_build_evidence_names_the_digest_kind_each_image_store_reports(self):
+        with patch.object(sys, "path", [str(DEPLOYMENT), *sys.path]):
+            build = runpy.run_path(str(DEPLOYMENT / "smoke.py"))["build"]
+        other = "sha256:" + "f" * 64
+        # The containerd store reports a manifest descriptor; the classic store only the config digest.
+        for metadata, kind in (({"containerimage.descriptor": {"digest": DIGEST}}, "manifest"),
+                               ({"containerimage.config.digest": DIGEST}, "config"),
+                               ({"containerimage.config.digest": other}, None)):
+            with self.subTest(kind=kind), tempfile.TemporaryDirectory() as tmp, patch.object(subprocess, "run"), \
+                    patch.object(subprocess, "check_output", return_value=DIGEST):
+                evidence = Path(tmp)
+                (evidence / "server-build.json").write_text(json.dumps({"containerimage.digest": DIGEST, **metadata}))
+                if kind is None:
+                    with self.assertRaisesRegex(RuntimeError, "manifest or config"):
+                        build("server", "local:server", evidence)
+                else:
+                    record = build("server", "local:server", evidence)
+                    self.assertEqual((record["build_digest"], record["build_digest_kind"]), (DIGEST, kind))
