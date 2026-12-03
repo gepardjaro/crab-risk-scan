@@ -309,7 +309,7 @@ class ReportTests(unittest.TestCase):
                  "reason": "Synthetic review", "reviewer": "platform-team"}
                 for f in report["findings"] if f["rule"] == "CRAB-CTR-001"]})
             again = collect(local, root=root, inputs=inputs, revision="4f1c2e9", inventory=bom, policy=policy,
-                            exceptions=exceptions, new_since=base, epss=epss, kev=kev, today=date(2026, 11, 20))
+                            repository=report["repository"], exceptions=exceptions, new_since=base, epss=epss, kev=kev, today=date(2026, 11, 20))
             validate(again)
             text = json.dumps(report) + json.dumps(again)
             self.assertNotIn("SYNTHETIC_CANARY", text)

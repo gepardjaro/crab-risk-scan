@@ -24,6 +24,7 @@ import zipfile
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath, PureWindowsPath
 
+from . import checkov_wheel
 from .evidence import token
 from .rules import is_dockerfile
 
@@ -937,7 +938,7 @@ def pip_requirements(entry):
     return path
 
 
-def _install_pip(tool, entry, dest):
+def _install_pip(tool, entry, dest, opener=urllib.request.urlopen):
     requirements = pip_requirements(entry)
     venv = dest / "venvs" / tool
     if venv.exists():
@@ -948,9 +949,17 @@ def _install_pip(tool, entry, dest):
     scripts = venv / ("Scripts" if os.name == "nt" else "bin")
     python = scripts / ("python.exe" if os.name == "nt" else "python")
     # Hash-locked wheels only: a compromised index or transitive release cannot change what runs.
-    subprocess.run([str(python), "-I", "-m", "pip", "install", "--quiet", "--disable-pip-version-check", "--no-input",
-                    "--require-hashes", "--no-deps", "--only-binary", ":all:", "-r", str(requirements)],
-                   check=True, stdin=subprocess.DEVNULL, cwd=dest)
+    with tempfile.TemporaryDirectory(dir=dest) as scratch:
+        links = []
+        if "upstream_wheel" in entry:
+            asset = entry["upstream_wheel"]
+            directory = Path(scratch)
+            source = download(asset["url"], asset["sha256"], directory / "upstream", opener=opener)
+            checkov_wheel.prepare(source, directory)
+            links = ["--find-links", scratch]
+        subprocess.run([str(python), "-I", "-m", "pip", "install", "--quiet", "--disable-pip-version-check", "--no-input",
+                        *links, "--require-hashes", "--no-deps", "--only-binary", ":all:", "-r", str(requirements)],
+                       check=True, stdin=subprocess.DEVNULL, cwd=dest)
     shim = dest / "bin" / executable_name(tool)
     shim.parent.mkdir(parents=True, exist_ok=True)
     if os.name == "nt":
@@ -1002,7 +1011,7 @@ def install(dest, names=None, platform_key=None, *, lock=None, opener=urllib.req
             if kind == "pip":
                 if platform_key != current_platform():
                     raise EngineError("pip engines install only for the current platform")
-                path = _install_pip(tool, entry, dest)
+                path = _install_pip(tool, entry, dest, opener)
             else:
                 asset = entry["assets"].get(platform_key) or entry["assets"].get("any")
                 if asset is None:

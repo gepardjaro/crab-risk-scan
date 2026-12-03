@@ -15,9 +15,15 @@ jobs:
     uses: ./.github/workflows/test.yml
 
   deployment:
+    needs: stage
+    permissions:
+      contents: read
+      packages: read
+    if: always() && !cancelled() && (needs.stage.result == 'success' || (github.ref_type != 'tag' && needs.stage.result == 'skipped'))
     uses: ./.github/workflows/offline-deployment.yml
     with:
       release-checks: true
+      staged-images: ${{ needs.stage.result == 'success' }}
 
   controls:
     name: Require a protected upstream release tag
@@ -110,9 +116,9 @@ jobs:
           path: dist/
       - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
 
-  images:
-    name: Publish the ${{ matrix.name }} image
-    needs: [build, suite, deployment, controls]
+  stage:
+    name: Stage the ${{ matrix.name }} image
+    needs: [build, controls]
     runs-on: ubuntu-latest
     environment:
       name: release
@@ -170,8 +176,7 @@ jobs:
           file: ${{ matrix.dockerfile }}
           platforms: linux/amd64,linux/arm64
           build-args: ${{ matrix.build-args }}
-          push: true
-          tags: ${{ steps.meta.outputs.tags }}
+          outputs: type=image,name=${{ steps.name.outputs.image }},push-by-digest=true,name-canonical=true,push=true
           labels: ${{ steps.meta.outputs.labels }}
           annotations: ${{ steps.meta.outputs.annotations }}
           provenance: mode=max
@@ -186,12 +191,50 @@ jobs:
           IMAGE: ${{ steps.name.outputs.image }}
           DIGEST: ${{ steps.push.outputs.digest }}
           ROLE: ${{ matrix.name }}
-        run: printf '%s@%s\n' "$IMAGE" "$DIGEST" > "$RUNNER_TEMP/$ROLE.ref"
+          TAGS: ${{ steps.meta.outputs.tags }}
+        run: |
+          printf '%s\n' "$TAGS" > "$RUNNER_TEMP/$ROLE.tags"
+          printf '%s@%s\n' "$IMAGE" "$DIGEST" > "$RUNNER_TEMP/$ROLE.ref"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: image-ref-${{ matrix.name }}
-          path: ${{ runner.temp }}/${{ matrix.name }}.ref
+          path: |
+            ${{ runner.temp }}/${{ matrix.name }}.ref
+            ${{ runner.temp }}/${{ matrix.name }}.tags
           if-no-files-found: error
+
+  images:
+    name: Promote qualified image indexes
+    needs: [build, suite, deployment, controls]
+    runs-on: ubuntu-latest
+    environment:
+      name: release
+    permissions:
+      packages: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          pattern: image-ref-*
+          merge-multiple: true
+          path: refs
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Tag each qualified index by digest
+        run: |
+          for role in scanner server; do
+            ref="$(cat "refs/$role.ref")"
+            mapfile -t tags < "refs/$role.tags"
+            args=()
+            for tag in "${tags[@]}"; do args+=(-t "$tag"); done
+            docker buildx imagetools create "${args[@]}" "$ref"
+            for tag in "${tags[@]}"; do
+              actual="$(docker buildx imagetools inspect "$tag" | awk '$1 == "Digest:" {print $2}')"
+              test "$actual" = "${ref#*@}"
+            done
+          done
 
   verify-published:
     name: Verify public artifacts (${{ matrix.runner }})

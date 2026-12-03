@@ -232,10 +232,14 @@ def fixed_entry(hit):
     return entry
 
 
+def same_target(base, head):
+    return bool(head.get("target") and base.get("target") == head["target"]
+                and base.get("repository") == head.get("repository"))
+
+
 def comparable_scopes(base, head):
     """Comparable (producer, framework) pairs; only Checkov subdivides by framework."""
-    if (not head.get("target") or base.get("target") != head["target"]
-            or base.get("repository") != head.get("repository")
+    if (not same_target(base, head)
             or (head.get("policy", {}).get("disabled_findings") and "disabled_rules" not in head["policy"])
             or any(not e.get("producer") and not e.get("path") for e in head["errors"])):
         return set()
@@ -498,7 +502,7 @@ def evaluate(report, *, policy=None, exceptions=None, fail_on=None, new_since=No
         base_revision, base, base_report = loaded["base"]
         covered = comparable_scopes(base_report, report)
         stable = stable_ids(base_report["findings"])
-        same = stable & stable_ids(kept)
+        same = stable & stable_ids(kept) if same_target(base_report, report) else set()
         for hit in kept:
             hit["new"] = hit["fingerprint"] not in same
         missing = sorted((e for k, e in base.items() if k not in same), key=sort_key)

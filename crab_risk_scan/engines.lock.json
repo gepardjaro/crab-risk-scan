@@ -24,7 +24,7 @@
         "windows-x86_64": {"url": "https://github.com/gitleaks/gitleaks/releases/download/v8.28.0/gitleaks_8.28.0_windows_x64.zip", "sha256": "da6458e8864af553807de1c46a7a8eac0880bd6b99ba56288e87e86a45af884f", "format": "zip", "member": "gitleaks.exe"}
       }
     },
-    "checkov": {"version": "3.2.495", "install": "pip", "package": "checkov==3.2.495", "requirements": "checkov-requirements.txt"},
+    "checkov": {"version": "3.2.495+crab.1", "install": "pip", "package": "checkov==3.2.495+crab.1", "requirements": "checkov-requirements.txt", "upstream_wheel": {"url": "https://files.pythonhosted.org/packages/c5/de/e645fb240283975a33af54f9640e21fcdad1579226052b870e2cd20fc8b1/checkov-3.2.495-py3-none-any.whl", "sha256": "737f39cbab5987d49204cd5e62cfca72ffab3f01fa3314471624e1c4256268ac"}},
     "shellcheck": {
       "version": "0.11.0",
       "install": "download",
