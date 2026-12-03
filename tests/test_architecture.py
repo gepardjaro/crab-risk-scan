@@ -179,9 +179,10 @@ class ArchitectureTests(unittest.TestCase):
     def test_new_only_gate_keeps_unverified_credentials_actionable(self):
         leaks = self.save("leaks.json", [{"RuleID": "generic-api-key", "File": "unavailable.env", "StartLine": 1,
                                           "EndLine": 1, "StartColumn": 1, "EndColumn": 8}])
-        base = self.save("base.json", self.collect(1, "--gitleaks", leaks))
+        repository = ("--repository", "https://git.example/team/app")
+        base = self.save("base.json", self.collect(1, "--gitleaks", leaks, *repository))
         policy = self.save("new-only.json", {"version": 1, "new_only": True})
-        head = self.collect(1, "--gitleaks", leaks, "--policy", policy, "--new-since", base)
+        head = self.collect(1, "--gitleaks", leaks, *repository, "--policy", policy, "--new-since", base)
         self.assertTrue(head["findings"][0]["new"])
         self.assertEqual(len(head["comparison"]["unverified"]), 1)
         self.assertFalse(head["comparison"]["fixed"])

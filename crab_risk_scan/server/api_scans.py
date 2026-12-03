@@ -5,7 +5,7 @@ from fastapi import APIRouter, Depends, Query
 from fastapi.responses import Response
 from sqlalchemy import func, not_, or_, select
 
-from ..policy import comparable_scopes, stable_ids, verified_absence
+from ..policy import comparable_scopes, same_target, stable_ids, verified_absence
 from . import service
 from .auth import Paging, Principal, get_db, get_principal, load_project
 from .db import Finding, Project, ProjectException, Scan, utcnow
@@ -113,12 +113,14 @@ def compare(scan_id: int, base: int = Query(...), db=Depends(get_db), principal:
     base_rows = db.execute(finding_rows(base_scan)).all()
     head = [(json.loads(data), row) for data, row in head_rows]
     previous = [(json.loads(data), row) for data, row in base_rows]
+    head_report = service.unpack(head_scan.report_gz)
+    base_report = service.unpack(base_scan.report_gz)
+    # Both scans belong to the project; matching also requires the same scanned target and repository.
     stable = stable_ids(finding for finding, _ in previous)
-    same = stable & stable_ids(finding for finding, _ in head)
+    same = stable & stable_ids(finding for finding, _ in head) if same_target(base_report, head_report) else set()
     keys = {project.id: project.key}
     base_summary, head_summary = service.summaries(db, [base_scan, head_scan], keys)
-    head_report = service.unpack(head_scan.report_gz)
-    covered = comparable_scopes(service.unpack(base_scan.report_gz), head_report)
+    covered = comparable_scopes(base_report, head_report)
     disabled = set(head_report["policy"].get("disabled_rules", []))
     missing = [(f, row) for f, row in previous if f["fingerprint"] not in same]
     return {

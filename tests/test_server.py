@@ -442,6 +442,16 @@ class FindingTests(ServerCase):
         foreign = self.upload("other")["id"]
         self.assertEqual(self.call("GET", f"/scans/{head_id}/compare?base={foreign}").status_code, 422)
 
+    def test_compare_requires_the_same_target_and_repository(self):
+        base_id = self.upload()["id"]
+        count = len(fixture()["findings"])
+        for field, value in (("target", "another-checkout"), ("repository", "https://example.com/other")):
+            head = fixture()
+            head[field] = value
+            result = self.ok("GET", f"/scans/{self.upload(report=head)['id']}/compare?base={base_id}")
+            self.assertEqual((result["unchanged"], len(result["new"]), result["fixed"]), (0, count, []))
+            self.assertEqual(len(result["unverified"]), count)
+
     def test_old_report_credentials_ignore_cross_scan_exceptions(self):
         report = fixture()
         secret = next(f for f in report["findings"] if f["category"] == "secrets")

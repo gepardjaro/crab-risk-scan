@@ -29,6 +29,7 @@ EXCEPTIONS = {"version": 2, "exceptions": [
      "reason": "Feature disabled", "reviewer": "platform-team"},
     {"fingerprint": "c" * 64, "status": "false_positive", "reason": "Test fixture", "reviewer": "dev-lead"}]}
 TODAY = date(2026, 11, 20)
+REPOSITORY = "https://git.example/team/app"
 
 
 def schema(name):
@@ -232,12 +233,12 @@ class EvaluationTests(unittest.TestCase):
 
     @mock.patch.dict(os.environ, {"CRAB_CREDENTIAL_KEY": "11" * 32})
     def test_comparison_and_new_only(self):
-        base_report = self.run_collect()
+        base_report = self.run_collect(repository=REPOSITORY)
         (self.root / "Dockerfile").write_text("FROM scratch\nUSER 1000\n")
         (self.root / "app.py").write_text("import ssl\nssl._create_unverified_context()\n")
         base = self.save("base.json", base_report)
         policy = self.save("policy.json", {"version": 1, "new_only": True, "fail_on": "medium"})
-        report = self.run_collect(new_since=base, policy=policy)
+        report = self.run_collect(new_since=base, policy=policy, repository=REPOSITORY)
         comparison = report["comparison"]
         self.assertEqual((comparison["base_revision"], comparison["new"], comparison["unchanged"]),
                          ("head", 1, len(report["findings"]) - 1))
@@ -246,9 +247,12 @@ class EvaluationTests(unittest.TestCase):
         new, = [f for f in report["findings"] if f["new"]]
         self.assertEqual(new["rule"], "CRAB-PY-001")
         self.assertEqual(report["policy"]["violations"], [{"gate": "severity", "count": 1}])
-        for field in ("target", "repository"):
-            other = self.save("other.json", dict(base_report, **{field: "different-project"}))
-            report = self.run_collect(new_since=other, policy=policy)
+        # A baseline says nothing about another target or repository, or when neither report names one.
+        for identity, repository in (({"target": "different-project"}, REPOSITORY),
+                                     ({"repository": "https://git.example/team/other"}, REPOSITORY),
+                                     ({"repository": None}, None)):
+            other = self.save("other.json", dict(base_report, **identity))
+            report = self.run_collect(new_since=other, policy=policy, repository=repository)
             self.assertEqual(exit_status(report), 1)
             self.assertEqual(report["comparison"]["unchanged"], 0)
             self.assertEqual(report["comparison"]["fixed"], [])
@@ -262,11 +266,15 @@ class EvaluationTests(unittest.TestCase):
     def test_cli_new_only_requires_the_same_repository_and_target(self):
         url = "https://example.org/a"
         base = self.folder / "baseline.json"
+        unnamed = self.folder / "unnamed.json"
         policy = self.save("new.json", {"version": 1, "new_only": True, "fail_on": "medium"})
         args = ["scan", self.root, "--engines", "none", "--policy", policy]
         self.assertEqual(cli(*args, "--repository", url, "--output", base).returncode, 1)
+        self.assertEqual(cli(*args, "--output", unnamed).returncode, 1)
         for repo, code in ((url, 0), ("https://example.org/b", 1)):
             self.assertEqual(cli(*args, "--repository", repo, "--new-since", base).returncode, code)
+        # The same directory name alone does not identify the repository.
+        self.assertEqual(cli(*args, "--new-since", unnamed).returncode, 1)
         other = self.folder / "another-target"
         self.root.rename(other)
         args[1] = other
@@ -285,9 +293,9 @@ class EvaluationTests(unittest.TestCase):
                                           block("kubernetes", [finding("CKV_K8S")])])
         self.inputs = [("checkov", path, {"origin": "engine", "status": "complete",
                                          "version": "3.2.495", "rule_pack": "checkov-default"})]
-        base = self.save("base.json", self.run_collect())
+        base = self.save("base.json", self.run_collect(repository=REPOSITORY))
         self.save("checkov.json", block("kubernetes", []))
-        head = self.run_collect(new_since=base)
+        head = self.run_collect(new_since=base, repository=REPOSITORY)
         self.assertEqual([f["framework"] for f in head["comparison"]["fixed"]], ["kubernetes"])
         self.assertEqual([f["framework"] for f in head["comparison"]["unverified"]], ["helm"])
 
