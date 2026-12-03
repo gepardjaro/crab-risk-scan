@@ -59,14 +59,17 @@ Scripts that captured stdout from `admin create-token` must pass `--output-file 
 | Prioritization | Offline EPSS and KEV files enrich findings and drive gates |
 | Reports | JSON, SARIF with rule metadata, Markdown, standalone HTML, CSV, DOCX, GitLab Code Quality and CycloneDX VEX |
 | SBOM | CycloneDX and SPDX inventories from one Syft run, license policy findings |
-| Offline databases | A prepared cache supports Trivy and OSV-Scanner under `--network none`; [PR deployment evidence](release-0.3.0.md#evidence) is not proof of a published image. |
+| Offline databases | A prepared cache supports Trivy and OSV-Scanner under `--network none`; the [release rehearsal](release-0.3.0.md#evidence) is not proof of a published image. |
+| Container configuration | Final Dockerfile `USER`, Compose privileged mode, socket mounts, host namespaces and added capabilities, and a local OCI image archive's runtime user, reported per scope in `container_coverage`. A partially evaluated scope gives exit 2. |
+| Checkov framework coverage | Each selected Checkov framework reports its own evaluation status. A missing Checkov finding is fixed only after a completed evaluation of the same framework. |
+| Interfile taint | Opengrep's `crab-python-request-sql` follows Flask request input to SQL text in another file. JSON `data_flow` and SARIF `codeFlows` keep the ordered trace. |
 
 ## Phase 2: container and CI runner
 
 | Deliverable | Acceptance |
 |---|---|
 | Runner | `crab-risk-scan ci` detects GitHub Actions, GitLab CI, Azure Pipelines and Jenkins, writes an artifact folder, a job summary and annotations, and exits with the policy result |
-| Baseline comparison | `--new-since` distinguishes new, unchanged, fixed and unverified findings. A missing result is not a verified fix without comparable coverage. |
+| Baseline comparison | `--new-since` distinguishes new, unchanged, fixed and unverified findings against a baseline with the same repository URL and target. A missing result is not a verified fix without comparable coverage. |
 | Scanner image | Pinned engines installed with checksum verification, non-root user, offline by default |
 | CI templates | GitHub Action, GitLab template with separate scan and gate jobs, Azure DevOps steps, Jenkinsfile, pre-commit hook |
 | Connected mode | The runner uploads the report and SBOM to a CRAB server when given a URL and token |
@@ -120,8 +123,12 @@ that evaluate Compose YAML; the scanner image includes it.
 
 Checkov imports can now carry per-framework coverage. A comparison needs a completed head evaluation for the missing finding's framework to call it fixed; older reports still load, but an older head cannot provide that evidence. Upgrade schema-validating consumers (including the CRAB server) before uploading reports from newer scanners.
 
+A `--new-since` baseline now needs the same repository URL and target as the scan. `ci` fills the URL on GitHub Actions, GitLab CI, Azure Pipelines and Jenkins; with `scan`, or `ci` elsewhere, pass the same `--repository` when producing the baseline and the scan. Otherwise every finding is new and missing ones are `unverified`, so a new-only gate fails on existing findings. Saved reports keep the `new` flags of their original comparison: `gate` without `--new-since` does not check identity again, so re-run `gate --new-since BASE` for reports compared before the upgrade. Server comparisons count a finding as unchanged only between scans with the same target and repository.
+
+Checkov now reports producer version `3.2.495+crab.1`. Against a baseline produced with `3.2.495`, missing Checkov findings are `unverified` instead of `fixed` until the baseline is regenerated.
+
 ## Later
 
-These items from the gap analysis follow the four phases: Opengrep taint rule packs, reachability, monorepo subprojects, an MCP server, signed report attestations and compliance mappings for OWASP, PCI DSS and the EU Cyber Resilience Act.
+These items from the gap analysis follow the four phases: further Opengrep taint rule packs, reachability, monorepo subprojects, an MCP server, signed report attestations and compliance mappings for OWASP, PCI DSS and the EU Cyber Resilience Act.
 
 [Gap analysis](gap-analysis.md) · [Architecture](architecture.md) · [Integrations](integrations.md)
