@@ -114,7 +114,11 @@ jobs:
         with:
           name: dist
           path: dist/
+      # A re-run after a partial upload adds only the missing files; verify-published then requires
+      # every file on PyPI to match the SHA-256 of the built dist.
       - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
+        with:
+          skip-existing: true
 
   stage:
     name: Stage the ${{ matrix.name }} image
