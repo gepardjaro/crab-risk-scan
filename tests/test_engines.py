@@ -486,7 +486,7 @@ class LockFileTests(unittest.TestCase):
     def test_pinned_versions_and_digests(self):
         lock = engines.load_lock()["engines"]
         self.assertEqual(set(lock), set(engines.TOOLS))
-        pinned = {"opengrep": "2.0.0", "bandit": "1.9.4", "checkov": "3.2.495", "gitleaks": "8.28.0",
+        pinned = {"opengrep": "2.0.0", "bandit": "1.9.4", "checkov": "3.2.495+crab.1", "gitleaks": "8.28.0",
                   "syft": "1.32.0", "psscriptanalyzer": "1.24.0"}
         for tool, version in pinned.items():
             self.assertEqual(lock[tool]["version"], version)

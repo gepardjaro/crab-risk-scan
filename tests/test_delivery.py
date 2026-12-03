@@ -420,6 +420,19 @@ class IgnoreFileTests(unittest.TestCase):
 
 
 class ReleaseWorkflowTests(unittest.TestCase):
+    def test_release_promotes_the_indexes_used_for_native_smoke(self):
+        workflow = read(ROOT / ".github/workflows/release.yml")
+        stage = job_section(workflow, "stage")
+        self.assertIn("push-by-digest=true", stage)
+        self.assertNotIn("tags: ${{ steps.meta.outputs.tags }}", stage)
+        self.assertIn("needs: stage", job_section(workflow, "deployment"))
+        smoke = read(ROOT / ".github/workflows/offline-deployment.yml")
+        for role in ("server", "scanner"):
+            self.assertIn(f'--{role}-image "$(cat "$RUNNER_TEMP/refs/{role}.ref")"', smoke)
+        promote = job_section(workflow, "images")
+        self.assertIn('imagetools create "${args[@]}" "$ref"', promote)
+        self.assertNotIn("build-push-action", promote)
+
     def test_images_and_build_jobs_are_gated(self):
         text = read(ROOT / ".github" / "workflows" / "release.yml")
         build = job_section(text, "build")

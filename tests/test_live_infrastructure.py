@@ -9,6 +9,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from crab_risk_scan.engines import load_lock
 from test_live_engines import engine_run
 from test_reports import cli
 
@@ -33,7 +34,7 @@ class InfrastructureTests(unittest.TestCase):
             }.items():
                 (target / name).write_text(text)
             report = engine_run(self, target, "checkov", 2)  # inherited runtime user is unknown
-            self.assertEqual(report["imports"][0]["producer_version"], "3.2.495")
+            self.assertEqual(report["imports"][0]["producer_version"], load_lock()["engines"]["checkov"]["version"])
             hits = report["findings"]
             self.assertEqual({(h["path"], h["line"]) for h in hits if h["rule"] == "CRAB-CTR-001"},
                              {("Dockerfile", 2), ("Dockerfile.numeric", 2), ("group.Dockerfile", 2)})

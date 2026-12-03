@@ -3,6 +3,9 @@ on:
   workflow_dispatch:
   workflow_call:
     inputs:
+      staged-images:
+        type: boolean
+        default: false
       release-checks:
         type: boolean
         default: false
@@ -20,6 +23,7 @@ on:
       - '.dockerignore'
 permissions:
   contents: read
+  packages: read
 
 jobs:
   smoke:
@@ -34,12 +38,29 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Build images and exercise deployed services
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        if: inputs.staged-images
+        with:
+          pattern: image-ref-*
+          merge-multiple: true
+          path: ${{ runner.temp }}/refs
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550
+        if: inputs.staged-images
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Exercise deployed services
         env:
+          STAGED_IMAGES: ${{ inputs.staged-images }}
           RELEASE_CHECKS: ${{ inputs.release-checks }}
         run: |
           args=()
           if [[ "$RELEASE_CHECKS" == true ]]; then args+=(--check-dependencies); fi
+          if [[ "$STAGED_IMAGES" == true ]]; then
+            args+=(--scanner-image "$(cat "$RUNNER_TEMP/refs/scanner.ref")"
+                   --server-image "$(cat "$RUNNER_TEMP/refs/server.ref")")
+          fi
           python3 tests/deployment/smoke.py "$RUNNER_TEMP/offline-evidence" "${args[@]}"
       - name: Save image digests, build inputs and smoke results
         if: always()

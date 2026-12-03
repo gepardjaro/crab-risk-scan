@@ -246,15 +246,31 @@ class EvaluationTests(unittest.TestCase):
         new, = [f for f in report["findings"] if f["new"]]
         self.assertEqual(new["rule"], "CRAB-PY-001")
         self.assertEqual(report["policy"]["violations"], [{"gate": "severity", "count": 1}])
-        other = self.save("other.json", dict(base_report, target="different-project"))
-        unverified = self.run_collect(new_since=other, policy=policy)["comparison"]
-        self.assertEqual(unverified["fixed"], [])
-        self.assertEqual(unverified["unverified"], comparison["fixed"])
+        for field in ("target", "repository"):
+            other = self.save("other.json", dict(base_report, **{field: "different-project"}))
+            report = self.run_collect(new_since=other, policy=policy)
+            self.assertEqual(exit_status(report), 1)
+            self.assertEqual(report["comparison"]["unchanged"], 0)
+            self.assertEqual(report["comparison"]["fixed"], [])
+            self.assertEqual(len(report["comparison"]["unverified"]), len(base_report["findings"]))
         bad = self.save("bad.json", {"schema_version": 2, "findings": []})
         report = self.run_collect(new_since=bad)
         self.assertIn({"reason": "invalid_comparison_base"}, report["errors"])
         self.assertNotIn("comparison", report)
         self.assertEqual(exit_status(report), 2)
+
+    def test_cli_new_only_requires_the_same_repository_and_target(self):
+        url = "https://example.org/a"
+        base = self.folder / "baseline.json"
+        policy = self.save("new.json", {"version": 1, "new_only": True, "fail_on": "medium"})
+        args = ["scan", self.root, "--engines", "none", "--policy", policy]
+        self.assertEqual(cli(*args, "--repository", url, "--output", base).returncode, 1)
+        for repo, code in ((url, 0), ("https://example.org/b", 1)):
+            self.assertEqual(cli(*args, "--repository", repo, "--new-since", base).returncode, code)
+        other = self.folder / "another-target"
+        self.root.rename(other)
+        args[1] = other
+        self.assertEqual(cli(*args, "--repository", url, "--new-since", base).returncode, 1)
 
     def test_checkov_fix_requires_evidence_for_the_same_framework(self):
         def block(framework, failed):

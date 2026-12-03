@@ -216,6 +216,11 @@ def main(evidence, supplied=None, *, verify_dependencies=False):
         if verify_dependencies:
             record["tests"]["pip_check"] = []
             check_dependencies(images, record["tests"]["pip_check"])
+            run("docker", "run", "--rm", "--network", "none", "--entrypoint",
+                "/opt/crab/engines/venvs/checkov/bin/python", images["scanner"], "-I", "-c",
+                "from checkov.terraform.graph_builder.variable_rendering.safe_eval_functions import evaluate; "
+                "assert evaluate('1 + 2') == 3")
+            record["tests"]["checkov_terraform_expression"] = "passed"
         record["passed"] = True
     finally:
         (evidence / "qualification.json").write_text(json.dumps(record, indent=2) + "\n")
