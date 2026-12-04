@@ -33,9 +33,18 @@ def build(role, image, evidence):
     for arg in args:
         command.extend(["--build-arg", arg])
     run(*command, ".")
-    digest = json.loads(metadata.read_text())["containerimage.digest"]
+    built = json.loads(metadata.read_text())
+    digest = built["containerimage.digest"]
     assert digest.startswith("sha256:")
-    return {"manifest_digest": digest, "image_id": output("docker", "image", "inspect", "-f", "{{.Id}}", image),
+    # The containerd image store reports the image manifest; the classic store reports the image config.
+    if (built.get("containerimage.descriptor") or {}).get("digest") == digest:
+        kind = "manifest"
+    elif built.get("containerimage.config.digest") == digest:
+        kind = "config"
+    else:
+        raise RuntimeError(f"cannot tell whether {digest} identifies the {role} image manifest or config")
+    return {"build_digest": digest, "build_digest_kind": kind,
+            "image_id": output("docker", "image", "inspect", "-f", "{{.Id}}", image),
             "build_args": args, "dockerfile": str(dockerfile.relative_to(ROOT)),
             "base_images": [line.split("=", 1)[1] for line in dockerfile.read_text().splitlines()
                             if line.startswith("ARG ") and "_IMAGE=" in line]}
@@ -148,6 +157,15 @@ def check_dependencies(images, results):
         raise RuntimeError(f"pip check failed in {', '.join(failures)}; see qualification.json")
 
 
+def check_engines(image, record):
+    """Every engine in the scanner image must report the version pinned in its engines.lock.json."""
+    rows = json.loads(output("docker", "run", "--rm", "--network", "none", image, "engines", "--json"))
+    record["engines"] = rows
+    drift = [f"{row['name']}: {row['status']}" for row in rows if row["status"] != "ok"]
+    if drift:
+        raise RuntimeError("scanner engines differ from the lock: " + ", ".join(drift))
+
+
 def main(evidence, supplied=None, *, verify_dependencies=False):
     if not __debug__:
         raise RuntimeError("deployment qualification requires Python assertions; disable optimization")
@@ -182,6 +200,7 @@ def main(evidence, supplied=None, *, verify_dependencies=False):
                 record["images"][role]["version"] = version
                 if version != expected:
                     raise RuntimeError(f"{role}: expected CRAB {expected}, found {version}")
+            check_engines(images["scanner"], record["images"]["scanner"])
         with tempfile.TemporaryDirectory() as tmp:
             directory = Path(tmp)
             report = offline(images["scanner"], directory, evidence)

@@ -67,10 +67,10 @@ To look up a finding by its rule ID, see the [detection rule reference](docs/det
 
 ## Policy and exceptions
 
-A versioned policy file sets the severity threshold and gates for secrets, malicious packages, known exploited vulnerabilities, EPSS scores, denied licenses, per-severity counts and new findings only. By default unsuppressed review signals count (`include_review: true`); setting it to `false` leaves them in the report but excludes them from gates. A versioned exceptions file records reviewed findings as accepted, false positive or not affected, with a reviewer, reason, optional ticket and optional expiry. Source fingerprints survive unrelated line shifts. Credential exceptions additionally require readable source and a project-specific key; expired and unmatched exceptions are reported. See [integrations and policy](docs/integrations.md).
+A versioned policy file sets the severity threshold and gates for secrets, malicious packages, known exploited vulnerabilities, EPSS scores, denied licenses, per-severity counts and new findings only. By default unsuppressed review signals count (`include_review: true`); setting it to `false` leaves them in the report but excludes them from gates. A versioned exceptions file records reviewed findings as accepted, false positive or not affected, with a reviewer, reason, optional ticket and optional expiry. Source fingerprints survive unrelated line shifts. Credential exceptions additionally require readable source and a project-specific key; expired and unmatched exceptions are reported. A `--new-since` baseline counts only when it names the same repository URL and directory as the scan. See [integrations and policy](docs/integrations.md).
 
 ```sh
-crab-risk-scan scan . --policy crab-policy.json --exceptions crab-exceptions.json --new-since main-report.json --epss epss.csv.gz --kev kev.json
+crab-risk-scan scan . --repository https://git.example.com/team/app --policy crab-policy.json --exceptions crab-exceptions.json --new-since main-report.json --epss epss.csv.gz --kev kev.json
 ```
 
 ## The CRAB ecosystem

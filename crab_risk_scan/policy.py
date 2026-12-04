@@ -500,9 +500,12 @@ def evaluate(report, *, policy=None, exceptions=None, fail_on=None, new_since=No
     # 4. Comparison with a base report.
     if "base" in loaded:
         base_revision, base, base_report = loaded["base"]
-        covered = comparable_scopes(base_report, report)
+        # A baseline file carries no project scope. Without the same repository URL and target on both
+        # reports, nothing is unchanged and no absence is a verified fix: findings stay actionable.
+        identified = bool(report.get("repository")) and same_target(base_report, report)
+        covered = comparable_scopes(base_report, report) if identified else set()
         stable = stable_ids(base_report["findings"])
-        same = stable & stable_ids(kept) if same_target(base_report, report) else set()
+        same = stable & stable_ids(kept) if identified else set()
         for hit in kept:
             hit["new"] = hit["fingerprint"] not in same
         missing = sorted((e for k, e in base.items() if k not in same), key=sort_key)

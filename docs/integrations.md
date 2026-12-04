@@ -69,11 +69,18 @@ Every engine run uses these controls:
 
 Platforms: `linux-x86_64`, `linux-aarch64`, `darwin-x86_64`, `darwin-arm64`, `windows-x86_64`. Digests come from the GitHub release asset `digest` metadata. The PSScriptAnalyzer nupkg has no GitHub digest. Its SHA-256 was recorded after the file matched the PowerShell Gallery SHA-512 package hash.
 
-Pip engine requirement files select exact wheel versions and allowed SHA-256 hashes. Hash validation does not check whether the wheels' dependency declarations agree: see the [0.3.0 Checkov release blocker](release-0.3.0.md#conditions-for-release). To update an engine, change its `version` and `package` in the lock file, then regenerate its file from a one-line input holding the package pin:
+Pip engine requirement files select exact wheel versions and allowed SHA-256 hashes. Hash validation does not check whether the wheels' dependency declarations agree, so release qualification runs `pip check` in each engine environment of the scanner image. To update Bandit, change its `version` and `package` in the lock file, then regenerate its file from a one-line input holding the package pin:
 
 ```sh
-uv pip compile --universal --generate-hashes --python-version 3.11 --only-binary :all: --no-header checkov.in \
-  -o crab_risk_scan/engines/checkov-requirements.txt
+uv pip compile --universal --generate-hashes --python-version 3.11 --only-binary :all: --no-header bandit.in \
+  -o crab_risk_scan/engines/bandit-requirements.txt
+```
+
+Checkov is installed as the downstream build `3.2.495+crab.1`: upstream 3.2.495 declares `asteval==1.0.6`, while the lock carries the asteval 1.0.9 security update. `engines install` downloads the upstream wheel named by `upstream_wheel` in the lock, checks its SHA-256 and rebuilds it with [`checkov_wheel.py`](../crab_risk_scan/checkov_wheel.py): the new version in `checkov/version.py` and the wheel metadata, the `asteval==1.0.9` requirement and a regenerated wheel record. Pip then installs it like any other locked wheel, so the rebuilt bytes must match the hash in `checkov-requirements.txt`. Detection rules are upstream 3.2.495's. To move to another Checkov release, update `version`, `package` and `upstream_wheel` (URL and SHA-256) in the lock and, in `checkov_wheel.py`, `VERSION`, the upstream name and version it renames and the dependency pins it replaces; drop the downstream build once upstream's declared dependencies agree with the lock. Write the rebuilt wheel to a directory with `checkov_wheel.prepare(UPSTREAM_WHEEL, DIR)` and compile a one-line input holding the new `checkov==` pin against it, because PyPI cannot serve a local version:
+
+```sh
+uv pip compile --universal --generate-hashes --python-version 3.11 --only-binary :all: --no-header --find-links DIR \
+  checkov.in -o crab_risk_scan/engines/checkov-requirements.txt
 ```
 
 ## Offline databases
@@ -137,7 +144,7 @@ If a supplied trace is malformed, refers outside the checkout, or lacks a source
 | `--policy` | [policy-v1](../crab_risk_scan/schemas/policy-v1.schema.json) | Severity threshold, gates (secrets, malicious, KEV, EPSS, licenses, counts), new-only mode, disabled rules, severity overrides, license allow and deny lists |
 | `--exceptions` | [exceptions-v2](../crab_risk_scan/schemas/exceptions-v2.schema.json) | Per-fingerprint `accepted`, `false_positive` or `not_affected` status with reviewer, reason, optional expiry and ticket |
 | `--epss`, `--kev` | Offline EPSS CSV (optionally gzip) and CISA KEV JSON | Enrichment that drives the `epss` and `kev` gates |
-| `--new-since` | A previous schema-3 report | Marks new, unchanged, fixed and unverified findings |
+| `--new-since` | A previous schema-3 report of the same repository URL and target | Marks new, unchanged, fixed and unverified findings. A baseline without the scan's repository URL or target leaves every finding new ([trusted baselines](ci.md#trusted-baselines)) |
 
 `--fail-on LEVEL|none` overrides only the severity threshold, not the independent gates. By default every unsuppressed finding (including `kind: review`) fails. Set `include_review` to `false` to keep review findings visible but exclude them from gates. `crab-risk-scan gate REPORT.json [--policy ...]` re-evaluates a saved report. Exit status is 2 when the report has errors, 1 when the policy fails and 0 otherwise.
 
@@ -163,11 +170,8 @@ c++ -shared parser.o scanner.o -o mojo.so
 | Ignore files in the target | The orchestrated Gitleaks run sets `--gitleaks-ignore-path` to its private working directory rather than the checkout. Saved-report coverage depends on how its producer was invoked. |
 | Directory-scoped configuration | Checkov 3.2.495 adds `DIR/.checkov.yaml` to its config search only when `--directory` appears as a separate argument. CRAB passes `--directory=DIR` instead. This relies on Checkov internals. Review this, and any new configuration discovery in other engines, before updating the lock file. |
 | Engine parsers | Engines parse untrusted files. Process isolation limits configuration, environment and time. It does not sandbox file system or network access. Use the container image with `--network none` for strong isolation. |
-| Pip engine supply chain | bandit and checkov install only the hash-locked wheels in their requirement files. A compromised release cannot change them, but the locked set must be reviewed when it is regenerated. |
+| Pip engine supply chain | bandit and checkov install only the hash-locked wheels in their requirement files. Checkov's own wheel is rebuilt from the hash-checked upstream wheel and must still match its locked hash. A compromised release cannot change them, but the locked set must be reviewed when it is regenerated. |
 | Images | `trivy-image` reads local images when offline. Pulling from a registry needs `--online`. |
 | Windows process trees | Timeouts use `taskkill /T`. POSIX resource limits do not apply on Windows. |
 
 [Bandit JSON](https://bandit.readthedocs.io/en/latest/formatters/json.html) · [Opengrep](https://github.com/opengrep/opengrep) · [OSV-Scanner offline mode](https://google.github.io/osv-scanner/usage/offline-mode/) · [Trivy air-gapped use](https://trivy.dev/docs/latest/advanced/air-gap/) · [Gitleaks](https://github.com/gitleaks/gitleaks) · [Architecture](architecture.md) · [Reporting](reporting.md) · [CI](ci.md) · [Language coverage](coverage.md)
-
-
-CRAB installs Checkov as the downstream build `3.2.495+crab.1`. Its installer verifies the upstream wheel hash, sets the dependency on `asteval==1.0.9`, updates Checkov’s version and wheel records, and verifies the resulting wheel against the packaged requirements lock. Detection rules come from upstream 3.2.495.

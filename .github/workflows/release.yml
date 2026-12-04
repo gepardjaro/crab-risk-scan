@@ -102,7 +102,7 @@ jobs:
 
   pypi:
     name: Publish to PyPI
-    needs: [build, suite, deployment, controls]
+    needs: [build, suite, deployment, controls, public]
     runs-on: ubuntu-latest
     environment:
       name: pypi
@@ -114,7 +114,11 @@ jobs:
         with:
           name: dist
           path: dist/
+      # A re-run after a partial upload adds only the missing files; verify-published then requires
+      # every file on PyPI to match the SHA-256 of the built dist.
       - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
+        with:
+          skip-existing: true
 
   stage:
     name: Stage the ${{ matrix.name }} image
@@ -203,9 +207,31 @@ jobs:
             ${{ runner.temp }}/${{ matrix.name }}.tags
           if-no-files-found: error
 
+  public:
+    name: Require anonymous pulls of both staged images
+    needs: [stage, deployment]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: image-ref-*
+          merge-multiple: true
+          path: refs
+      # No registry login: verify-published pulls without credentials after PyPI publication, which
+      # cannot be undone. Private packages fail here, before either publishing job is requested.
+      - name: Resolve both staged indexes without registry credentials
+        run: |
+          for role in scanner server; do
+            ref="$(cat "refs/$role.ref")"
+            if ! docker buildx imagetools inspect --raw "$ref" > /dev/null; then
+              echo "::error title=Staged image not public::Make the package of $ref public, then re-run the failed jobs."
+              exit 1
+            fi
+          done
+
   images:
     name: Promote qualified image indexes
-    needs: [build, suite, deployment, controls]
+    needs: [build, suite, deployment, controls, public]
     runs-on: ubuntu-latest
     environment:
       name: release
