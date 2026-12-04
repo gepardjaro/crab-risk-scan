@@ -120,10 +120,14 @@ jobs:
           path: dist/
       - name: Verify existing PyPI files before upload
         run: python3 tests/deployment/distribution.py dist "$RUNNER_TEMP/preflight" --preflight
+      # The publisher writes attestations beside its inputs. Keep the qualified dist pristine.
+      - name: Prepare upload directory
+        run: cp -R dist upload-dist
       # A re-run after a partial upload adds only the missing files; verify-published then requires
       # every file on PyPI to match the SHA-256 of the built dist.
       - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
         with:
+          packages-dir: upload-dist/
           skip-existing: true
       - name: Verify complete PyPI release before promoting images
         run: python3 tests/deployment/distribution.py dist "$RUNNER_TEMP/confirmed" --published
