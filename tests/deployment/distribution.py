@@ -12,6 +12,7 @@ import tarfile
 import tempfile
 from email.parser import BytesParser
 from pathlib import Path
+from urllib.error import HTTPError
 from urllib.request import urlopen
 
 
@@ -30,13 +31,20 @@ def sha256(path):
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
-def published(version, hashes, directory, urls):
-    with urlopen(f"https://pypi.org/pypi/{PROJECT}/{version}/json", timeout=60) as response:
+def published(version, hashes, directory, urls, *, allow_partial=False):
+    try:
+        response = urlopen(f"https://pypi.org/pypi/{PROJECT}/{version}/json", timeout=60)
+    except HTTPError as exc:
+        if allow_partial and exc.code == 404:
+            return
+        raise
+    with response:
         release = json.load(response)
     require(release["info"]["version"] == version and release["info"]["name"] == PROJECT,
             "PyPI returned a different project or version")
-    require(sorted(item["filename"] for item in release["urls"]) == sorted(hashes),
-            "PyPI release does not contain exactly the expected wheel and sdist")
+    names = [item["filename"] for item in release["urls"]]
+    require(len(names) == len(set(names)) and set(names) <= hashes.keys(), "unexpected PyPI files")
+    require(allow_partial or set(names) == hashes.keys(), "PyPI release is incomplete")
     for item in release["urls"]:
         name, url = item["filename"], item["url"]
         require(not item["yanked"] and item["digests"]["sha256"] == hashes[name],
@@ -114,7 +122,9 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("dist", type=Path)
     parser.add_argument("evidence", type=Path)
-    parser.add_argument("--published", action="store_true", help="download both exact artifacts from public PyPI")
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--preflight", action="store_true", help="verify any files already on PyPI before upload")
+    modes.add_argument("--published", action="store_true", help="download both exact artifacts from public PyPI")
     args = parser.parse_args()
     dist, evidence = args.dist.resolve(), args.evidence.resolve()
     require(not dist.is_relative_to(evidence) and not evidence.is_relative_to(dist), "DIST and EVIDENCE must be separate")
@@ -124,7 +134,7 @@ def main():
     run_id = os.environ.get("GITHUB_RUN_ID")
     run_url = (f"{os.environ['GITHUB_SERVER_URL']}/{os.environ['GITHUB_REPOSITORY']}/actions/runs/{run_id}"
                f"/attempts/{os.environ['GITHUB_RUN_ATTEMPT']}" if run_id else None)
-    record = {"source": "pypi" if args.published else "build", "version": version, "result": "failed",
+    record = {"source": "pypi" if args.published or args.preflight else "build", "version": version, "result": "failed",
               "commit": os.environ.get("GITHUB_SHA"), "run_url": run_url}
     try:
         wheel = f"crab_risk_scan-{version}-py3-none-any.whl"
@@ -134,10 +144,11 @@ def main():
         with tempfile.TemporaryDirectory() as temp:
             work = Path(temp).resolve()
             require(not work.is_relative_to(ROOT), "temporary install must be outside checkout")
-            if args.published:
-                published(version, hashes, work, record.setdefault("download_urls", {}))
+            if args.published or args.preflight:
+                published(version, hashes, work, record.setdefault("download_urls", {}), allow_partial=args.preflight)
                 dist = work
-            smoke(work, dist / wheel, dist / sdist, version, evidence)
+            if not args.preflight:
+                smoke(work, dist / wheel, dist / sdist, version, evidence)
         record["result"] = "passed"
     finally:
         (evidence / "distribution.json").write_text(json.dumps(record, indent=2) + "\n", encoding="utf-8")
