@@ -123,6 +123,18 @@ class PublishedSmokeInputs(unittest.TestCase):
             check(SCANNER, record)
         self.assertEqual(record["engines"], rows)
 
+    def test_engine_list_must_match_release_checkout(self):
+        with patch.object(sys, "path", [str(DEPLOYMENT), *sys.path]):
+            check = runpy.run_path(str(DEPLOYMENT / "smoke.py"))["check_engines"]
+        lock = json.loads((DEPLOYMENT.parents[1] / "crab_risk_scan/engines.lock.json").read_text())
+        rows = [dict(name=name, pinned=e["version"], version=e["version"], status="ok")
+                for name, e in lock["engines"].items()]
+        with patch.object(subprocess, "check_output", return_value=json.dumps(rows)):
+            check(SCANNER, {})
+        for invalid in ([], rows[1:], rows + rows[:1], [dict(rows[0], pinned="old", version="old"), *rows[1:]]):
+            with patch.object(subprocess, "check_output", return_value=json.dumps(invalid)), self.assertRaises(RuntimeError):
+                check(SCANNER, {})
+
     def test_build_evidence_names_the_digest_kind_each_image_store_reports(self):
         with patch.object(sys, "path", [str(DEPLOYMENT), *sys.path]):
             build = runpy.run_path(str(DEPLOYMENT / "smoke.py"))["build"]

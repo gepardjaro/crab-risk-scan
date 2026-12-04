@@ -158,10 +158,20 @@ def check_dependencies(images, results):
 
 
 def check_engines(image, record):
-    """Every engine in the scanner image must report the version pinned in its engines.lock.json."""
+    """Every engine in the scanner image must report the version pinned by the release checkout."""
     rows = json.loads(output("docker", "run", "--rm", "--network", "none", image, "engines", "--json"))
     record["engines"] = rows
     drift = [f"{row['name']}: {row['status']}" for row in rows if row["status"] != "ok"]
+    expected = json.loads((ROOT / "crab_risk_scan/engines.lock.json").read_text())["engines"]
+    seen = set()
+    for row in rows:
+        name = row["name"]
+        if name in seen or name not in expected:
+            drift.append(f"duplicate or unexpected engine: {name}")
+        elif row["pinned"] != expected[name]["version"] or row["version"] != expected[name]["version"]:
+            drift.append(f"{name}: expected {expected[name]['version']}, got {row['version']}")
+        seen.add(name)
+    drift.extend(f"missing engine: {name}" for name in sorted(expected.keys() - seen))
     if drift:
         raise RuntimeError("scanner engines differ from the lock: " + ", ".join(drift))
 
