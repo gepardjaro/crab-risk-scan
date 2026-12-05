@@ -76,10 +76,12 @@ uv pip compile --universal --generate-hashes --python-version 3.11 --only-binary
   -o crab_risk_scan/engines/bandit-requirements.txt
 ```
 
+Checkov installation requires Python 3.11.5 or newer. Install CRAB under a supported interpreter to use this engine. Other engines retain their existing Python requirements.
+
 Checkov is installed as the downstream build `3.2.495+crab.1`: upstream 3.2.495 declares `asteval==1.0.6`, while the lock carries the asteval 1.0.9 security update. `engines install` downloads the upstream wheel named by `upstream_wheel` in the lock, checks its SHA-256 and rebuilds it with [`checkov_wheel.py`](../crab_risk_scan/checkov_wheel.py): the new version in `checkov/version.py` and the wheel metadata, the `asteval==1.0.9` requirement and a regenerated wheel record. Pip then installs it like any other locked wheel, so the rebuilt bytes must match the hash in `checkov-requirements.txt`. Detection rules are upstream 3.2.495's. To move to another Checkov release, update `version`, `package` and `upstream_wheel` (URL and SHA-256) in the lock and, in `checkov_wheel.py`, `VERSION`, the upstream name and version it renames and the dependency pins it replaces; drop the downstream build once upstream's declared dependencies agree with the lock. Write the rebuilt wheel to a directory with `checkov_wheel.prepare(UPSTREAM_WHEEL, DIR)` and compile a one-line input holding the new `checkov==` pin against it, because PyPI cannot serve a local version:
 
 ```sh
-uv pip compile --universal --generate-hashes --python-version 3.11 --only-binary :all: --no-header --find-links DIR \
+uv pip compile --universal --generate-hashes --python-version 3.11.5 --only-binary :all: --no-header --find-links DIR \
   checkov.in -o crab_risk_scan/engines/checkov-requirements.txt
 ```
 
@@ -175,3 +177,33 @@ c++ -shared parser.o scanner.o -o mojo.so
 | Windows process trees | Timeouts use `taskkill /T`. POSIX resource limits do not apply on Windows. |
 
 [Bandit JSON](https://bandit.readthedocs.io/en/latest/formatters/json.html) · [Opengrep](https://github.com/opengrep/opengrep) · [OSV-Scanner offline mode](https://google.github.io/osv-scanner/usage/offline-mode/) · [Trivy air-gapped use](https://trivy.dev/docs/latest/advanced/air-gap/) · [Gitleaks](https://github.com/gitleaks/gitleaks) · [Architecture](architecture.md) · [Reporting](reporting.md) · [CI](ci.md) · [Language coverage](coverage.md)
+
+### Investigating partial coverage offline
+
+An Opengrep reason of `interfile_depth_limit.crab-python-request-sql` means the
+Python request-to-SQL rule reached its call-depth bound. Findings collected before
+the limit remain in the report. From a trusted directory outside the checkout,
+set TARGET to the absolute checkout path and rerun the installed engine at a finite
+depth (six in this example). Keep raw engine output private as it can contain source.
+
+```sh
+cp "$(crab-risk-scan rules)" ./opengrep-v1.yml
+opengrep scan --config opengrep-v1.yml --enable-interfile --interfile-depth 6 \
+  --project-root "$TARGET" --no-git-ignore --disable-nosem --x-ignore-semgrepignore-files \
+  --json --output opengrep-depth6.json "$TARGET" &&
+crab-risk-scan scan "$TARGET" --engines none --opengrep opengrep-depth6.json --output depth6.json
+```
+
+Check the new report's errors and imports. A saved report without producer errors
+is marked `imported`. Another depth warning means analysis is still partial.
+
+A Compose reason such as `compose_interpolation.line-12` points to the YAML
+scalar on line 12 of the file in the scan error. CRAB leaves that value unresolved.
+To check defaults offline, copy the file to an isolated directory as `compose.yaml`,
+substitute the declared defaults in the copy, and scan that directory with
+`crab-risk-scan scan DIRECTORY --engines none`. Record the result as default-only.
+For a trusted deployment, render its actual Compose file set, profiles and environment
+with the operator's normal `docker compose config` invocation. Save the rendered
+output as `compose.yaml` in a separate private directory and scan that directory.
+Rendered files may contain secrets. Keep them out of source control and reports.
+Each result describes only the configuration scanned.

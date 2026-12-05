@@ -71,6 +71,32 @@ class ReportTests(unittest.TestCase):
         self.assertNotIn("SYNTHETIC_CANARY", run.stdout + run.stderr)
         return validate(json.loads(run.stdout))
 
+    def test_opengrep_depth_warning_is_safe_and_preserves_partial_status(self):
+        message = ("SemgrepWarning:\n rule crab-python-request-sql: the interfile search stopped at depth 3 "
+                   "with calls beyond it, SYNTHETIC_CANARY")
+        doc = {"version": "2.0.0", "results": [], "errors": [{"type": "SemgrepWarning", "message": message}]}
+        with tempfile.TemporaryDirectory() as tmp:
+            report = save(tmp, "input.json", doc)
+            result = self.scan(2, tmp, "--opengrep", report)
+            self.assertEqual(result["imports"][0]["reason"], "interfile_depth_limit.crab-python-request-sql")
+            doc["errors"] = []
+            save(tmp, "input.json", doc)
+            self.assertEqual(self.scan(0, tmp, "--opengrep", report)["imports"][0]["status"], "imported")
+
+    def test_compose_coverage_depends_on_the_rendered_configuration(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "compose.yaml"
+            for value, code in (("${SYNTHETIC_CANARY:-false}", 2), ("false", 0), ("true", 1)):
+                with self.subTest(value=value):
+                    path.write_text(f"services:\n  app:\n    privileged: {value}\n")
+                    result = self.scan(code, tmp)
+                    if code == 2:
+                        self.assertEqual(result["errors"], [{"path": "compose.yaml",
+                                                             "reason": "compose_interpolation.line-3"}])
+                    else:
+                        self.assertEqual(result["errors"], [])
+                        self.assertEqual(len(result["findings"]), code)
+
     def test_duplicate_import_and_priority(self):
         args = ("examples/demo", "--trivy", REPORT, "--trivy", REPORT)
         data = self.scan(1, *args)

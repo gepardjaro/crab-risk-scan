@@ -46,6 +46,19 @@ class Folder(unittest.TestCase):
 
 
 class CommandTests(Folder):
+    def test_checkov_install_python_boundary(self):
+        for version in ((3, 11, 4), (3, 11, 5)):
+            with self.subTest(version=version), mock.patch.object(sys, "version_info", version), \
+                    mock.patch.object(engines, "pip_requirements", side_effect=RuntimeError("lock reached")):
+                if version < (3, 11, 5):
+                    with self.assertRaisesRegex(engines.EngineError, "Checkov requires Python 3.11.5"):
+                        engines._install_pip("checkov", {}, self.base)
+                else:
+                    with self.assertRaisesRegex(RuntimeError, "lock reached"):
+                        engines._install_pip("checkov", {}, self.base)
+                with self.assertRaisesRegex(RuntimeError, "lock reached"):
+                    engines._install_pip("bandit", {}, self.base)
+
     def build(self, name, **overrides):
         work = self.workspace()
         ctx = context(name, self.target, work, **overrides)

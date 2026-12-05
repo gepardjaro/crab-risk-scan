@@ -168,11 +168,11 @@ All are pinned to the multi-arch index digest. To update one, read the digest fr
 Pin the image by digest and verify its provenance before use:
 
 ```sh
-gh attestation verify oci://ghcr.io/jarhu/crab-risk-scan:0.3.0 --repo jarhu/crab-risk-scan
-docker buildx imagetools inspect ghcr.io/jarhu/crab-risk-scan:0.3.0 --format '{{json .Manifest.Digest}}'
+gh attestation verify oci://ghcr.io/jarhu/crab-risk-scan:0.3.1 --repo jarhu/crab-risk-scan
+docker buildx imagetools inspect ghcr.io/jarhu/crab-risk-scan:0.3.1 --format '{{json .Manifest.Digest}}'
 ```
 
-Use the verified digest as `ghcr.io/jarhu/crab-risk-scan:0.3.0@sha256:...` in `image-tag` (GitHub, as `0.3.0@sha256:...`), `image` (Azure), `CRAB_IMAGE` (GitLab, Jenkins) or the pre-commit `entry`.
+Use the verified digest as `ghcr.io/jarhu/crab-risk-scan:0.3.1@sha256:...` in `image-tag` (GitHub, as `0.3.1@sha256:...`), `image` (Azure), `CRAB_IMAGE` (GitLab, Jenkins) or the pre-commit `entry`.
 
 ### Release settings
 
@@ -210,7 +210,7 @@ jobs:
           path: ${{ runner.temp }}/crab-cache
           key: crab-db-${{ github.run_id }}
           restore-keys: crab-db-
-      - uses: jarhu/crab-risk-scan/integrations/github-actions@v0.3.0
+      - uses: jarhu/crab-risk-scan/integrations/github-actions@v0.3.1
         with:
           policy: .crab/policy.json
           exceptions: .crab/exceptions.json
@@ -233,7 +233,7 @@ jobs:
 | `upload-sarif`, `sarif-category` | `true`, `crab-risk-scan` | Code scanning upload. Needs `security-events: write`. |
 | `artifact-name` | `crab-results` | Workflow artifact. Empty disables it. |
 | `server-url`, `project`, `token`, `require-upload` | none | Connected mode |
-| `image`, `image-tag` | `ghcr.io/jarhu/crab-risk-scan`, `0.3.0` (the release version) | Scanner image. `image-tag` accepts `TAG` or `TAG@sha256:DIGEST`. |
+| `image`, `image-tag` | `ghcr.io/jarhu/crab-risk-scan`, `0.3.1` (the release version) | Scanner image. `image-tag` accepts `TAG` or `TAG@sha256:DIGEST`. |
 | `args` | none | Extra `ci` arguments, split on spaces |
 
 `persist-credentials: false` keeps the checkout token out of `.git/config`, where the scanned tree and its engines could read it. When you pin the action by commit SHA, the image tag still defaults to the release version of that commit, never `latest`. Pin `image-tag` with a digest for immutable runs.
@@ -246,7 +246,7 @@ Include `integrations/gitlab-ci/crab.gitlab-ci.yml` and override its variables.
 
 ```yaml
 include:
-  - remote: https://raw.githubusercontent.com/jarhu/crab-risk-scan/v0.3.0/integrations/gitlab-ci/crab.gitlab-ci.yml
+  - remote: https://raw.githubusercontent.com/jarhu/crab-risk-scan/v0.3.1/integrations/gitlab-ci/crab.gitlab-ci.yml
 variables:
   CRAB_POLICY: .crab/policy.json
   CRAB_EXCEPTIONS: .crab/exceptions.json
@@ -281,7 +281,7 @@ resources:
     - repository: crab
       type: github
       name: jarhu/crab-risk-scan
-      ref: refs/tags/v0.3.0
+      ref: refs/tags/v0.3.1
       endpoint: github-connection
 steps:
   - checkout: self
@@ -314,7 +314,7 @@ The scan step publishes `report.sarif` as the `CodeAnalysisLogs` build artifact,
 ```yaml
 repos:
   - repo: https://github.com/jarhu/crab-risk-scan
-    rev: v0.3.0
+    rev: v0.3.1
     hooks:
       - id: crab-risk-scan-docker
         args: [., --fail-on, high]

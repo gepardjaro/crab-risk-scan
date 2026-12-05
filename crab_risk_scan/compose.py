@@ -87,7 +87,7 @@ def _scalar(node, reasons):
         reasons.add(_INVALID)
         return None
     if "$" in value and re.search(r"\$(?:[A-Za-z_]|\{)", value.replace("$$", "")):
-        reasons.add("compose_interpolation")
+        reasons.add(f"compose_interpolation.line-{node.start_mark.line + 1}")
         return None
     return value.replace("$$", "$") if "$$" in value else value
 

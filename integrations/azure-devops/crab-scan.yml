@@ -5,7 +5,7 @@
 #       - repository: crab
 #         type: github
 #         name: jarhu/crab-risk-scan
-#         ref: refs/tags/v0.3.0
+#         ref: refs/tags/v0.3.1
 #         endpoint: github-connection
 #   steps:
 #     - checkout: self
@@ -62,7 +62,7 @@ parameters:
     default: true
   - name: image
     type: string
-    default: ghcr.io/jarhu/crab-risk-scan:0.3.0
+    default: ghcr.io/jarhu/crab-risk-scan:0.3.1
   - name: resultsArtifact
     type: string
     default: crab-results

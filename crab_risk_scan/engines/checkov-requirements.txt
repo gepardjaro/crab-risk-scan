@@ -1,6 +1,4 @@
-# Hash-locked install set for the checkov engine, used by `crab-risk-scan engines install`.
-# Regenerate (see docs/integrations.md): uv pip compile --universal --generate-hashes --python-version 3.11 \
-#   --only-binary :all: --no-header checkov.in, where checkov.in holds the pinned "package" from engines.lock.json.
+# Hash-locked Checkov environment for Python 3.11.5 and newer. Regenerate using docs/integrations.md.
 aiodns==3.6.1 \
     --hash=sha256:46233ccad25f2037903828c5d05b64590eaa756e51d12b4a5616e2defcbc98c7 \
     --hash=sha256:b0e9ce98718a5b8f7ca8cd16fc393163374bc2412236b91f6c851d066e3324b6
@@ -528,7 +526,7 @@ charset-normalizer==3.5.2 \
     #   requests
 checkov==3.2.495+crab.1 \
     --hash=sha256:3770d55bc48af42a131ec5f016baeda9eba41ce2c13a86e8985468392335d0a2
-    # via engines.lock.json
+    # via -r checkov.in
 click==8.5.1 \
     --hash=sha256:8bb5376d2006950386f8c6427613334a2acadc5f559cb80e638d00b4df957e37 \
     --hash=sha256:9bbfada76703fd1d784b83eea012e3e8c6a001a876543ef104fa56aaaeb072b4
@@ -2138,11 +2136,7 @@ sortedcontainers==2.4.0 \
     --hash=sha256:25caa5a06cc30b6b83d11423433f65d1f9d76c4c6a0c90e3379eaa43b9bfdb88 \
     --hash=sha256:a163dcaede0f1c021485e957a39245190e74249897e2ae4b2aa38595db237ee0
     # via cyclonedx-python-lib
-soupsieve==2.10 ; python_full_version < '3.11.5' \
-    --hash=sha256:49e9380d7d2905463583bafe285e818c7366a9ed7b3aee221c1ac79c905d8bc0 \
-    --hash=sha256:8596eb8967d744174820280fa62b4542a2e955bfaccca73ed8a13c6eb8e9b502
-    # via beautifulsoup4
-soupsieve==4.1.3 ; python_full_version >= '3.11.5' \
+soupsieve==4.1.3 \
     --hash=sha256:13f70186c8f40bf8d0ff7bbab09a18fb149600b465269207b5e5b588f55fda08 \
     --hash=sha256:7a390d1a57d1ab7bb228531e9b8a750a5ebf87db774e0ef6faeeac057d22a5bf
     # via beautifulsoup4

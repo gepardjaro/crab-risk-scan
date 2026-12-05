@@ -68,7 +68,7 @@ inputs:
     default: ghcr.io/jarhu/crab-risk-scan
   image-tag:
     description: Scanner image tag, optionally with a digest (TAG@sha256:DIGEST). Defaults to this release's version (crab_risk_scan.__version__). Pin a digest for immutable runs.
-    default: "0.3.0"
+    default: "0.3.1"
   args:
     description: Extra arguments for `crab-risk-scan ci`, separated by spaces.
     default: ""

@@ -939,6 +939,8 @@ def pip_requirements(entry):
 
 
 def _install_pip(tool, entry, dest, opener=urllib.request.urlopen):
+    if tool == "checkov" and sys.version_info < (3, 11, 5):
+        raise EngineError("Checkov requires Python 3.11.5 or newer. Run engines install with a supported interpreter.")
     requirements = pip_requirements(entry)
     venv = dest / "venvs" / tool
     if venv.exists():
