@@ -106,7 +106,7 @@ services:
 """
         hits, reasons = inspect_compose(source, "compose.override.yml")
         self.assertEqual(sorted(h.rule for h in hits), ["CRAB-COMPOSE-003", "CRAB-COMPOSE-004"])
-        self.assertEqual(reasons, ["compose_interpolation", "compose_invalid", "compose_override"])
+        self.assertEqual(reasons, ["compose_interpolation.line-7", "compose_interpolation.line-9", "compose_invalid", "compose_override"])
         self.assertNotIn("PRIVATE_CANARY", repr((hits, reasons)))
 
     def test_interpolation_is_not_resolved_from_scanner_environment(self):
@@ -115,7 +115,7 @@ services:
                           "network_mode: ${CRAB_TEST_RISK}", "volumes: [{type: '${CRAB_TEST_RISK}', target: /app}]"):
                 with self.subTest(field=field):
                     self.assertEqual(inspect_compose("services:\n  app:\n    " + field, "compose.yml"),
-                                     ([], ["compose_interpolation"]))
+                                     ([], ["compose_interpolation.line-3"]))
 
     def test_only_referenced_indirect_volumes_are_incomplete(self):
         declarations = """

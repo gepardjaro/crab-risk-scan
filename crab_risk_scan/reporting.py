@@ -173,7 +173,8 @@ def collect(local, *, root, inputs=(), run_manifest=None, revision=None, branch=
             entry.update(producer_version=version, targets=batch.targets,
                          status=status if status in {"complete", "partial"} else "imported")
             if batch.partial or status == "partial":
-                reason = "inventory_truncated" if meta.get("reason") == "inventory_truncated" else "producer_partial"
+                reason = "inventory_truncated" if meta.get("reason") == "inventory_truncated" else (
+                    batch.partial_reason or "producer_partial")
                 entry.update(status="partial", reason=reason)
                 errors.append({"input": index, "producer": name, "reason": reason})
             for hit in batch.findings:

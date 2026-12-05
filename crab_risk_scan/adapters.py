@@ -27,6 +27,7 @@ class ImportResult:
     partial: bool = False
     targets: int | None = None
     frameworks: dict | None = None
+    partial_reason: str | None = None
 
 
 def secret_severity(rule):
@@ -128,7 +129,19 @@ def _opengrep_flow(trace, root):
 
 
 def opengrep(doc, root):
-    result = ImportResult(version=token(doc["version"]), partial=bool(array(doc["errors"])))
+    errors = array(doc["errors"])
+    result = ImportResult(version=token(doc["version"]), partial=bool(errors))
+    # Only export the known diagnostic from the bundled interfile rule. Producer
+    # messages can contain arbitrary repository text, even in a saved report.
+    for error in errors:
+        if not isinstance(error, dict) or error.get("type") != "SemgrepWarning":
+            continue
+        message = error.get("message")
+        if isinstance(message, str) and re.match(
+                r"^SemgrepWarning:\s+rule crab-python-request-sql: the interfile search stopped at depth [0-9]+ with calls beyond it,",
+                message):
+            result.partial_reason = "interfile_depth_limit.crab-python-request-sql"
+            break
     for row in array(doc["results"]):
         start, end = row["start"], row["end"]
         hit = source("opengrep", "Claws", row["check_id"], relative_path(row["path"], root),

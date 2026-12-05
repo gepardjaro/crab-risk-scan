@@ -3,14 +3,14 @@
 # Include this file and override the variables as needed:
 #
 #   include:
-#     - remote: https://raw.githubusercontent.com/jarhu/crab-risk-scan/v0.3.0/integrations/gitlab-ci/crab.gitlab-ci.yml
+#     - remote: https://raw.githubusercontent.com/jarhu/crab-risk-scan/v0.3.1/integrations/gitlab-ci/crab.gitlab-ci.yml
 #
 # A completed scan publishes fresh SARIF and Code Quality reports, including on policy violations.
 # An operational failure stops crab-scan. crab-gate evaluates the completed scan and returns exit 1
 # for a policy violation.
 
 variables:
-  CRAB_IMAGE: ghcr.io/jarhu/crab-risk-scan:0.3.0
+  CRAB_IMAGE: ghcr.io/jarhu/crab-risk-scan:0.3.1
   CRAB_SCAN_PATH: "."
   CRAB_ENGINES: auto
   CRAB_RESULTS: crab-results
