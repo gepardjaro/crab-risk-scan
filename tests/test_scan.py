@@ -45,6 +45,24 @@ class ScanTests(unittest.TestCase):
         if not validate(report):
             self.skipTest("jsonschema is not installed")
 
+    def test_jinja_template_discovery_and_context(self):
+        for suffix in (".jinja", ".jinja2", ".j2"):
+            (self.root / ("page" + suffix)).write_text(
+                "{# {{ hidden|safe }} #}\n"
+                "<div\n  title='{{ title }}'>{{ value|safe|e }}</div>\n"
+                "{% autoescape false %}{{ value|e }}{% endautoescape %}\n"
+                '{% raw %}{{ inert|safe }}{% endraw %}{{ "literal"|safe }}')
+        report = self.run_scan(1)
+        self.assertEqual(report["files_scanned"], 3)
+        self.assertEqual({(f["path"], f["rule"], f["line"]) for f in report["findings"]},
+                         {(name, "CRAB-JINJA-RAW", 3) for name in ("page.jinja", "page.jinja2", "page.j2")})
+
+    def test_invalid_template_is_incomplete_and_redacted(self):
+        (self.root / "page.j2").write_text("{% private_canary")
+        report = self.run_scan(2)
+        self.assertEqual(report["errors"], [{"path": "page.j2", "reason": "ValueError"}])
+        self.assertNotIn("private_canary", json.dumps(report))
+
     def test_clean(self):
         (self.root / "safe.py").write_text('# ssl._create_unverified_context()\nssl.create_default_context()')
         (self.root / "Dockerfile").write_text("FROM builder\nUSER root\nFROM final\nUSER app")

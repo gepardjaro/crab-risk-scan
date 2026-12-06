@@ -1,13 +1,8 @@
 {
   "engine": "checkov",
+  "frameworks": {"kubernetes": "complete", "cloudformation": "complete", "helm": "skipped"},
   "findings": [
-    {
-      "rule": "CKV_AWS_21",
-      "kind": "vulnerability",
-      "path": "bucket.yaml",
-      "line": 3,
-      "framework": "cloudformation",
-      "resource": "AWS::S3::Bucket.ExampleBucket"
-    }
+    {"rule": "CKV_AWS_21", "kind": "vulnerability", "path": "bucket.yaml", "line": 3, "framework": "cloudformation", "resource": "AWS::S3::Bucket.ExampleBucket"},
+    {"rule": "CKV_K8S_21", "kind": "vulnerability", "path": "configmap.yaml", "line": 1, "framework": "kubernetes", "resource": "ConfigMap.default.fixture-settings"}
   ]
 }

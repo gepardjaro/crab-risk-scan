@@ -1,0 +1,9 @@
+{
+  "engine": "opengrep",
+  "findings": [
+    {"rule": "crab-angular-html-trust", "kind": "review", "path": "view.ts", "line": 3},
+    {"rule": "crab-lit-raw-html", "kind": "review", "path": "view.ts", "line": 4},
+    {"rule": "crab-dom-srcdoc", "kind": "review", "path": "attributes.js", "line": 2},
+    {"rule": "crab-dom-event-attribute", "kind": "review", "path": "attributes.js", "line": 3}
+  ]
+}

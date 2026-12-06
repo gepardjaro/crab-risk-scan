@@ -1,0 +1,14 @@
+{
+  "engine": "opengrep",
+  "absent_positive": ["crab-dom-html", "crab-react-html"],
+  "findings": [
+    {"rule": "crab-browser-html-flow", "kind": "vulnerability", "path": "view.tsx", "line": 5, "trace": [["view.tsx", 4], ["view.tsx", 4], ["view.tsx", 5]]},
+    {"rule": "crab-browser-html-flow", "kind": "vulnerability", "path": "view.tsx", "line": 6, "trace": [["view.tsx", 6], ["view.tsx", 6]]},
+    {"rule": "crab-browser-html-flow", "kind": "vulnerability", "path": "view.tsx", "line": 7, "trace": [["view.tsx", 4], ["view.tsx", 4], ["view.tsx", 7]]},
+    {"rule": "crab-browser-html-flow", "kind": "vulnerability", "path": "view.tsx", "line": 8, "trace": [["view.tsx", 4], ["view.tsx", 4], ["view.tsx", 8]]},
+    {"rule": "crab-browser-html-flow", "kind": "vulnerability", "path": "view.tsx", "line": 10, "trace": [["view.tsx", 4], ["view.tsx", 4], ["view.tsx", 10]]},
+    {"rule": "crab-browser-html-flow", "kind": "vulnerability", "path": "view.tsx", "line": 13, "trace": [["view.tsx", 4], ["view.tsx", 4], ["view.tsx", 13]]},
+    {"rule": "crab-browser-url-flow", "kind": "review", "path": "view.tsx", "line": 11, "trace": [["view.tsx", 11], ["view.tsx", 11]]},
+    {"rule": "crab-browser-url-flow", "kind": "review", "path": "view.tsx", "line": 12, "trace": [["view.tsx", 4], ["view.tsx", 4], ["view.tsx", 12]]}
+  ]
+}

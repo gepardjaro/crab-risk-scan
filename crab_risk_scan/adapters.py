@@ -17,6 +17,16 @@ CRITICAL_SECRET_PREFIXES = ("aws-", "azure-", "gcp-", "alibaba-", "digitalocean-
                             "hashicorp-", "vault-", "doppler-")
 MEDIUM_SECRETS = {"generic-api-key"}
 MALICIOUS_MESSAGE = "Remove this package. It is listed as malicious."
+BROWSER_REMEDIATION = {
+    "crab-dom-html": "Render plain text with textContent, or sanitize the final HTML value.",
+    "crab-react-html": "Use React text interpolation, or sanitize the final raw HTML value.",
+    "crab-dom-srcdoc": "Avoid populating srcdoc from dynamic HTML or sanitize the complete document.",
+    "crab-dom-event-attribute": "Register a fixed event listener and pass the dynamic value as data.",
+    "crab-browser-html-flow": "Render the input as text or sanitize the final HTML before insertion.",
+    "crab-browser-url-flow": "Allowlist schemes for whole URLs. Encode individual values in a fixed URL query.",
+    "crab-angular-html-trust": "Remove the trust override and bind through Angular's HTML sanitizer.",
+    "crab-lit-raw-html": "Use ordinary Lit text interpolation for dynamic values.",
+}
 SARIF_RESULT_LIMIT = 100_000
 
 
@@ -164,7 +174,19 @@ def opengrep(doc, root):
             except (KeyError, ValueError, RecursionError):
                 # Keep the independent primary finding; never publish a truncated path.
                 result.partial = True
+        if hit["rule"] in BROWSER_REMEDIATION:
+            hit["message"] = BROWSER_REMEDIATION[hit["rule"]]
+            if hit["rule"] == "crab-browser-html-flow" and hit.get("data_flow"):
+                hit["kind"] = "vulnerability"
         result.findings.append(hit)
+
+    def span(hit):
+        return hit["path"], hit["line"], hit.get("column"), hit.get("end_line"), hit.get("end_column")
+
+    traced = {span(hit) for hit in result.findings
+              if hit["rule"] == "crab-browser-html-flow" and hit["kind"] == "vulnerability"}
+    result.findings = [hit for hit in result.findings
+                       if hit["rule"] not in ("crab-dom-html", "crab-react-html") or span(hit) not in traced]
     return result
 
 

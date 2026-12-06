@@ -3,7 +3,13 @@ rules:
     languages: [javascript, typescript]
     severity: WARNING
     message: Review HTML assigned to this DOM element.
-    pattern: $ELEMENT.innerHTML = $HTML
+    patterns:
+      - pattern-either:
+          - pattern: $ELEMENT.innerHTML = $HTML
+          - pattern: $ELEMENT.outerHTML = $HTML
+          - pattern: $ELEMENT.insertAdjacentHTML($POSITION, $HTML)
+          - pattern: document.write($HTML)
+      - focus-metavariable: $HTML
     metadata:
       category: security
       cwe:
@@ -21,7 +27,13 @@ rules:
     languages: [javascript, typescript]
     severity: WARNING
     message: Review the HTML passed through this React component.
-    pattern: <$TAG ... dangerouslySetInnerHTML={$VALUE} ... />
+    patterns:
+      - pattern-either:
+          - pattern: '<$TAG ... dangerouslySetInnerHTML={{..., __html: $VALUE, ...}} ... />'
+          - patterns:
+              - pattern: <$TAG ... dangerouslySetInnerHTML={$VALUE} ... />
+              - pattern-not: '<$TAG ... dangerouslySetInnerHTML={{..., __html: $OTHER, ...}} ... />'
+      - focus-metavariable: $VALUE
     metadata:
       category: security
       cwe:
@@ -56,3 +68,128 @@ rules:
       category: security
       cwe:
         - "CWE-89: Improper Neutralization of Special Elements used in an SQL Command ('SQL Injection')"
+  - id: crab-browser-html-flow
+    languages: [javascript, typescript]
+    severity: ERROR
+    message: Render browser input as text or sanitize the final HTML value before insertion.
+    mode: taint
+    pattern-sources:
+      - pattern-either:
+          - pattern: location.hash
+          - pattern: location.search
+          - pattern: window.location.hash
+          - pattern: window.location.search
+          - pattern: document.getElementById(...).value
+          - pattern: document.querySelector(...).value
+        exact: true
+    pattern-sanitizers:
+      - patterns:
+          - pattern-inside: |
+              import $PURIFY from "dompurify";
+              ...
+          - pattern: $PURIFY.sanitize($INPUT)
+        exact: true
+    pattern-sinks:
+      - patterns:
+          - pattern-either:
+              - pattern: $NODE.innerHTML = $HTML
+              - pattern: $NODE.outerHTML = $HTML
+              - pattern: $NODE.insertAdjacentHTML($POS, $HTML)
+              - pattern: document.write($HTML)
+              - pattern: '<$TAG ... dangerouslySetInnerHTML={{..., __html: $HTML, ...}} ... />'
+          - focus-metavariable: $HTML
+    metadata:
+      cwe: [CWE-79]
+  - id: crab-browser-url-flow
+    languages: [javascript, typescript]
+    severity: WARNING
+    message: Allowlist schemes for whole URLs. Encode individual query values on fixed URLs.
+    mode: taint
+    pattern-sources:
+      - pattern-either:
+          - pattern: location.hash
+          - pattern: location.search
+          - pattern: window.location.hash
+          - pattern: window.location.search
+          - pattern: document.getElementById(...).value
+          - pattern: document.querySelector(...).value
+        exact: true
+    pattern-sanitizers:
+      - patterns:
+          - pattern: $BASE + encodeURIComponent($VALUE)
+          - metavariable-regex:
+              metavariable: $BASE
+              regex: ^["']/[a-zA-Z0-9_/-]*\?[a-zA-Z0-9_]+=["']$
+          - metavariable-regex:
+              metavariable: $BASE
+              regex: ^["']/(?!/)
+        exact: true
+      - patterns:
+          - pattern-inside: |
+              const $TARGET = new URL(...);
+              ...
+          - pattern-either:
+              - pattern-inside: |
+                  if ($TARGET.protocol === "https:") {
+                    $EL.src = $TARGET.href;
+                  }
+              - pattern-inside: |
+                  if ($TARGET.protocol === "https:") {
+                    $EL.href = $TARGET.href;
+                  }
+          - pattern: $TARGET.href
+        exact: true
+    pattern-sinks:
+      - patterns:
+          - pattern-either:
+              - pattern: $EL.href = $URL
+              - pattern: $EL.src = $URL
+              - pattern: $EL.setAttribute("href", $URL)
+              - pattern: $EL.setAttribute("src", $URL)
+          - focus-metavariable: $URL
+    metadata:
+      cwe: [CWE-79]
+  - id: crab-angular-html-trust
+    languages: [javascript, typescript]
+    severity: WARNING
+    message: Remove the trust override and bind through Angular's HTML sanitizer.
+    pattern: $SERVICE.bypassSecurityTrustHtml($VALUE)
+    metadata:
+      cwe: [CWE-79]
+  - id: crab-lit-raw-html
+    languages: [javascript, typescript]
+    severity: WARNING
+    message: Use ordinary Lit text interpolation for dynamic values.
+    patterns:
+      - pattern-inside: |
+          import {unsafeHTML} from "lit/directives/unsafe-html.js";
+          ...
+      - pattern: unsafeHTML($VALUE)
+    metadata:
+      cwe: [CWE-79]
+  - id: crab-dom-srcdoc
+    languages: [javascript, typescript]
+    severity: WARNING
+    message: Avoid assigning dynamic HTML documents to srcdoc or sanitize the entire document.
+    patterns:
+      - pattern-either:
+          - pattern: $NODE.srcdoc = $VALUE
+          - pattern: $NODE.setAttribute("srcdoc", $VALUE)
+      - pattern-not: $NODE.srcdoc = "..."
+      - pattern-not: $NODE.setAttribute("srcdoc", "...")
+      - focus-metavariable: $VALUE
+    metadata:
+      cwe: [CWE-79]
+  - id: crab-dom-event-attribute
+    languages: [javascript, typescript]
+    severity: WARNING
+    message: Register a fixed event listener and pass the dynamic value as data.
+    patterns:
+      - pattern: $NODE.setAttribute($ATTR, $VALUE)
+      - metavariable-regex:
+          metavariable: $ATTR
+          regex: (?i)^["']on[a-z]+["']$
+      - pattern-not: $NODE.setAttribute($ATTR, "...")
+      - focus-metavariable: $VALUE
+    metadata:
+      cwe: [CWE-79]

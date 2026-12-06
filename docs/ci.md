@@ -139,11 +139,11 @@ The CI templates run the container under the host uid so results stay writable. 
 
 ### Hash-locked image requirements
 
-The server image uses `deployments/docker/requirements-server.txt` (server, DOCX and PostgreSQL extras), the scanner image `requirements-scanner.txt` (DOCX and Compose extras). Both include `setuptools` from `deployments/docker/build-requirements.in`, which must equal the `[build-system]` pin in `pyproject.toml`. The files are universal: one set of hashes covers `linux/amd64` and `linux/arm64`. Regenerate them after any dependency change, with `uv` installed in a throwaway virtual environment outside the repository:
+The server image uses `deployments/docker/requirements-server.txt` (server, DOCX and PostgreSQL extras), the scanner image `requirements-scanner.txt` (DOCX, templates and Compose extras). Both include `setuptools` from `deployments/docker/build-requirements.in`, which must equal the `[build-system]` pin in `pyproject.toml`. The files are universal: one set of hashes covers `linux/amd64` and `linux/arm64`. Regenerate them after any dependency change, with `uv` installed in a throwaway virtual environment outside the repository:
 
 ```sh
 python -m venv /tmp/uv-venv && /tmp/uv-venv/bin/pip install uv
-for spec in "scanner --extra docx --extra compose" "server --extra server --extra docx --extra postgres"; do
+for spec in "scanner --extra docx --extra compose --extra templates" "server --extra server --extra docx --extra postgres"; do
   set -- $spec; name=$1; shift
   /tmp/uv-venv/bin/uv pip compile pyproject.toml deployments/docker/build-requirements.in "$@" \
     --universal --python-version 3.13 --generate-hashes \
