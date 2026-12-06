@@ -4,6 +4,7 @@ import json
 import subprocess
 from importlib.resources import files
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from urllib.parse import quote
 
 
@@ -82,12 +83,23 @@ def main(evidence):
     require({line.split(":")[0].strip() for line in interfaces} == {"lo"}, "run inside --network none")
     engines = read_json(files("crab_risk_scan").joinpath("engines.lock.json"))["engines"]
     evidence.mkdir(parents=True, exist_ok=False)
+    # Keep deliberately unsafe examples as inert text in the checkout. Only the
+    # offline scanner sees the original TSX extension, outside the source tree.
+    with TemporaryDirectory() as tmp:
+        browser = Path(tmp) / "positive"
+        browser.mkdir()
+        fixture = FIXTURES / "browser-flow/positive/view.tsx.txt"
+        (browser / "view.tsx").write_bytes(fixture.read_bytes())
+        run_cases(evidence, engines, browser)
+
+
+def run_cases(evidence, engines, browser):
     for case in sorted(FIXTURES.iterdir()):
         expected = read_json(case / "expected.json")
         engine = expected["engine"]
         require(expected["findings"], f"empty expectations: {case.name}")
         for variant in ("positive", "corrected"):
-            target = case / variant
+            target = browser if (case.name, variant) == ("browser-flow", "positive") else case / variant
             for observation in expected["findings"]:
                 require((target / observation["path"]).is_file(), f"missing fixture input in {target}: {observation['path']}")
             for mode in ("scan", "ci"):

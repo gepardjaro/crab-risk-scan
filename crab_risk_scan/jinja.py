@@ -41,7 +41,13 @@ class Contexts(HTMLParser):
 
     def expressions(self, text):
         for match in MARKER.finditer(text):
-            yield match, self.outputs[int(match[1])]
+            start = len(self.hits)
+            branches = self.outputs[int(match[1])]
+            for output in branches:
+                yield match, output
+            if len(branches) > 1:
+                # Both arms can point to the same warning on one expression.
+                self.hits[start:] = dict.fromkeys(self.hits[start:])
 
     def handle_starttag(self, tag, attrs):
         raw = self.get_starttag_text()
@@ -68,18 +74,19 @@ class Contexts(HTMLParser):
                 self.check_escape(output, double_quoted=attr[2] is not None)
 
     def check_escape(self, output, *, double_quoted=False):
-        escaped = output.autoescape
+        # Markup bypasses implicit escaping and the e filter. Marking an
+        # already escaped value as safe preserves the encoded characters.
+        explicitly_escaped = False
         marked_safe = False
         for name in output.filters:
-            if name == "safe" or (name == "tojson" and double_quoted):
+            if name == "safe":
                 marked_safe = True
-                escaped = False
-            elif name == "forceescape":
-                marked_safe = False
-                escaped = True
-            elif name in ("e", "escape") and not marked_safe:
-                escaped = True
-        if not escaped:
+            elif name == "tojson" and double_quoted:
+                marked_safe = True
+                explicitly_escaped = False
+            elif name == "forceescape" or (name in ("e", "escape") and not marked_safe):
+                explicitly_escaped = True
+        if not explicitly_escaped and (marked_safe or not output.autoescape):
             self.report("raw", output)
 
     def handle_data(self, data):
@@ -107,6 +114,21 @@ def inspect_jinja(source):
 
     outputs, markup = [], []
 
+    def alternatives(expr, autoescape, outer=()):
+        # A conditional emits one value. Its test never reaches the output.
+        value = expr
+        filters = []
+        while isinstance(value, nodes.Filter):
+            filters.append(value.name)
+            value = value.node
+        chain = tuple(reversed(filters)) + outer
+        if isinstance(value, nodes.CondExpr):
+            yield from alternatives(value.expr1, autoescape, chain)
+            if value.expr2 is not None:
+                yield from alternatives(value.expr2, autoescape, chain)
+        elif not (isinstance(value, nodes.Const) and all(f in ("e", "escape", "safe") for f in chain)):
+            yield Output(expr.lineno, chain, autoescape)
+
     def visit(node, autoescape):
         if isinstance(node, nodes.ScopedEvalContextModifier):
             for option in node.options:
@@ -116,19 +138,13 @@ def inspect_jinja(source):
             for expr in node.nodes:
                 if isinstance(expr, nodes.TemplateData):
                     markup.append(expr.data)
-                elif isinstance(expr, nodes.Const):
-                    markup.append("literal")
                 else:
-                    filters = []
-                    value = expr
-                    while isinstance(value, nodes.Filter):
-                        filters.append(value.name)
-                        value = value.node
-                    if isinstance(value, nodes.Const) and all(f in ("e", "escape", "safe") for f in filters):
+                    branches = list(alternatives(expr, autoescape))
+                    if branches:
+                        markup.append(f"\x00{len(outputs)}\x00")
+                        outputs.append(branches)
+                    else:
                         markup.append("literal")
-                        continue
-                    markup.append(f"\x00{len(outputs)}\x00")
-                    outputs.append(Output(expr.lineno, tuple(reversed(filters)), autoescape))
         else:
             for child in node.iter_child_nodes():
                 visit(child, autoescape)
