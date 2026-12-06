@@ -129,6 +129,20 @@ Checkov now reports producer version `3.2.495+crab.1`. Against a baseline produc
 
 Opengrep now reports pack revision `crab-opengrep-v2`. A missing finding from a v1 baseline is unverified until a comparable baseline is available. The DOM and React rules keep their IDs and now locate the assigned value. Multi-line findings can change fingerprint. A traced HTML write supersedes its structural review and may require a new exception review.
 
+## Planned Docker and OCI work
+
+GitHub milestones group upcoming work separately from the implementation phases above. See the [rule catalog](detection-rules.md) and [coverage guide](coverage.md) for current behavior.
+
+| Milestone | Planned work |
+|---|---|
+| [3 · Docker misconfiguration detection](https://github.com/jarhu/crab-risk-scan/milestone/3) | Discover image references ([#75](https://github.com/jarhu/crab-risk-scan/issues/75)), detect image secrets ([#76](https://github.com/jarhu/crab-risk-scan/issues/76)), enforce digest and source policies ([#77](https://github.com/jarhu/crab-risk-scan/issues/77)), expand Compose checks ([#78](https://github.com/jarhu/crab-risk-scan/issues/78)), scan Docker and OCI exports without a daemon ([#79](https://github.com/jarhu/crab-risk-scan/issues/79)), and flag unsupported operating systems ([#80](https://github.com/jarhu/crab-risk-scan/issues/80)). |
+| [4 · Finding ownership and remediation](https://github.com/jarhu/crab-risk-scan/milestone/4) | Trace affected packages to layers ([#81](https://github.com/jarhu/crab-risk-scan/issues/81)), separate inherited and application changes ([#82](https://github.com/jarhu/crab-risk-scan/issues/82)), compare image versions ([#83](https://github.com/jarhu/crab-risk-scan/issues/83)), assess rendered Compose services ([#84](https://github.com/jarhu/crab-risk-scan/issues/84)), and import saved runtime assessments ([#85](https://github.com/jarhu/crab-risk-scan/issues/85)). |
+| [5 · Dependency prioritization and remediation](https://github.com/jarhu/crab-risk-scan/milestone/5) | Scan selected platforms ([#86](https://github.com/jarhu/crab-risk-scan/issues/86)), correlate per-image SBOMs with advisories ([#87](https://github.com/jarhu/crab-risk-scan/issues/87)), check Dockerfile downloads and build secrets ([#88](https://github.com/jarhu/crab-risk-scan/issues/88)), verify signatures and provenance offline ([#89](https://github.com/jarhu/crab-risk-scan/issues/89)), and map evidence to opt-in CIS and OWASP profiles ([#90](https://github.com/jarhu/crab-risk-scan/issues/90)). |
+
+Start with image discovery and archive identity. Use verified digests and platforms to connect findings to their sources. Layer evidence supports base-image attribution, and comparable coverage is required before marking a finding resolved. Keep host assessments separate from image findings.
+
+Verify new checks with positive and corrected offline fixtures through both `scan` and `ci`. Report missing inputs and unsupported checks explicitly. Keep secret values out of stored evidence, logs and reports.
+
 ## Later
 
 These items from the gap analysis follow the four phases: further Opengrep taint rule packs, reachability, monorepo subprojects, an MCP server, signed report attestations and compliance mappings for OWASP, PCI DSS and the EU Cyber Resilience Act.
