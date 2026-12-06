@@ -127,6 +127,8 @@ A `--new-since` baseline now needs the same repository URL and target as the sca
 
 Checkov now reports producer version `3.2.495+crab.1`. Against a baseline produced with `3.2.495`, missing Checkov findings are `unverified` instead of `fixed` until the baseline is regenerated.
 
+Opengrep now reports pack revision `crab-opengrep-v2`. A missing finding from a v1 baseline is unverified until a comparable baseline is available. The DOM and React rules keep their IDs and now locate the assigned value. Multi-line findings can change fingerprint. A traced HTML write supersedes its structural review and may require a new exception review.
+
 ## Later
 
 These items from the gap analysis follow the four phases: further Opengrep taint rule packs, reachability, monorepo subprojects, an MCP server, signed report attestations and compliance mappings for OWASP, PCI DSS and the EU Cyber Resilience Act.

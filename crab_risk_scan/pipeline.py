@@ -13,6 +13,7 @@ from . import engines, reports
 from .compose import inspect_compose, is_compose
 from .evidence import LEVELS, token
 from .image_config import inspect_image
+from .jinja import inspect_jinja
 from .pinch import html, mojo, postgres
 from .policy import exit_status
 from .reporting import collect
@@ -86,6 +87,8 @@ def scan(root, *, grammar=None):
         return mojo(source, grammar)
 
     text_checks = {".html": html, ".htm": html, ".sql": postgres, ".mojo": check_mojo, ".🔥": check_mojo}
+
+    text_checks.update(dict.fromkeys((".j2", ".jinja", ".jinja2"), inspect_jinja))
 
     def walk_error(exc):
         errors.append({"path": Path(exc.filename).relative_to(root).as_posix(), "reason": "walk_error"})

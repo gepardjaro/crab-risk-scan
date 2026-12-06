@@ -1,0 +1,6 @@
+{
+  "engine": "opengrep",
+  "findings": [
+    {"rule": "crab-python-request-sql", "kind": "review", "path": "database.py", "line": 2, "trace": [["handler.py", 5], ["handler.py", 5], ["handler.py", 6], ["database.py", 1], ["database.py", 2]]}
+  ]
+}

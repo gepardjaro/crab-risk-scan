@@ -1,0 +1,10 @@
+<p>{{ name|safe }}</p>
+{% autoescape false %}<em>{{ title }}</em>{% endautoescape %}
+<input title={{ title }}>
+<button onclick="{{ handler }}">Open</button>
+<iframe srcdoc="{{ content }}"></iframe>
+<a href="{{ destination|e }}">Open</a>
+<img src="/preview?q={{ search|e }}">
+<script>const label = "{{ name|e }}";</script>
+<style>.label { color: {{ color|e }} }</style>
+<div title="{{ data|tojson }}"></div>

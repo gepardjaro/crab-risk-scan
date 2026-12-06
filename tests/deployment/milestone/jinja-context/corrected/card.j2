@@ -1,0 +1,10 @@
+<p>{{ name }}</p>
+{# {{ title|safe }} #}{% raw %}{{ literal|safe }}{% endraw %}
+<input title="{{ title }}">
+<button id="open">Open</button>
+<iframe src="/preview"></iframe>
+<a href="/directory">Open</a>
+<img src="/preview?q={{ search|urlencode|e }}">
+<script>const label = {{ name|tojson }};</script>
+<style>.label { color: {% if color == 'red' %}red{% else %}blue{% endif %} }</style>
+<div title="{{ data|tojson|forceescape }}"></div>

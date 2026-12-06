@@ -99,7 +99,7 @@ class LiveEngineTests(unittest.TestCase):
             (target / ".semgrepignore").write_text("*\n")
             (target / ".gitignore").write_text("*\n")
             report = engine_run(self, target, "opengrep", 1)
-            self.assertEqual(report["imports"][0]["rule_pack"], "crab-opengrep-v1")
+            self.assertEqual(report["imports"][0]["rule_pack"], "crab-opengrep-v2")
             hits = report["findings"]
             self.assertEqual({hit["path"] for hit in hits}, set(files))
             self.assertEqual(len(hits), len(files))

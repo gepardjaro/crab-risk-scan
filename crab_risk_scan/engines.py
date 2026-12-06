@@ -594,7 +594,7 @@ def _applicable_opengrep(files, options):
 
 
 REGISTRY = {
-    "opengrep": Engine("opengrep", "opengrep", "opengrep", "crab-opengrep-v1", build_opengrep, exit_zero,
+    "opengrep": Engine("opengrep", "opengrep", "opengrep", "crab-opengrep-v2", build_opengrep, exit_zero,
                        _applicable_opengrep),
     "bandit": Engine("bandit", "bandit", "bandit", "bandit-default", build_bandit, exit_findings,
                      lambda files, options: files.has_suffix(".py", ".pyw")),

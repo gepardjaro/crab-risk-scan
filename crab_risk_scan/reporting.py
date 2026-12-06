@@ -5,6 +5,7 @@ from urllib.parse import urlsplit, urlunsplit
 
 from . import __version__
 from .adapters import ADAPTERS
+from .jinja import MESSAGES as JINJA_CONTEXTS
 from .evidence import (CATEGORIES, INVALID, LEVELS, SourceLines, array, assign_fingerprints, http_uri, load_json,
                        fingerprint, mapping, relative_path, token)
 from .policy import evaluate
@@ -16,6 +17,7 @@ BUILTIN_CWE = {"CRAB-PY-001": ["CWE-295"], "CRAB-CTR-001": ["CWE-250"], "CRAB-HT
                "CRAB-SQL-001": ["CWE-732"], "CRAB-IMG-001": ["CWE-250"],
                "CRAB-COMPOSE-001": ["CWE-250"], "CRAB-COMPOSE-002": ["CWE-668"],
                "CRAB-COMPOSE-003": ["CWE-668"], "CRAB-COMPOSE-004": ["CWE-250"]}
+BUILTIN_CWE.update({"CRAB-JINJA-" + context.upper(): ["CWE-79"] for context in JINJA_CONTEXTS})
 STATUSES = {"complete", "partial", "failed", "skipped"}
 
 

@@ -7,8 +7,8 @@ Use the [detection rule reference](detection-rules.md) to look up an emitted ID,
 | Language | Available evidence | Precision boundary |
 |---|---|---|
 | Python | Native TLS rule and Bandit JSON with confidence. Identical TLS call spans can correlate. Opengrep follows Flask `request.args.get(...)` through imported helpers to SQL text (the first positional argument of `.execute(...)`); see [`crab-python-request-sql`](../crab_risk_scan/opengrep-v1.yml). | The TLS rule matches the literal `ssl` name. For SQL, bound values alone are not sinks; choosing between fixed identifiers does not propagate request text. Other request APIs and ORM sinks are not modeled. Dynamic dispatch can hide flows; non-database methods named `execute` can match. |
-| JavaScript | Opengrep pack covers DOM innerHTML writes, child_process.exec calls and React HTML sinks. Trivy/OSV and Syft cover supported npm manifests. | Review signals. The pack does not establish whether input was sanitized before it reached the sink. |
-| TypeScript | Same pack parses TypeScript and TSX, including typed wrappers and React markup. | A clean component using textContent or rendered text stays clean under these rules. Cross-file framework flows require additional rules. |
+| JavaScript and TypeScript | Opengrep checks HTML sinks, browser input flows, dynamic DOM URL writes, Angular trust bypass, Lit raw HTML and shell command use. JSX/TSX cover React raw HTML and ordinary text controls. | Receiver types and framework behavior at runtime remain unresolved. See the [rule and context matrix](detection-rules.md#xss-prevention-contexts) for sources, sinks and sanitizer boundaries. |
+| Jinja HTML | Native checks on `.j2`, `.jinja`, `.jinja2` locate raw output and context-specific encoding risks in attributes, URLs, scripts and styles. | Install the `templates` extra. Checks require standard delimiters and assume initial autoescaping. [Fixtures and limits](detection-rules.md#xss-prevention-contexts) |
 | Rust | Opengrep matches explicit std::mem::transmute calls. OSV and Trivy ingest Cargo advisories. | Macros, aliases and other unsafe operations exceed the source rule. A conversion using from_bits is a clean fixture. |
 | SQL | SQLFluff with fixed PostgreSQL dialect and raw text. Pinch flags GRANT on an explicitly named TABLE to the unquoted PUBLIC role. | Other dialects, implied table targets and application-built SQL need separate rules. Lexer/parser failures yield incomplete coverage. |
 | Mojo | Experimental Tree-sitter rule locates direct external_call invocations, including subscripted forms. Severity is informational. | The pinned grammar accepts a subset of Mojo syntax. Error nodes yield incomplete coverage. Comments, strings and indirect FFI wrappers are outside this rule. |
@@ -45,26 +45,22 @@ The [report import tests](../tests/test_reports.py) cover quiet summaries, skipp
 
 ## Offline milestone verification
 
-The [offline deployment job](../.github/workflows/offline-deployment.yml) runs the installed `crab-risk-scan scan` and `crab-risk-scan ci` on each [fixture pair](../tests/deployment/milestone/) in the same prefetched scanner image, with `--network none`. Each pair's `expected.json` names the rule, finding kind, repository-relative path and start line; Checkov cases also name the framework and resource. Both JSON and SARIF must contain the positive location and omit the rule on the corrected input. Other Checkov findings can remain. Both inputs must have a completed run of the pinned engine; an empty report alone is not evidence.
+The [offline deployment job](../.github/workflows/offline-deployment.yml) runs the installed `crab-risk-scan scan` and `crab-risk-scan ci` on each [fixture pair](../tests/deployment/milestone/) in the same prefetched scanner image, with `--network none`. Each pair's `expected.json` names the rule, finding kind, repository-relative path and start line; Checkov cases also name the framework and resource. Both JSON and SARIF must contain the positive location and omit the rule on the corrected input. Other Checkov findings can remain. External-engine pairs require a completed run of the pinned engine on both inputs; an empty report alone is not evidence.
 
 To repeat the deployment check on a Linux Docker host, run `python3 tests/deployment/smoke.py /tmp/crab-offline-evidence` from the repository root with a **new** evidence directory. In CI, download the `offline-deployment-<arch>-<run_id>-<attempt>` artifact of each architecture: `qualification.json` identifies the image and run; `milestone/reports/<case>/<positive|corrected>/<scan|ci>/` contains the reports.
 
-[CI run for the fixture matrix](https://github.com/jarhu/crab-risk-scan/actions/runs/46742801914). Expected positives (the same rule IDs must be absent on their corrected targets):
+The [offline CI runs](https://github.com/jarhu/crab-risk-scan/actions/workflows/offline-deployment.yml) publish per-case reports. The [earlier run](https://github.com/jarhu/crab-risk-scan/actions/runs/46742801914) covers the original four pairs. The current matrix has eight pairs and 32 invocations.
 
-| Fixture expectations | Positive location |
+| Paired fixtures | Required evidence in each public entry point |
 |---|---|
-| [DOM and React raw HTML review rules](../tests/deployment/milestone/dom-react/expected.json) | `preview.jsx:4` and `:8` |
-| [Bandit B701–B704](../tests/deployment/milestone/bandit-templates/expected.json) | `templates.py:8`, `:9`, `:14`, `:15` |
-| [Kubernetes CKV_K8S_22](../tests/deployment/milestone/kubernetes/expected.json) | `pod.yaml:1`, `Pod.fixture.filesystem-example` |
-| [CloudFormation CKV_AWS_21](../tests/deployment/milestone/cloudformation/expected.json) | `bucket.yaml:3`, `AWS::S3::Bucket.ExampleBucket` |
-
-This is **partial** verification of [#15](https://github.com/jarhu/crab-risk-scan/issues/15). Checkov findings establish that specific resources were evaluated, not that every selected framework ran. DOM/React and Bandit warnings identify API use, not a traced XSS flow. Outstanding acceptance checks:
-
-| Evidence not yet verified here | Prerequisite |
-|---|---|
-| Ordered cross-file Python source, intermediate and sink in installed JSON and SARIF | [Python rule #27](https://github.com/jarhu/crab-risk-scan/pull/27) and [trace export #25](https://github.com/jarhu/crab-risk-scan/pull/25) |
-| Kubernetes complete with zero findings alongside Helm skipped offline, distinct from incomplete evaluation | [Framework coverage #29](https://github.com/jarhu/crab-risk-scan/pull/29) |
-| Browser-input flows and sanitizers, template escape bypasses and context-specific encoding controls | [#21](https://github.com/jarhu/crab-risk-scan/issues/21), [#22](https://github.com/jarhu/crab-risk-scan/issues/22), [#23](https://github.com/jarhu/crab-risk-scan/issues/23) |
+| [Cross-file Python SQL flow](../tests/deployment/milestone/python-flow/expected.json) | Five ordered steps from `handler.py:5` to `database.py:2` in JSON and SARIF. The parameterized query removes the flow. |
+| [Browser input to HTML or URL](../tests/deployment/milestone/browser-flow/expected.json) | Exact traces for six HTML writes and two URL writes. Each traced HTML sink appears once. Corrected inputs can still produce structural sink reviews. |
+| [DOM and React raw HTML](../tests/deployment/milestone/dom-react/expected.json) | Existing review IDs at `preview.jsx:4` and `:8`. Text rendering removes them. |
+| [Frameworks and DOM attributes](../tests/deployment/milestone/framework-html/expected.json) | Angular trust bypass, Lit raw HTML, srcdoc and event-handler attribute reviews. |
+| [Jinja-only checkout](../tests/deployment/milestone/jinja-context/expected.json) | Native parser processed the template in both variants. Each positive has its expected source line and the corrected template clears the targeted rules. |
+| [Python template configuration and APIs](../tests/deployment/milestone/bandit-templates/expected.json) | Bandit B701–B704 at lines 8, 9, 14 and 15. |
+| [Mixed IaC](../tests/deployment/milestone/cloudformation/expected.json) | S3 bucket versioning and ConfigMap namespace findings clear after correction. Kubernetes reports zero findings, CloudFormation completes, and Helm is skipped offline in both variants. |
+| [Kubernetes pod](../tests/deployment/milestone/kubernetes/expected.json) | CKV_K8S_22 on `pod.yaml:1`. The corrected filesystem setting clears that rule. |
 
 ## Cross-cutting coverage
 
@@ -108,7 +104,7 @@ Policy files can override a rule's severity with `rules.severity`, for example `
 | Producer | Retained fields |
 |---|---|
 | Bandit | `test_id`, severity, confidence, line range, byte offsets, `issue_cwe.id` as `cwe`, `more_info` as `help_uri` |
-| Opengrep | `check_id`, severity, line and column span, `extra.metadata.cwe` normalized to `CWE-n`, the first http(s) URL in `metadata.references`, `source` or `shortlink` as `help_uri`. Rules whose ID starts with `crab-` are `kind: review`. |
+| Opengrep | `check_id`, severity, line and column span, `extra.metadata.cwe` normalized to `CWE-n`, the first http(s) URL in `metadata.references`, `source` or `shortlink` as `help_uri`. Bundled IDs are reviews except `crab-browser-html-flow` with a valid trace, which has kind `vulnerability`. |
 | Gitleaks | Rule ID, file, line and column span. Secret, match, fingerprint and commit metadata are discarded. |
 | Checkov | Check ID, severity, framework, resource, line range, `guideline` as `help_uri`. Results of the `secrets` framework become `secrets` findings (module Sniffer, severity high when Checkov gives none). Their resource is dropped, because Checkov sets it to the SHA-1 of the secret. |
 | ShellCheck | Code, level, span, `https://www.shellcheck.net/wiki/SC<code>` as `help_uri` |

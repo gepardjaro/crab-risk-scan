@@ -1,0 +1,15 @@
+{
+  "engine": "crab",
+  "findings": [
+    {"rule": "CRAB-JINJA-RAW", "kind": "review", "path": "card.j2", "line": 1},
+    {"rule": "CRAB-JINJA-RAW", "kind": "review", "path": "card.j2", "line": 2},
+    {"rule": "CRAB-JINJA-UNQUOTED", "kind": "review", "path": "card.j2", "line": 3},
+    {"rule": "CRAB-JINJA-EVENT", "kind": "review", "path": "card.j2", "line": 4},
+    {"rule": "CRAB-JINJA-SRCDOC", "kind": "review", "path": "card.j2", "line": 5},
+    {"rule": "CRAB-JINJA-URL", "kind": "review", "path": "card.j2", "line": 6},
+    {"rule": "CRAB-JINJA-QUERY", "kind": "review", "path": "card.j2", "line": 7},
+    {"rule": "CRAB-JINJA-SCRIPT", "kind": "review", "path": "card.j2", "line": 8},
+    {"rule": "CRAB-JINJA-CSS", "kind": "review", "path": "card.j2", "line": 9},
+    {"rule": "CRAB-JINJA-RAW", "kind": "review", "path": "card.j2", "line": 10}
+  ]
+}
