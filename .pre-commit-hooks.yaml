@@ -3,7 +3,7 @@
 #
 #   repos:
 #     - repo: https://github.com/jarhu/crab-risk-scan
-#       rev: v0.3.1
+#       rev: v0.3.2
 #       hooks:
 #         - id: crab-risk-scan
 #           args: [., --fail-on, high]
@@ -23,7 +23,7 @@
 - id: crab-risk-scan-docker
   name: CRAB risk scan (scanner image)
   description: Scan the repository with the CRAB scanner image and its pinned engines.
-  entry: ghcr.io/jarhu/crab-risk-scan:0.3.1 scan --format markdown
+  entry: ghcr.io/jarhu/crab-risk-scan:0.3.2 scan --format markdown
   args: ["."]
   language: docker_image
   pass_filenames: false
