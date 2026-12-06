@@ -5,9 +5,68 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "crab-risk-scan"
 dynamic = ["version"]
-description = "Offline-first repository security scanner"
+description = "Offline-first security scanner for source code, secrets, dependencies and infrastructure"
 requires-python = ">=3.11"
 license = {file = "LICENSE"}
+
+keywords = ["security", "sast", "sca", "sbom", "secret-scanning", "devsecops"]
+classifiers = [
+    "Environment :: Console",
+    "Programming Language :: Python :: 3 :: Only",
+    "Topic :: Security",
+]
+
+[project.urls]
+Homepage = "https://github.com/jarhu/crab-risk-scan"
+Documentation = "https://github.com/jarhu/crab-risk-scan/blob/main/README.md"
+Repository = "https://github.com/jarhu/crab-risk-scan.git"
+Issues = "https://github.com/jarhu/crab-risk-scan/issues"
+Changelog = "https://github.com/jarhu/crab-risk-scan/releases"
+Security = "https://github.com/jarhu/crab-risk-scan/security/policy"
+
+[project.readme]
+content-type = "text/markdown"
+text = """
+# CRAB — Code Risk Analysis Bot
+
+CRAB scans a local repository and combines security findings from multiple tools into one report.
+Developers can trace findings to source locations, review remediation advice and apply the same
+security policy locally and in CI. Scans run offline by default.
+
+## Run your first scan
+
+Use Python 3.11 or newer. From a trusted directory outside the repository you want to scan, run the following commands.
+Replace `/path/to/repository` with your checkout.
+
+```sh
+python -m pip install "crab-risk-scan[compose]"
+crab-risk-scan scan /path/to/repository --engines none --output-dir crab-results
+```
+
+Open `crab-results/report.html` to review the findings. The output directory also contains JSON,
+SARIF, Markdown and CSV reports. Exit code `0` means the policy passed, `1` means it failed,
+and `2` means the scan was incomplete.
+
+## Expand coverage
+
+The example runs the built-in checks, including Dockerfile and Compose analysis.
+Install external engines separately for broader coverage. CRAB can run Opengrep and Bandit
+for source analysis, Gitleaks for secrets, Checkov for infrastructure, and Trivy and OSV-Scanner
+for dependency advisories. Syft can generate a software bill of materials.
+
+Prepare engines and vulnerability databases on a connected system before scanning offline.
+Checkov installation requires Python 3.11.5 or newer. See the
+[engine setup guide](https://github.com/jarhu/crab-risk-scan/blob/main/docs/integrations.md)
+for installation, database preparation and engine selection.
+
+## Integrate CRAB
+
+Use [CI templates](https://github.com/jarhu/crab-risk-scan/blob/main/docs/ci.md) to apply policy in pipelines,
+or deploy the [self-hosted server](https://github.com/jarhu/crab-risk-scan/blob/main/docs/server.md)
+to manage projects, scan history and triage.
+
+CRAB is licensed under Apache 2.0. Please [report security vulnerabilities privately](https://github.com/jarhu/crab-risk-scan/security/advisories/new).
+"""
 
 [project.optional-dependencies]
 pinch = ["sqlfluff==4.2.0", "tree-sitter==0.25.2"]
