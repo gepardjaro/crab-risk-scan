@@ -551,7 +551,7 @@ def finish(result, *, directory, output_dir, platform, extra_formats=(), extra_o
             print(line, file=stdout)
         summary = output_dir / "report.md"
         if summary in written:
-            print(azure_command("task.uploadsummary", str(summary)), file=stdout)
+            print(azure_command("task.uploadsummary", str(summary.resolve())), file=stdout)
     else:
         lines = finding_lines(report, annotations)
         if lines:
@@ -599,9 +599,9 @@ def _publish_github(report, output_dir, written, exit_code, upload_result, limit
     output_path = environ.get("GITHUB_OUTPUT")
     if output_path:
         policy = report.get("policy", {})
-        # Only files written in the checked folder are advertised. A refused folder holds none, so later
-        # steps get no results-dir to publish.
-        files = {path.name: str(path) for path in written if path.parent == output_dir}
+        # Only files written in the checked folder are advertised, at their final location. A refused
+        # folder holds none, so later steps get no results-dir to publish.
+        files = {path.name: str(path.resolve()) for path in written if path.parent == output_dir}
         values = {
             "exit-code": exit_code,
             "passed": "true" if policy.get("passed") else "false",
@@ -610,7 +610,7 @@ def _publish_github(report, output_dir, written, exit_code, upload_result, limit
             "findings": len(report.get("findings", [])),
             "errors": len(report.get("errors", [])),
             **severity_counts(report),
-            "results-dir": str(output_dir) if files else "",
+            "results-dir": str(output_dir.resolve()) if files else "",
             "json": files.get("report.json", ""),
             "sarif": files.get("report.sarif", ""),
             "markdown": files.get("report.md", ""),
