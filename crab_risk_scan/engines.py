@@ -1095,6 +1095,8 @@ def _install_pip(tool, entry, dest, opener=urllib.request.urlopen, record=False)
             raise EngineError("the destination path must not contain single quotes")
         written = _write_file(shim, io.BytesIO(script.encode()), 0o755)
     try:
+        if os.name == "posix":
+            _drop_other_write(venv)
         tree = integrity.snapshot(venv) if record else None
     except ValueError:
         raise EngineError("the virtual environment holds links or files that cannot be recorded") from None
@@ -1102,6 +1104,17 @@ def _install_pip(tool, entry, dest, opener=urllib.request.urlopen, record=False)
         if os.name == "posix":
             os.chmod(venv, 0o755)
     return shim, {"files": {f"bin/{shim.name}": written}, "trees": {f"venvs/{tool}": tree}}
+
+
+def _drop_other_write(root):
+    """`venv` copies its scripts with the interpreter's file modes, and some interpreter builds ship them
+    world-writable. The tree is still private here, so clearing the bit leaves nothing others changed."""
+    for folder, dirs, files in os.walk(root):
+        for name in dirs + files:
+            path = os.path.join(folder, name)
+            info = os.lstat(path)
+            if not stat.S_ISLNK(info.st_mode) and info.st_mode & 0o002:
+                os.chmod(path, stat.S_IMODE(info.st_mode) & ~0o002)
 
 
 def _windows_launcher(venv, python, script):
