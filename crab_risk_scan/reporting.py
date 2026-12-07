@@ -4,7 +4,7 @@ from pathlib import Path
 from urllib.parse import urlsplit, urlunsplit
 
 from . import __version__
-from .adapters import ADAPTERS
+from .adapters import ADAPTERS, trivy
 from .jinja import MESSAGES as JINJA_CONTEXTS
 from .evidence import (CATEGORIES, INVALID, LEVELS, SourceLines, array, assign_fingerprints, http_uri, load_json,
                        fingerprint, mapping, relative_path, token)
@@ -165,7 +165,11 @@ def collect(local, *, root, inputs=(), run_manifest=None, revision=None, branch=
                 _checkov_coverage(entry, meta)
             continue
         try:
-            batch = ADAPTERS[name](load_json(path), root)
+            doc = load_json(path)
+            if name == "trivy-image" and entry["origin"] == "engine" and "archive" in meta:
+                batch = trivy(doc, root, image=True, archive=meta["archive"])
+            else:
+                batch = ADAPTERS[name](doc, root)
             if batch.version and version and batch.version != version:
                 raise ValueError("version mismatch")
             if (name == "checkov" and "selected_frameworks" in meta
@@ -212,11 +216,19 @@ def collect(local, *, root, inputs=(), run_manifest=None, revision=None, branch=
               "groups": [], "errors": errors}
     if "container_coverage" in local:
         report["container_coverage"] = local["container_coverage"]
+    for key in ("image_targets", "image_archives"):
+        if key in local:
+            report[key] = local[key]
+    for row in report.get("image_archives", []):
+        if "package_input" in row:
+            row["packages"] = imports[row["package_input"] - 1]["status"]
     if inventory is not None:
         try:
             doc = inventory if isinstance(inventory, dict) else load_json(Path(inventory), INVENTORY_LIMIT)
-            report["inventory"] = link_inventory(doc, observations)
+            report["inventory"] = link_inventory(doc, observations, image_digest=local.get("sbom_digest"))
         except INVALID:
+            if local.get("sbom_digest"):
+                report["image_archives"][0]["sbom"] = "failed"
             errors.append({"reason": "invalid_inventory"})
     return evaluate(report, policy=policy, exceptions=exceptions, fail_on=fail_on, new_since=new_since,
                     epss=epss, kev=kev, today=today)

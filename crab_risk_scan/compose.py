@@ -181,11 +181,13 @@ def _boolean(node, reasons):
     return None
 
 
-def _service(name, node, hits, volumes, reasons):
+def _service(name, node, hits, volumes, reasons, inventory, path):
     def emit(rule, value, message):
         hits.append(ComposeHit(f"CRAB-COMPOSE-{rule}", value.start_mark.line + 1, "high", message, resource=name))
 
     fields = _fields(node, reasons)
+    if inventory is not None and "image" in fields:
+        inventory.compose(path, name, fields["image"], fields.get("platform"))
     if fields.keys() & {"extends", "volumes_from"}:
         reasons.add(_OVERRIDE)
     for key, value in fields.items():
@@ -247,7 +249,7 @@ def _named_volumes(document, referenced, reasons):
                     _scalar(value, reasons)
 
 
-def inspect_compose(source, path):
+def inspect_compose(source, path, *, inventory=None):
     """Inspect one file independently. Return explicit service evidence and stable coverage reasons."""
     try:
         import yaml
@@ -267,7 +269,7 @@ def inspect_compose(source, path):
     services = _fields(document.get("services"), reasons)
     for name, service in services.items():
         if len(name) <= 128 and _ID.fullmatch(name):
-            _service(name, service, hits, volumes, reasons)
+            _service(name, service, hits, volumes, reasons, inventory, path)
         else:
             reasons.add(_INVALID)
     _named_volumes(document, volumes, reasons)

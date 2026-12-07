@@ -407,12 +407,17 @@ def cvss_from_trivy(data):
     return None
 
 
-def trivy(doc, root, *, image=False):
+def trivy(doc, root, *, image=False, archive=None):
     expected = "container_image" if image else "filesystem"
     if doc["SchemaVersion"] != 2 or doc["ArtifactType"] != expected:
         raise ValueError("unsupported Trivy document")
     digest = None
-    if image:
+    if archive is not None:
+        # Only live scans of our private single-image export may use this identity.
+        if doc["Metadata"]["ImageID"] != archive.config_digest:
+            raise ValueError("unexpected archive image ID")
+        digest = archive.digest
+    elif image:
         # RepoDigests identify image manifests, unlike the local image configuration ID.
         digests = {s.rsplit("@", 1)[-1] for s in array(doc["Metadata"]["RepoDigests"])}
         if len(digests) != 1 or not re.fullmatch(r"sha256:[0-9a-f]{64}", next(iter(digests))):
@@ -424,10 +429,12 @@ def trivy(doc, root, *, image=False):
     for group in results:
         if group["Class"] not in ({"os-pkgs", "lang-pkgs"} if image else {"lang-pkgs"}):
             raise ValueError("expected vulnerability-only report")
-        target = relative_path(group["Target"], root) if not image or group["Class"] == "lang-pkgs" else None
+        target = None
+        if archive is None and (not image or group["Class"] == "lang-pkgs"):
+            target = relative_path(group["Target"], root)
         vulnerabilities = group.get("Vulnerabilities")
         for row in array([] if vulnerabilities is None else vulnerabilities):
-            location = relative_path(row["PkgPath"], root) if row.get("PkgPath") else target
+            location = relative_path(row["PkgPath"], root) if row.get("PkgPath") and archive is None else target
             hit = dependency("trivy", row["VulnerabilityID"], row["PkgName"], row["InstalledVersion"],
                              group["Type"], target, location, row["Severity"], digest)
             hit["package"]["purl"] = purl_for(row.get("PkgIdentifier", {}).get("PURL"), hit["package"])

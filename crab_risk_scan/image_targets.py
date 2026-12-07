@@ -1,0 +1,143 @@
+"""Static image inventory. No shell, daemon, registry or ambient variable lookup."""
+import re
+
+_REFERENCE = re.compile(
+    r"(?:(?:[a-z0-9.-]+|\[[a-f0-9:]+\])(?::[0-9]+)?/)?"
+    r"[a-z0-9]+(?:[._/-]+[a-z0-9]+)*(?::[\w][\w.-]{0,127})?(?:@sha256:[a-f0-9]{64})?", re.ASCII)
+_VARIABLE = re.compile(r"\$(?:([A-Za-z_]\w*)|\{([A-Za-z_]\w*)(?:(:-|-)([^{}$]*))?\})", re.ASCII)
+_PLATFORM = re.compile(r"[a-z0-9_.-]{1,32}/[a-z0-9_.-]{1,32}(?:/[a-z0-9_.-]{1,32})?")
+_LIMIT = 4096
+
+
+def reference(value):
+    if (isinstance(value, str) and 0 < len(value) <= 512 and "//" not in value
+            and "/../" not in value and "/./" not in value and _REFERENCE.fullmatch(value)):
+        return value
+    return None
+
+
+def _expand(value, defaults):
+    """Resolve only literal defaults, with bounded expansion."""
+    if len(value) > 512:
+        return None
+    parts, end, size = [], 0, 0
+    for match in _VARIABLE.finditer(value):
+        name, braced, operator, fallback = match.groups()
+        replacement = defaults.get(name or braced)
+        if replacement is None or (operator == ":-" and not replacement):
+            replacement = fallback
+        if replacement is None:
+            return None
+        size += len(replacement)
+        if size > 512:
+            return None
+        parts.extend((value[end:match.start()], replacement))
+        end = match.end()
+    result = "".join(parts) + value[end:]
+    return result if "$" not in result and len(result) <= 512 else None
+
+
+def _tag_key(ref):
+    parts = ref.split("/")
+    if len(parts) == 1 or (parts[0] != "localhost" and not any(c in parts[0] for c in ".:")):
+        parts.insert(0, "docker.io")
+    if parts[0] == "docker.io" and len(parts) == 2:
+        parts.insert(1, "library")
+    if ":" not in parts[-1]:
+        parts[-1] += ":latest"
+    return "/".join(parts)
+
+
+class Inventory:
+    def __init__(self):
+        self.targets = {}
+        self.count = 0
+        self.truncated = False
+
+    def add(self, value, path, line, platform=None, **context):
+        if self.count >= _LIMIT:
+            self.truncated = True
+            return
+        self.count += 1
+        ref = reference(value)
+        if platform is not None and not _PLATFORM.fullmatch(platform):
+            platform = "unknown"
+        key = (ref, platform, None if ref else self.count)
+        row = self.targets.setdefault(key, {
+            "reference": ref, "platform": platform, "sources": [],
+            "status": "unavailable" if ref and platform != "unknown" else "unresolved",
+        })
+        row["sources"].append(dict(path=path, line=line, **context))
+
+    def compose(self, path, service, node, platform):
+        raw = node.value if node.tag == "tag:yaml.org,2002:str" else ""
+        arch = None
+        if platform is not None:
+            arch = platform.value if platform.tag == "tag:yaml.org,2002:str" else "unknown"
+        self.add(_expand(raw, {}), path, node.start_mark.line + 1, arch, service=service)
+
+    def dockerfile(self, path, source):
+        defaults, aliases = {}, set()
+        stage, escape, pending, platform = -1, "\\", [], None
+        for number, raw in enumerate(source.splitlines(), 1):
+            text = raw.strip()
+            if not text or text.startswith("#"):
+                if stage < 0 and re.fullmatch(r"#\s*escape\s*=\s*`", text, re.I):
+                    escape = "`"
+                continue
+            if not pending:
+                line = number
+            if text.endswith(escape):
+                pending.append(text[:-1])
+                continue
+            instruction, pending = "".join(pending) + text, []
+            if "<<" in instruction:
+                self.add(None, path, line, stage=max(stage, 0))
+                return
+            fields = instruction.split()
+            keyword = fields.pop(0).upper()
+            if keyword == "ARG" and stage < 0 and fields:
+                name, sep, value = fields[0].partition("=")
+                if sep:
+                    defaults[name] = _expand(value.strip("\"'"), defaults) if len(fields) == 1 else None
+            elif keyword == "FROM":
+                stage += 1
+                platform = None
+                if fields and fields[0].lower().startswith("--platform="):
+                    platform = _expand(fields.pop(0).split("=", 1)[1], defaults) or "unknown"
+                base = _expand(fields[0], defaults) if fields else None
+                if (base or "").lower() != "scratch" and (base or "").lower() not in aliases:
+                    self.add(base, path, line, platform, stage=stage)
+                if len(fields) == 3 and fields[1].lower() == "as":
+                    aliases.add(fields[2].lower())
+            elif keyword == "COPY":
+                for flag in fields:
+                    if not flag.startswith("--"):
+                        break
+                    if flag.lower().startswith("--from="):
+                        value = flag.split("=", 1)[1]
+                        if value.lower() not in aliases and not value.isdecimal():
+                            self.add(value, path, line, platform, stage=max(0, stage))
+                        break
+        if pending:
+            self.add(None, path, line, stage=max(stage, 0))
+
+    def resolve(self, images):
+        by_digest, by_tag = {}, {}
+        for image in images:
+            if image.kind == "manifest":
+                by_digest[image.digest] = [image]
+            for tag in {_tag_key(t) for t in image.tags if "@" not in t}:
+                by_tag.setdefault(tag, []).append(image)
+        for row in self.targets.values():
+            ref = row["reference"]
+            if not ref or row["status"] == "unresolved":
+                continue
+            matches = by_digest.get(ref.split("@")[1], []) if "@" in ref else by_tag.get(_tag_key(ref), [])
+            matches = [i for i in matches if not row["platform"] or row["platform"] == i.platform]
+            if len(matches) == 1:
+                image = matches[0]
+                row.update(status="matched", image_digest=image.digest, platform=image.platform)
+            elif len(matches) > 1:
+                row["status"] = "ambiguous"
+        return list(self.targets.values())
