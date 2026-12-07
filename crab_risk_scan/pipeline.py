@@ -306,8 +306,9 @@ def _sbom_formats(args):
     return sorted(formats)
 
 
-def _lexical(path):
-    return os.path.normcase(os.path.abspath(path))
+def _destination(path):
+    # Resolved, so that two spellings of one file (/var and /private/var, 8.3 names) still collide.
+    return os.path.normcase(os.path.realpath(path))
 
 
 def image_sbom_format(path):
@@ -327,12 +328,12 @@ def _image_options(args, reserved=()):
         if args.image_platform or args.image_ref or args.image_sbom:
             raise ValueError("--image-platform, --image-ref and --image-sbom require --image-archive")
         return
-    taken = {_lexical(path) for path in [*output_paths(args, ("cyclonedx-json",)), *reserved]}
+    taken = {_destination(path) for path in [*output_paths(args, ("cyclonedx-json",)), *reserved]}
     for path in args.image_sbom:
         image_sbom_format(path)
-        if _lexical(path) in taken:
+        if _destination(path) in taken:
             raise ValueError(f"--image-sbom {path} is already written by another output")
-        taken.add(_lexical(path))
+        taken.add(_destination(path))
 
 
 def options_from_args(args, *, reserved=()):
