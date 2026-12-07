@@ -126,6 +126,43 @@ class ScanTests(unittest.TestCase):
         self.assertEqual(crab, [{"producer": "crab", "reason": f"{k}_parser_not_installed"}
                                 for k in ("jinja", "mojo", "sql")])
 
+    def test_skipped_parser_is_a_coverage_gap_in_reports(self):
+        from crab_risk_scan.reports import render, sarif, summary
+
+        (self.root / "q.sql").write_text("GRANT SELECT ON TABLE t TO PUBLIC;\n")
+        report = self.run_without_parsers(0, "--engines", "none")
+        self.assertFalse(summary.posture(report)["coverage_complete"])
+        model = summary.build(report)
+        self.assertEqual(model["input_count"], 0)
+        markdown = render(report, "markdown").decode()
+        self.assertNotIn("Coverage is complete.", markdown)
+        self.assertIn("0 of 0 inputs complete", render(report, "markdown", template="executive").decode())
+        notes = [n["message"]["text"] for n in sarif.notifications(report)]
+        self.assertEqual(notes, ["crab/sql skipped: parser_not_installed"])
+        (self.root / "q.sql").unlink()
+        clean = self.run_without_parsers(0, "--engines", "none")
+        self.assertTrue(summary.posture(clean)["coverage_complete"])
+        self.assertEqual(sarif.notifications(clean), [])
+
+    def test_unreadable_file_of_a_skipped_family_is_an_error(self):
+        from unittest import mock
+
+        from crab_risk_scan import pipeline
+
+        (self.root / "q.sql").write_text("SELECT 1;\n")
+        real = Path.lstat
+
+        def lstat(path, *args, **kwargs):
+            if path.name == "q.sql":
+                raise PermissionError(13, "denied")
+            return real(path, *args, **kwargs)
+
+        with mock.patch.object(pipeline, "missing_parser", return_value="parser_not_installed"), \
+                mock.patch.object(Path, "lstat", lstat):
+            local = pipeline.scan(self.root)
+        self.assertEqual(local["errors"], [{"path": "q.sql", "reason": "PermissionError"}])
+        self.assertEqual(local["parser_coverage"]["sql"]["status"], "partial")
+
     def test_skipped_parser_blocks_fixed_comparison(self):
         repo = ("--repository", "https://example.invalid/repo")
         (self.root / "Dockerfile").write_text("FROM base\nUSER root\n")
@@ -160,6 +197,39 @@ class ScanTests(unittest.TestCase):
         self.assertEqual([e for e in strict["errors"] if e.get("producer") == "crab"],
                          [{"producer": "crab", "reason": "compose_parser_not_installed"}])
         self.assertFalse([e for e in strict["errors"] if e.get("path", "").endswith((".yaml", ".yml"))])
+
+    def test_skipped_compose_is_a_coverage_gap_in_reports(self):
+        from crab_risk_scan.reports import render, sarif, summary
+
+        (self.root / "compose.yaml").write_text("services:\n  app:\n    privileged: true\n")
+        report = self.run_without_parsers(0, "--engines", "none", modules=("yaml",))
+        self.assertFalse(summary.posture(report)["coverage_complete"])
+        self.assertNotIn("Coverage is complete.", render(report, "markdown").decode())
+        notes = [n["message"]["text"] for n in sarif.notifications(report)]
+        self.assertEqual(notes, ["crab/compose skipped: parser_not_installed"])
+        (self.root / "compose.yaml").unlink()
+        clean = self.run_without_parsers(0, "--engines", "none", modules=("yaml",))
+        self.assertTrue(summary.posture(clean)["coverage_complete"])
+        self.assertEqual(sarif.notifications(clean), [])
+
+    def test_unreadable_compose_file_without_parser_is_an_error(self):
+        from unittest import mock
+
+        from crab_risk_scan import pipeline
+
+        (self.root / "compose.yaml").write_text("services: {}\n")
+        real = Path.lstat
+
+        def lstat(path, *args, **kwargs):
+            if path.name == "compose.yaml":
+                raise PermissionError(13, "denied")
+            return real(path, *args, **kwargs)
+
+        with mock.patch.object(pipeline, "COMPOSE_PARSER", ("crab_absent_yaml_module",)), \
+                mock.patch.object(Path, "lstat", lstat):
+            local = pipeline.scan(self.root)
+        self.assertEqual(local["errors"], [{"path": "compose.yaml", "reason": "PermissionError"}])
+        self.assertEqual(local["container_coverage"]["compose"]["status"], "partial")
 
     def test_skipped_compose_blocks_fixed_comparison(self):
         repo = ("--repository", "https://example.invalid/repo")

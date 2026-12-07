@@ -28,8 +28,10 @@ supplied; `partial` records why the scope could not be fully evaluated and sets 
 scope found a risk. Counts precede policy filtering. Checkov and Trivy keep their separate `imports` entries.
 `parser_coverage` records the parser-backed SQL, Mojo and Jinja families the same way. `skipped` with
 `parser_not_installed` or `grammar_not_configured` means applicable files were present but not read; it
-fails the scan only with `--engines all`. Without the `compose` extra, `container_coverage.compose` is
-`skipped` with `parser_not_installed` in the same way.
+fails the scan only with `--engines all`. Reports then say coverage is incomplete, SARIF adds a
+`coverage/skipped` notification, and the server's scan page lists the family under Coverage. Without the
+`compose` extra, `container_coverage.compose` is `skipped` with `parser_not_installed` in the same way, with
+the same report and SARIF treatment; the server's scan page does not list container scopes.
 See the [rule catalog](detection-rules.md), [mixed scan/CI fixture](../tests/test_container_scan.py),
 [live Checkov regression](../tests/test_live_infrastructure.py) and [network-isolated harness](../tests/deployment/smoke.py).
 

@@ -331,8 +331,23 @@ def complete_inputs(imports):
     return sum(entry["status"] in ("complete", "imported") and not coverage_gap(entry) for entry in imports)
 
 
+def builtin_gap(scope):
+    """A built-in scope that had applicable files but did not evaluate all of them."""
+    return scope["status"] == "partial" or (scope["status"] == "skipped" and scope["reasons"] != ["not_applicable"])
+
+
+def builtin_gaps(report):
+    scopes = list(report.get("parser_coverage", {}).items())
+    # Compose without PyYAML is skipped like a parser family; other container scopes report errors instead.
+    compose = report.get("container_coverage", {}).get("compose")
+    if compose and "parser_not_installed" in compose["reasons"]:
+        scopes.append(("compose", compose))
+    return [(name, scope) for name, scope in scopes if builtin_gap(scope)]
+
+
 def coverage_complete(report):
-    return not report.get("errors") and not any(coverage_gap(entry) for entry in report["imports"])
+    return (not report.get("errors") and not any(coverage_gap(entry) for entry in report["imports"])
+            and not builtin_gaps(report))
 
 
 def posture(report):
@@ -511,6 +526,7 @@ def build(report, generated_at=None):
         "policy": policy_summary(report),
         "coverage": coverage(report),
         "complete_inputs": complete_inputs(report["imports"]),
+        "input_count": len(report["imports"]),
         "frameworks": list(framework_rows(report["imports"])),
         "coverage_complete": coverage_complete(report),
         "posture": posture(report),
