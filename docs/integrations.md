@@ -49,17 +49,17 @@ Every engine run uses these controls:
 
 | Control | Implementation |
 |---|---|
-| Executable | Found through `--engine-path NAME=/abs/path`, then `CRAB_ENGINE_DIR`, then absolute `PATH` entries. An executable inside the scanned directory is always rejected. On Windows only `.exe` files are accepted. |
+| Executable | Found through `--engine-path NAME=/abs/path`, then `CRAB_ENGINE_DIR`, then absolute `PATH` entries. An executable inside the scanned directory is always rejected. On Windows only `.exe` files are accepted. In strict mode, only the verified installation from the [engine manifest](#engine-integrity-manifest) runs. |
 | Environment | Allow-list of system variables. `PATH` loses relative entries and entries inside the target. `HOME`, `USERPROFILE`, `XDG_*`, `APPDATA`, `LOCALAPPDATA`, `TMP` and `TEMP` point into a private directory. Telemetry and update checks are off. |
 | Working directory | A fresh private directory outside the target, so engines never load configuration from the target as their cwd |
 | Input and output | stdin is closed. stderr is discarded because diagnostics can quote source. Reports are written to the private directory. |
 | Limits | `--engine-timeout` (default 900 seconds) is one deadline for all of an engine's commands, including ShellCheck batches. Expiry kills the process tree. On POSIX, CPU time, core dumps (0) and file size (4 GiB) are also limited. |
 
-`crab-risk-scan engines` lists each engine with its pinned version, resolved path, detected version and status (`ok`, `version_mismatch`, `not_installed`). `--json` prints the same records. Check the detected versions on the offline host: a successful version probe during `scan` does not enforce the lock against other executables discovered on `PATH`.
+`crab-risk-scan engines` lists each engine with its pinned version, resolved path, detected version and status (`ok`, `version_mismatch`, `not_installed`). `--json` prints the same records. Check the detected versions on the offline host: a successful version probe during `scan` does not enforce the lock against other executables discovered on `PATH`. `--engine-manifest FILE` verifies the recorded engines instead of searching. Statuses are then also `not_in_manifest`, `integrity_failed`, `manifest_outdated` or `version_unknown`, and a recorded engine that fails makes the command exit 2.
 
 ## Installing engines
 
-`crab-risk-scan engines install --dest DIR [--engine NAME ...] [--platform PLATFORM]` reads [`engines.lock.json`](../crab_risk_scan/engines.lock.json).
+`crab-risk-scan engines install --dest DIR [--engine NAME ...] [--platform PLATFORM] [--manifest FILE [--pwsh PATH]]` reads [`engines.lock.json`](../crab_risk_scan/engines.lock.json). `--manifest` records the result for strict mode; see [engine integrity manifest](#engine-integrity-manifest). Archives may hold at most 100,000 members and 4 GiB of expanded data.
 
 | Install type | Engines | Result |
 |---|---|---|
@@ -84,6 +84,45 @@ Checkov is installed as the downstream build `3.2.495+crab.1`: upstream 3.2.495 
 uv pip compile --universal --generate-hashes --python-version 3.11.5 --only-binary :all: --no-header --find-links DIR \
   checkov.in -o crab_risk_scan/engines/checkov-requirements.txt
 ```
+
+## Engine integrity manifest
+
+Download checksums prove what CRAB fetched, not what is on disk when a scan starts. An engine integrity manifest records the files that the installer wrote. In strict mode CRAB verifies an engine against that record before every launch, and never falls back to another executable.
+
+```sh
+crab-risk-scan engines install --dest /opt/crab/engines --manifest /etc/crab-risk-scan/engines-manifest.json \
+  [--pwsh /opt/microsoft/powershell/7/pwsh]
+crab-risk-scan engines --engine-manifest /etc/crab-risk-scan/engines-manifest.json   # verify; exit 2 on a failure
+crab-risk-scan scan DIR --engine-manifest /etc/crab-risk-scan/engines-manifest.json
+```
+
+| Install type | Recorded with SHA-256 and size |
+|---|---|
+| download | The executable and its extracted sidecar files in `DIR/bin`, as the installer wrote them |
+| pip | The launcher in `DIR/bin` and the complete virtual environment: packages, `.pth` files, compiled bytecode, scripts and `pyvenv.cfg`. Each interpreter link keeps its link text, and the base interpreter it ends at keeps its path and digest. The environment stays private (POSIX mode 0700) until it is recorded. |
+| module | The complete `DIR/modules/PSScriptAnalyzer/<version>` folder from the verified nupkg, and the complete PowerShell folder of the executable named by `--pwsh`. CRAB does not install PowerShell, so `--pwsh` records your choice of runtime. Without `--pwsh`, PSScriptAnalyzer is not recorded. |
+
+The manifest is JSON (`"kind": "crab-engine-manifest"`, `"version": 1`) with the platform, the absolute installation folder, the complete listing of `DIR/bin` and, for each engine, its pinned version, a digest of its lock entry (and of its requirement lock for pip engines), its files and its folder trees. CRAB's code, not the manifest, decides which files and folders each install type must cover, so a manifest cannot leave out the venv that a launcher runs.
+
+**Generation.** `--manifest` records a native installation only: `--platform` must match the host. Engines recorded earlier in the same manifest are kept only if they still match their record. CRAB verifies the complete result against the disk and then replaces the manifest atomically. If an installation fails, an earlier engine no longer matches, or `DIR/bin` holds a file that no recorded engine installed, the manifest is not written and the previous one stays in place. The manifest must not be inside `DIR/bin`, `DIR/venvs` or `DIR/modules`. On POSIX, the installation folder and every folder above it must belong to root or to you and must not be writable by others; sticky folders such as `/tmp` are allowed.
+
+**Strict mode.** Pass `--engine-manifest FILE` or set `CRAB_ENGINE_MANIFEST` for `scan`, `ci`, `sbom`, `engines`, `db update` and `worker`. CRAB loads the manifest before any probe. The manifest is refused if it is not a local regular file or not valid, if it was written for another platform, if it is inside the scanned directory or reached through a link, or, on POSIX, if it or a folder above it can be changed by another user. In `ci` a refused manifest exits 2 and `crab-run.json` records `scan_error: manifest_invalid`. Each version probe, Trivy database probe, scan command, Syft run and Trivy database update first verifies the complete record of its engine. Verification compares the listing first, so an unexpected file is never opened, then the contents. It also refuses links, extra hard links and files that are writable by others, and an installation folder that overlaps the scanned directory. Every launch is verified again, so a change after a successful probe stops the next command. `--engine-path` and `sbom --syft` cannot be combined with a manifest, which names every executable.
+
+| Situation | `--engines auto` | `all` or named engines |
+|---|---|---|
+| Engine not recorded in the manifest | skipped, `not_in_manifest` | failed, `not_in_manifest` |
+| Missing, changed, linked or unexpected file, or a file writable by others | failed, `integrity_failed` | failed, `integrity_failed` |
+| Recorded for another lock entry (CRAB upgraded, engines not) | failed, `manifest_outdated` | failed, `manifest_outdated` |
+| Record that does not cover the required files | failed, `manifest_invalid` | failed, `manifest_invalid` |
+| Verified engine whose version probe fails | failed, `version_unknown` | failed, `version_unknown` |
+
+A refused Syft adds the error `sbom_integrity_failed`, `sbom_not_in_manifest` or `sbom_manifest_outdated`. The report itself is still written, any earlier SBOM file stays unchanged and the scan exits 2. Each refusal prints one line on stderr that names the engine, the component (executable, virtual environment, module, PowerShell runtime or engine folder) and the remedy. It never prints file names, link targets or manifest values, which can carry attacker-chosen text. Verification is bounded: 200,000 entries, a depth of 64 and 8 GiB hashed per engine.
+
+**Protecting the manifest.** The manifest protects the installation only as well as the manifest itself is protected. Keep it owned by root or Administrators and read-only for the scanning account. Keep it outside every checkout and outside writable CI workspaces, and do not regenerate it in a scan job. Record its SHA-256 with your release or change evidence. On Windows, CRAB does not check ACLs: restrict the manifest, the installation and the PowerShell folder yourself.
+
+**Refreshing.** Rerun `engines install --manifest FILE` on the staging host after upgrading CRAB (changed lock entries show as `manifest_outdated`), the Python that ran the install (pip engines record their base interpreter), or PowerShell. Transfer the installation and the manifest together to the same absolute paths, then run `crab-risk-scan engines --engine-manifest FILE` on the target host.
+
+**Limits.** The trusted base is CRAB's own package, the Python interpreter and its standard library, the operating system, and `/bin/sh`, which runs the POSIX pip launchers. Verification detects changes made before each launch. It does not stop a writer that changes files while an engine runs. A Checkov or PowerShell verification hashes hundreds of megabytes before each launch. `--mojo-grammar` loads an operator-supplied parser library outside this guarantee. Approved installation roots and discovery policy are tracked in [#93](https://github.com/jarhu/crab-risk-scan/issues/93).
 
 ## Offline databases
 

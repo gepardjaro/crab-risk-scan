@@ -9,7 +9,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from . import engines, reports
+from . import engines, integrity, reports
 from .compose import inspect_compose, is_compose
 from .evidence import LEVELS, token
 from .image_config import inspect_image
@@ -53,6 +53,7 @@ class ScanOptions:
     engine_timeout: int = 900
     mojo_grammar: Path | None = None
     image_archive: Path | None = None
+    engine_manifest: integrity.Manifest | None = None
 
 
 @dataclass
@@ -245,6 +246,9 @@ def add_scan_arguments(parser):
                      help="engine database cache (default: CRAB_CACHE_DIR or the user cache dir)")
     run.add_argument("--engine-path", type=engine_path, action="append", default=[], metavar="NAME=/abs/path",
                      help="trusted executable for an engine (repeatable)")
+    run.add_argument("--engine-manifest", type=Path, metavar="FILE",
+                     help="strict mode: verify each engine against this manifest before every launch and never "
+                          "fall back to another executable (default: CRAB_ENGINE_MANIFEST)")
     run.add_argument("--engine-timeout", type=positive_int, default=900, metavar="SECONDS",
                      help="per-engine timeout (default 900)")
     run.add_argument("--mojo-grammar", type=Path, metavar="PATH",
@@ -253,14 +257,15 @@ def add_scan_arguments(parser):
 
 
 def output_paths(args, sboms=()):
-    """Output files requested by --output and --output-dir."""
+    """Output files requested by --output and --output-dir. SBOM files come last, so a failed inventory
+    cannot keep the report itself from being written."""
     paths = list(getattr(args, "output", None) or [])
     folder = getattr(args, "output_dir", None)
     if folder:
         paths.extend(folder / name for name in DIRECTORY_OUTPUTS)
         if "cyclonedx-json" in sboms:
             paths.append(folder / SBOM_OUTPUT)
-    return paths
+    return sorted(paths, key=lambda path: path.name.lower().endswith((".cdx.json", ".spdx.json")))
 
 
 def _sbom_formats(args):
@@ -300,7 +305,21 @@ def options_from_args(args):
         inventory=args.inventory, sbom_formats=_sbom_formats(args), policy=args.policy,
         exceptions=args.exceptions, fail_on=args.fail_on, new_since=args.new_since, epss=args.epss,
         kev=args.kev, offline=args.offline, cache_dir=args.cache_dir, engine_paths=paths,
-        engine_timeout=args.engine_timeout, mojo_grammar=grammar)
+        engine_timeout=args.engine_timeout, mojo_grammar=grammar,
+        engine_manifest=load_engine_manifest(args.engine_manifest, directory, conflicts=bool(paths)))
+
+
+def load_engine_manifest(path, directory=None, *, conflicts=False):
+    """The strict-mode manifest from the flag or CRAB_ENGINE_MANIFEST, or None. Raises integrity.IntegrityError
+    (a ValueError) for an invalid manifest and ValueError when explicit engine paths are also given."""
+    path = path or os.environ.get(integrity.ENVIRONMENT) or None
+    if path is None:
+        return None
+    if conflicts:
+        raise ValueError("explicit engine paths cannot be combined with an engine manifest, which names every "
+                         "executable")
+    target = Path(directory).resolve() if directory is not None else None
+    return integrity.load(path, platform=engines.current_platform(), target=target)
 
 
 def execute(options):
@@ -330,7 +349,8 @@ def execute(options):
             if options.sbom_formats:
                 try:
                     sboms = generate(root, options.engine_paths.get("syft"), options.sbom_formats,
-                                     timeout=options.engine_timeout, revision=options.revision)
+                                     timeout=options.engine_timeout, revision=options.revision,
+                                     manifest=options.engine_manifest)
                     inventory = sboms["cyclonedx-json"]
                 except SbomError as exc:
                     local["errors"].append({"reason": exc.reason, "producer": "syft"})

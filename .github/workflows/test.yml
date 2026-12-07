@@ -85,14 +85,17 @@ jobs:
           echo "CRAB_MOJO_GRAMMAR=$RUNNER_TEMP/mojo.so" >> "$GITHUB_ENV"
       - name: Install the pinned engines with checksum verification
         run: |
-          crab-risk-scan engines install --dest "$RUNNER_TEMP/engines"
+          crab-risk-scan engines install --dest "$RUNNER_TEMP/engines" --manifest "$RUNNER_TEMP/engines-manifest.json"
           echo "CRAB_ENGINE_DIR=$RUNNER_TEMP/engines/bin" >> "$GITHUB_ENV"
           echo "CRAB_TEST_SYFT=$RUNNER_TEMP/engines/bin/syft" >> "$GITHUB_ENV"
+          echo "CRAB_TEST_ENGINE_MANIFEST=$RUNNER_TEMP/engines-manifest.json" >> "$GITHUB_ENV"
       - name: Prepare the offline vulnerability databases
         run: |
           crab-risk-scan db update --cache-dir "$RUNNER_TEMP/crab-cache"
           echo "CRAB_CACHE_DIR=$RUNNER_TEMP/crab-cache" >> "$GITHUB_ENV"
       - run: crab-risk-scan engines
+      - name: Verify the installed engines against their manifest
+        run: crab-risk-scan engines --engine-manifest "$RUNNER_TEMP/engines-manifest.json"
       - run: python -m unittest discover -s tests -v
       - name: Generate the example inventory with the installed CLI
         run: crab-risk-scan sbom examples/inventory --output "$RUNNER_TEMP/demo.cdx.json"

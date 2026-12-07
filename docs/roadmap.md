@@ -18,6 +18,8 @@ flowchart TD
 
 Scripts that captured stdout from `admin create-token` must pass `--output-file FILE` and read the token from that new file in a private directory. See [server administration](server.md).
 
+`engines install` and `scan` behave as before without the new [engine manifest](integrations.md#engine-integrity-manifest) options. `engines install --manifest FILE` records an installation, and `--engine-manifest FILE` or `CRAB_ENGINE_MANIFEST` turns on strict mode. Existing installations need one `engines install --manifest FILE` run to get a manifest. Strict mode adds the import reasons `not_in_manifest`, `integrity_failed`, `manifest_outdated`, `manifest_invalid` and `version_unknown`, and the SBOM errors `sbom_integrity_failed`, `sbom_not_in_manifest` and `sbom_manifest_outdated`. Report schema 3 is unchanged. With `--output` SBOM files, CRAB now writes the report files first, so a failed inventory no longer prevents `report.json`. Syft runs with the scanned folder removed from its `PATH`, like the other engines.
+
 ## Decisions
 
 | Topic | Choice | Reason |
@@ -36,7 +38,7 @@ Scripts that captured stdout from `admin create-token` must pass `--output-file 
 
 | Logical module | Location |
 |---|---|
-| crab-core | `crab_risk_scan/pipeline.py`, `engines.py`, `reporting.py`, `triage.py`, `enrich.py` |
+| crab-core | `crab_risk_scan/pipeline.py`, `engines.py`, `integrity.py`, `reporting.py`, `triage.py`, `enrich.py` |
 | crab-adapters | `crab_risk_scan/adapters.py`, `engines.lock.json`, `engines/` |
 | crab-cli | `crab_risk_scan/__main__.py` |
 | crab-runner | `crab_risk_scan/runner.py`, `integrations/` |

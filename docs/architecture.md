@@ -42,7 +42,7 @@ Built-in checks read regular UTF-8 files of up to 1 MiB and skip symlinks and co
 
 `--engines auto` runs each installed engine whose file types are present and records the others as skipped. `--engines all` treats a missing engine as a failure. Engines are found through `--engine-path`, then `CRAB_ENGINE_DIR`, then absolute `PATH` entries. An executable inside the scanned directory is always rejected. Each engine runs with a restricted environment, a private working directory and home, closed standard input, a timeout and, on POSIX, resource limits. Engines write their reports to a private directory outside the target. Offline flags are the default. `crab-risk-scan db update` is the only command that fetches vulnerability databases. Containers add network isolation.
 
-`crab-risk-scan engines install` downloads the versions pinned in `crab_risk_scan/engines.lock.json` and verifies each SHA-256 digest before use. Saved reports enter through the same adapters as engine output. They are bounded at 16 MiB each, and inventories at 32 MiB.
+`crab-risk-scan engines install` downloads the versions pinned in `crab_risk_scan/engines.lock.json` and verifies each SHA-256 digest before use. With `--manifest`, it records what it wrote. In strict mode (`--engine-manifest`), `crab_risk_scan/integrity.py` verifies an engine's recorded installation before each launch, and discovery through `PATH` or `CRAB_ENGINE_DIR` is not used ([engine integrity manifest](integrations.md#engine-integrity-manifest)). Saved reports enter through the same adapters as engine output. They are bounded at 16 MiB each, and inventories at 32 MiB.
 
 ## Observations, groups and inventory
 
