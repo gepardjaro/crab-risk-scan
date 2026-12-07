@@ -43,7 +43,7 @@ An engine without matching files is `skipped` with reason `not_applicable` in ev
 | osv-scanner | osv | 2.7.1 | A lockfile or manifest | `scan source --recursive --offline-vulnerabilities --no-resolve`, empty private `--config` (ignores the target `osv-scanner.toml`), `OSV_SCANNER_LOCAL_DB_CACHE_DIRECTORY=CACHE/osv` | 0 to 126 complete, 128 skipped (no packages), other failed |
 | syft | (inventory) | 1.32.0 | `--sbom`, or a `.cdx.json` or `.spdx.json` output | `--source-name` set to the folder name, `SYFT_CHECK_FOR_APP_UPDATE=false` | 0 complete, other failed |
 
-`--online` drops the Trivy offline flags, drops the OSV `--offline-vulnerabilities --no-resolve` flags and passes proxy variables through. Rule packs are recorded per engine. Trivy records the database date as `trivy-db@YYYY-MM-DD`.
+`--online` drops the Trivy offline flags, drops the OSV `--offline-vulnerabilities --no-resolve` flags and passes the proxy variables `HTTP_PROXY`, `HTTPS_PROXY` and `NO_PROXY` and `SSL_CERT_FILE` and `SSL_CERT_DIR` through. A [network policy](network.md) refuses `--online` unless it sets `engine_network` to `allow`. Rule packs are recorded per engine. Trivy records the database date as `trivy-db@YYYY-MM-DD`.
 
 Every engine run uses these controls:
 
@@ -59,7 +59,7 @@ Every engine run uses these controls:
 
 ## Installing engines
 
-`crab-risk-scan engines install --dest DIR [--engine NAME ...] [--platform PLATFORM]` reads [`engines.lock.json`](../crab_risk_scan/engines.lock.json).
+`crab-risk-scan engines install --dest DIR [--engine NAME ...] [--platform PLATFORM] [--network-policy FILE ...]` reads [`engines.lock.json`](../crab_risk_scan/engines.lock.json). Under a [network policy](network.md#enforcement), every download and redirect must be allowed for `engines`, and the pip engines need `engine_network: allow`.
 
 | Install type | Engines | Result |
 |---|---|---|
@@ -87,7 +87,7 @@ uv pip compile --universal --generate-hashes --python-version 3.11.5 --only-bina
 
 ## Offline databases
 
-Use a connected staging host for both engine installation and `crab-risk-scan db update [--cache-dir DIR] [DIRECTORY]`. Engine pins do not pin database contents: record hashes of the prepared database files with the release evidence. The cache defaults to `CRAB_CACHE_DIR`, otherwise to the platform user cache folder (`%LOCALAPPDATA%\crab-risk-scan`, `~/Library/Caches/crab-risk-scan` or `$XDG_CACHE_HOME/crab-risk-scan`).
+Use a connected staging host for both engine installation and `crab-risk-scan db update [--cache-dir DIR] [--network-policy FILE ...] [DIRECTORY]`. Under a [network policy](network.md#enforcement), the OSV archives must be allowed for `databases`, and the Trivy update needs `engine_network: allow`. Engine pins do not pin database contents: record hashes of the prepared database files with the release evidence. The cache defaults to `CRAB_CACHE_DIR`, otherwise to the platform user cache folder (`%LOCALAPPDATA%\crab-risk-scan`, `~/Library/Caches/crab-risk-scan` or `$XDG_CACHE_HOME/crab-risk-scan`).
 
 | Database | Location | Source |
 |---|---|---|

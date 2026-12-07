@@ -452,6 +452,19 @@ class Upload(Publishing):
             code, _, _, upload = self.upload(stub)
         self.assertEqual((code, upload["reason"], len(stub.requests)), (1, "http_307", 1))
 
+    def test_server_text_never_repeats_the_token(self):
+        # The upload helper asserts that stdout, stderr, crab-run.json and GITHUB_OUTPUT never contain the token.
+        with StubServer(401, {"detail": f"token {TOKEN} is revoked"}) as stub:
+            _, _, _, upload = self.upload(stub)
+        self.assertEqual(upload["detail"], "token [redacted] is revoked")
+        with StubServer(201, {"id": "7; rm -rf /", "url": f"https://crab.example.com/scans?token={TOKEN}"}) as stub:
+            _, _, _, upload = self.upload(stub)
+        self.assertEqual((upload["status"], upload["scan_id"], upload["url"]),
+                         ("uploaded", None, "https://crab.example.com/scans"))
+        with StubServer(201, {"id": 8, "url": f"https://crab.example.com/{TOKEN}"}) as stub:
+            _, _, _, upload = self.upload(stub)
+        self.assertEqual((upload["scan_id"], upload["url"]), (8, None))
+
     def test_missing_token_and_unreachable_server(self):
         with StubServer() as stub:
             _, _, _, upload = self.upload(stub, token=None)

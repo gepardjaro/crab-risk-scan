@@ -210,6 +210,22 @@ class ActionShellTests(unittest.TestCase):
             self.assertEqual(result.returncode, 2, bad)
             self.assertEqual(calls, [], bad)
 
+    def test_network_policy_is_mounted_into_every_container(self):
+        target = ":/etc/crab-risk-scan/network-policy.json:ro"
+        with tempfile.TemporaryDirectory() as tmp:
+            policy = Path(tmp) / "network-policy.json"
+            policy.write_text('{"version": 1, "mode": "offline"}', encoding="utf-8")
+            result, calls, _, _ = self.run_action({"INPUT_NETWORK_POLICY": shell_path(policy),
+                                                   "INPUT_UPDATE_DB": "true"})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual([("db" in call, "ci" in call) for call in calls], [(True, False), (False, True)])
+        for args in calls:
+            mounts = [args[i + 1] for i, value in enumerate(args) if value == "-v"]
+            [policy_mount] = [mount for mount in mounts if mount.endswith(target)]
+            self.assertTrue(policy_mount.removesuffix(target).endswith("/network-policy.json"))
+        result, calls, _, _ = self.run_action({"INPUT_NETWORK_POLICY": "/nonexistent/network-policy.json"})
+        self.assertEqual((result.returncode, calls), (2, []))
+
 
 class AzureTemplateTests(unittest.TestCase):
     def test_required_upload_error_fails_with_diagnostics(self):
@@ -240,6 +256,44 @@ class AzureTemplateTests(unittest.TestCase):
         self.assertNotIn('$AGENT_TEMPDIRECTORY:$AGENT_TEMPDIRECTORY', text)
         self.assertEqual(text.count("--cap-drop ALL --security-opt no-new-privileges"), 2)
         self.assertIn('cache="${CRAB_CACHE:-$AGENT_TEMPDIRECTORY/crab-cache}"', text)
+
+    def test_network_policy_must_be_outside_the_sources_and_reaches_every_container(self):
+        bash = posix_bash()
+        if not bash:
+            self.skipTest("POSIX bash not available")
+        script = block_after(read(TEMPLATES[0]), r"^      script: \|$", 8)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            sources, log = root / "src", root / "docker.log"
+            sources.mkdir()
+            write_stub(root, "docker", 'for a in "$@"; do printf "%s\\n" "$a"; done >> "$DOCKER_LOG"\n'
+                                       'printf "%s\\n" "--end--" >> "$DOCKER_LOG"\n'
+                                       'echo "{}" > "$CRAB_RESULTS/report.json"\n')
+            outside, inside = root / "network-policy.json", sources / "network-policy.json"
+            for path in (outside, inside):
+                path.write_text('{"version": 1, "mode": "offline"}', encoding="utf-8")
+            env = dict(os.environ, PATH=str(root) + os.pathsep + os.environ["PATH"], CRAB_TOKEN="",
+                       CRAB_RESULTS=shell_path(root / "results"), AGENT_TEMPDIRECTORY=shell_path(root),
+                       BUILD_SOURCESDIRECTORY=shell_path(sources), CRAB_CACHE="", CRAB_PATH=".",
+                       CRAB_ENGINES="none", CRAB_ANNOTATIONS="0", CRAB_UPDATE_DB="True", CRAB_POLICY="",
+                       CRAB_EXCEPTIONS="", CRAB_FAIL_ON="", CRAB_SBOM="False", CRAB_SERVER_URL="",
+                       CRAB_REQUIRE_UPLOAD="False", CRAB_PROJECT="", CRAB_IMAGE="scanner", DOCKER_LOG=str(log),
+                       CRAB_NETWORK_POLICY_FILE=shell_path(outside))
+            run = subprocess.run([bash, "-c", script], cwd=sources, env=env, capture_output=True, text=True,
+                                 timeout=60)
+            self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+            calls = [call.splitlines() for call in log.read_text().split("--end--\n")[:-1]]
+            self.assertEqual(len(calls), 2)
+            for args in calls:
+                self.assertEqual(sum(value.endswith(":/etc/crab-risk-scan/network-policy.json:ro")
+                                     for value in args), 1)
+            log.unlink()
+            env["CRAB_NETWORK_POLICY_FILE"] = shell_path(inside)
+            run = subprocess.run([bash, "-c", script], cwd=sources, env=env, capture_output=True, text=True,
+                                 timeout=60)
+            self.assertEqual(run.returncode, 2, run.stdout + run.stderr)
+            self.assertIn("outside the sources directory", run.stdout)
+            self.assertFalse(log.exists())
 
 
 class GitLabCacheTests(unittest.TestCase):

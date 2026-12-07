@@ -9,7 +9,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from . import engines, reports
+from . import engines, netpolicy, reports
 from .compose import inspect_compose, is_compose
 from .evidence import LEVELS, token
 from .image_config import inspect_image
@@ -53,6 +53,7 @@ class ScanOptions:
     engine_timeout: int = 900
     mojo_grammar: Path | None = None
     image_archive: Path | None = None
+    network_policy: netpolicy.NetworkPolicy | None = None
 
 
 @dataclass
@@ -241,6 +242,9 @@ def add_scan_arguments(parser):
                          help="run engines with offline flags and local databases (default)")
     network.add_argument("--online", dest="offline", action="store_false",
                          help="let engines update their databases during the scan")
+    run.add_argument("--network-policy", type=Path, action="append", default=[], metavar="FILE",
+                     help="network policy that restricts CRAB's outbound transfers (repeatable); it adds to the "
+                          "system policy and CRAB_NETWORK_POLICY and can never widen them")
     run.add_argument("--cache-dir", type=Path, metavar="DIR",
                      help="engine database cache (default: CRAB_CACHE_DIR or the user cache dir)")
     run.add_argument("--engine-path", type=engine_path, action="append", default=[], metavar="NAME=/abs/path",
@@ -293,6 +297,9 @@ def options_from_args(args):
         raise ValueError("--engine-path lists an engine more than once")
     if args.cache_dir and args.cache_dir.resolve().is_relative_to(directory.resolve()):
         raise ValueError("--cache-dir must be outside the scanned directory")
+    policy = netpolicy.load(args.network_policy)
+    if not args.offline:
+        policy.require_engine_network("--online")
     return ScanOptions(
         directory=directory, engines=selection, imports=list(args.imports), run_manifest=args.run_manifest,
         revision=args.revision, branch=args.branch, repository=args.repository, image=args.image,
@@ -300,11 +307,16 @@ def options_from_args(args):
         inventory=args.inventory, sbom_formats=_sbom_formats(args), policy=args.policy,
         exceptions=args.exceptions, fail_on=args.fail_on, new_since=args.new_since, epss=args.epss,
         kev=args.kev, offline=args.offline, cache_dir=args.cache_dir, engine_paths=paths,
-        engine_timeout=args.engine_timeout, mojo_grammar=grammar)
+        engine_timeout=args.engine_timeout, mojo_grammar=grammar, network_policy=policy)
 
 
 def execute(options):
-    """Run built-in checks, engines and imports for one snapshot and evaluate the policy."""
+    """Run built-in checks, engines and imports for one snapshot and evaluate the policy.
+
+    Raises netpolicy.PolicyError or PolicyDenied (both ValueError) before any engine starts when
+    the network policy is invalid or refuses an online scan."""
+    if not options.offline:
+        (options.network_policy or netpolicy.load()).require_engine_network("--online")
     root = options.directory
     local = scan(root, grammar=options.mojo_grammar)
     scope = local["container_coverage"]["image-config"]

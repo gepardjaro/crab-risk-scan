@@ -24,7 +24,7 @@ import zipfile
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath, PureWindowsPath
 
-from . import checkov_wheel
+from . import checkov_wheel, netpolicy
 from .evidence import token
 from .rules import is_dockerfile
 
@@ -70,6 +70,7 @@ LOCKFILES = {
 OSV_DEFAULT_ECOSYSTEMS = ("npm", "PyPI", "crates.io", "Go", "Maven", "NuGet", "RubyGems", "Packagist",
                           "Pub", "Hex")
 OSV_DATABASE_URL = "https://osv-vulnerabilities.storage.googleapis.com/{}/all.zip"
+PYPI_INDEX = "https://pypi.org/simple"
 LANGUAGE_SUFFIXES = {
     "python": (".py", ".pyw", ".pyi"), "javascript": (".js", ".jsx", ".mjs", ".cjs"),
     "typescript": (".ts", ".tsx", ".mts", ".cts"), "rust": (".rs",), "go": (".go",), "java": (".java",),
@@ -938,9 +939,21 @@ def pip_requirements(entry):
     return path
 
 
-def _install_pip(tool, entry, dest, opener=urllib.request.urlopen):
+def pip_environment(policy):
+    """Under a network policy pip reads no configuration file and no PIP_* variable, so neither can add an
+    index, a find-links location or other options. Without a policy the environment is inherited."""
+    if not policy.active:
+        return None
+    env = {key: value for key, value in os.environ.items() if not key.upper().startswith("PIP_")}
+    env["PIP_CONFIG_FILE"] = os.devnull
+    return env
+
+
+def _install_pip(tool, entry, dest, opener=urllib.request.urlopen, policy=netpolicy.NO_POLICY):
     if tool == "checkov" and sys.version_info < (3, 11, 5):
         raise EngineError("Checkov requires Python 3.11.5 or newer. Run engines install with a supported interpreter.")
+    # pip opens its own connections: under a policy it is an engine, decided before the old venv is removed.
+    policy.require_engine_network(f"installing {tool} with pip")
     requirements = pip_requirements(entry)
     venv = dest / "venvs" / tool
     if venv.exists():
@@ -950,6 +963,7 @@ def _install_pip(tool, entry, dest, opener=urllib.request.urlopen):
     subprocess.run([sys.executable, "-I", "-m", "venv", str(venv)], check=True, stdin=subprocess.DEVNULL, cwd=dest)
     scripts = venv / ("Scripts" if os.name == "nt" else "bin")
     python = scripts / ("python.exe" if os.name == "nt" else "python")
+    index = ["--index-url", PYPI_INDEX] if policy.active else []
     # Hash-locked wheels only: a compromised index or transitive release cannot change what runs.
     with tempfile.TemporaryDirectory(dir=dest) as scratch:
         links = []
@@ -959,9 +973,10 @@ def _install_pip(tool, entry, dest, opener=urllib.request.urlopen):
             source = download(asset["url"], asset["sha256"], directory / "upstream", opener=opener)
             checkov_wheel.prepare(source, directory)
             links = ["--find-links", scratch]
-        subprocess.run([str(python), "-I", "-m", "pip", "install", "--quiet", "--disable-pip-version-check", "--no-input",
-                        *links, "--require-hashes", "--no-deps", "--only-binary", ":all:", "-r", str(requirements)],
-                       check=True, stdin=subprocess.DEVNULL, cwd=dest)
+        subprocess.run([str(python), "-I", "-m", "pip", "install", "--quiet", "--disable-pip-version-check",
+                        "--no-input", *index, *links, "--require-hashes", "--no-deps", "--only-binary", ":all:",
+                        "-r", str(requirements)],
+                       check=True, stdin=subprocess.DEVNULL, cwd=dest, env=pip_environment(policy))
     shim = dest / "bin" / executable_name(tool)
     shim.parent.mkdir(parents=True, exist_ok=True)
     if os.name == "nt":
@@ -993,8 +1008,11 @@ def _windows_launcher(venv, python, script):
     return stub.read_bytes() + f'#!"{python}"\r\n'.encode() + archive.getvalue()
 
 
-def install(dest, names=None, platform_key=None, *, lock=None, opener=urllib.request.urlopen, log=print):
-    """Install pinned engines into DEST. Returns a list of (tool, status, detail)."""
+def install(dest, names=None, platform_key=None, *, lock=None, opener=None, policy=netpolicy.NO_POLICY, log=print):
+    """Install pinned engines into DEST. Returns a list of (tool, status, detail).
+
+    Downloads go through the network policy (purpose `engines`); pip engines need `engine_network: allow`."""
+    opener = opener or policy.opener("engines")
     dest = Path(dest).resolve()
     lock = (lock or load_lock())["engines"]
     platform_key = platform_key or current_platform()
@@ -1013,7 +1031,7 @@ def install(dest, names=None, platform_key=None, *, lock=None, opener=urllib.req
             if kind == "pip":
                 if platform_key != current_platform():
                     raise EngineError("pip engines install only for the current platform")
-                path = _install_pip(tool, entry, dest, opener)
+                path = _install_pip(tool, entry, dest, opener, policy)
             else:
                 asset = entry["assets"].get(platform_key) or entry["assets"].get("any")
                 if asset is None:
@@ -1025,7 +1043,7 @@ def install(dest, names=None, platform_key=None, *, lock=None, opener=urllib.req
                 detail += f" (requires {entry['requires']} on PATH)"
             results.append((tool, "installed", detail))
         except (EngineError, OSError, KeyError, subprocess.SubprocessError, zipfile.BadZipFile,
-                tarfile.TarError) as exc:
+                tarfile.TarError, netpolicy.PolicyDenied) as exc:
             results.append((tool, "failed", str(exc) or type(exc).__name__))
         log(f"{results[-1][0]}: {results[-1][1]} {results[-1][2]}")
     return results
@@ -1036,15 +1054,22 @@ def install(dest, names=None, platform_key=None, *, lock=None, opener=urllib.req
 
 
 def update_databases(cache_dir=None, directory=None, *, engine_paths=None, timeout=1800,
-                     opener=urllib.request.urlopen, log=print):
-    """Download the Trivy and OSV databases into the cache. This is the only networked step."""
+                     opener=None, policy=netpolicy.NO_POLICY, log=print):
+    """Download the Trivy and OSV databases into the cache (networked).
+
+    OSV archives go through the network policy (purpose `databases`). Trivy contacts registries that
+    CRAB cannot check, so under a policy it runs only with `engine_network: allow`."""
+    opener = opener or policy.opener("databases")
     cache_dir = Path(cache_dir or default_cache_dir()).resolve()
     target = Path(directory).resolve() if directory else None
     if target is not None and (not target.is_dir() or _inside(cache_dir, target)):
         raise EngineError("DIRECTORY must be a directory that does not contain the cache")
     results = []
     trivy, reason = discover("trivy", (engine_paths or {}).get("trivy"), target)
-    if trivy is None:
+    if policy.active and not policy.engine_network:
+        results.append(("trivy", "failed", "refused by the network policy: Trivy contacts registries that CRAB "
+                                           "cannot check (engine_network is deny)"))
+    elif trivy is None:
         results.append(("trivy", "failed", reason))
     else:
         (cache_dir / "trivy").mkdir(parents=True, exist_ok=True)
@@ -1058,7 +1083,7 @@ def update_databases(cache_dir=None, directory=None, *, engine_paths=None, timeo
                 status = "failed"
         results.append(("trivy", status, str(cache_dir / "trivy")))
     wanted = sorted(ecosystems(inventory(target))) if target else list(OSV_DEFAULT_ECOSYSTEMS)
-    failed = []
+    failed, denied = [], None
     for eco in wanted:
         folder = osv_database_dir(cache_dir) / eco
         folder.mkdir(parents=True, exist_ok=True)
@@ -1069,12 +1094,15 @@ def update_databases(cache_dir=None, directory=None, *, engine_paths=None, timeo
             if not zipfile.is_zipfile(temp):
                 raise EngineError("not a zip archive")
             os.replace(temp, folder / "all.zip")
+        except netpolicy.PolicyDenied as exc:
+            failed.append(eco)
+            denied = str(exc)
         except (EngineError, OSError):
             failed.append(eco)
         finally:
             Path(temp).unlink(missing_ok=True)
     detail = f"{len(wanted) - len(failed)}/{len(wanted)} ecosystems ({', '.join(wanted) or 'none'})"
-    results.append(("osv", "failed" if failed else "updated", detail))
+    results.append(("osv", "failed" if failed else "updated", f"{detail}; {denied}" if denied else detail))
     for name, status, info in results:
         log(f"{name}: {status} {info}")
     return results

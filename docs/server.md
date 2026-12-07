@@ -122,14 +122,16 @@ A token created through the API stays valid only while its creator is active and
 ```sh
 crab-risk-scan worker --server https://crab.example.com --token "$CRAB_WORKER_TOKEN" \
     --scan-root /srv/repos [--allow-git] [--git-host HOST[:PORT] ...] [--name NAME] [--poll-interval 10] \
-    [--timeout 3600] [--once]
+    [--timeout 3600] [--once] [--network-policy FILE ...]
 ```
+
+Under a [network policy](network.md), the server origin needs the `server` purpose and git sources need `git`. A refused server stops the worker at startup with exit 2, and a refused git source fails the job before name resolution. The worker passes its `--network-policy` files to each scan. The Compose worker reaches the API at `http://api:8080`, which a policy refuses: plain http is allowed only for numeric loopback addresses. Under a policy, give the worker an HTTPS endpoint.
 
 The worker uses only the standard library. Each job runs this command in a private temporary directory, so the target never lands on the Python import path:
 
 ```text
 python -m crab_risk_scan scan <dir> --output <tmp>/report.json [--sbom --output <tmp>/sbom.cdx.json]
-       [--engines E] [--fail-on L] [--revision SHA] [--branch REF] [--repository URL]
+       [--engines E] [--fail-on L] [--revision SHA] [--branch REF] [--repository URL] [--network-policy FILE ...]
 ```
 
 Exit 0, 1 or 2 with a report completes the job and stores a scan. Other outcomes fail the job with a log tail of at most 64 KiB.
