@@ -331,13 +331,19 @@ def complete_inputs(imports):
     return sum(entry["status"] in ("complete", "imported") and not coverage_gap(entry) for entry in imports)
 
 
+# Skip reasons that mean "nothing to evaluate", not "applicable input left unread".
+NOTHING_TO_EVALUATE = {"not_applicable", "no_image_archive"}
+
+
 def builtin_gap(scope):
-    """A built-in parser family that had applicable files but did not evaluate all of them."""
-    return scope["status"] == "partial" or (scope["status"] == "skipped" and scope["reasons"] != ["not_applicable"])
+    """A built-in scope that had applicable input but did not evaluate all of it."""
+    return scope["status"] == "partial" or (scope["status"] == "skipped"
+                                            and not set(scope["reasons"]) <= NOTHING_TO_EVALUATE)
 
 
 def builtin_gaps(report):
-    return [(name, scope) for name, scope in report.get("parser_coverage", {}).items() if builtin_gap(scope)]
+    scopes = [*report.get("container_coverage", {}).items(), *report.get("parser_coverage", {}).items()]
+    return [(name, scope) for name, scope in scopes if builtin_gap(scope)]
 
 
 def coverage_complete(report):

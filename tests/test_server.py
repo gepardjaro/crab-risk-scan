@@ -283,6 +283,7 @@ class UploadTests(ServerCase):
         self.assertEqual(detail["target"], "demo-service")
         self.assertEqual(len(detail["imports"]), 10)
         self.assertEqual(detail["parser_coverage"], fixture().get("parser_coverage", {}))
+        self.assertEqual(detail["container_coverage"], fixture().get("container_coverage", {}))
         self.assertEqual(detail["producers"], sorted({f["producer"] for f in fixture()["findings"]}))
         self.assertFalse(detail["has_sbom"])
         self.assertEqual(detail["comparison"]["new"], 4)

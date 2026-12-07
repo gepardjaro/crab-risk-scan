@@ -32,6 +32,8 @@ TEMPLATES = ("technical", "executive")
 PARSERS = {"sql": (("sqlfluff",), (".sql",)), "mojo": (("tree_sitter",), (".mojo", ".🔥")),
            "jinja": (("jinja2",), (".j2", ".jinja", ".jinja2"))}
 FAMILIES = {suffix: family for family, (_, suffixes) in PARSERS.items() for suffix in suffixes}
+# Optional parser modules by family; the Compose scope is reported in `container_coverage`.
+MODULES = {"compose": ("yaml",), **{family: modules for family, (modules, _) in PARSERS.items()}}
 
 
 @dataclass
@@ -83,8 +85,7 @@ def _record(scope, findings, reasons, targets=1):
 
 def missing_parser(family, grammar=None):
     """Why an optional parser family cannot run here, or None. Probes without importing."""
-    modules, _ = PARSERS[family]
-    if any(importlib.util.find_spec(module) is None for module in modules):
+    if any(importlib.util.find_spec(module) is None for module in MODULES[family]):
         return "parser_not_installed"
     if family == "mojo" and grammar is None:
         return "grammar_not_configured"
@@ -94,15 +95,16 @@ def missing_parser(family, grammar=None):
 def scan(root, *, grammar=None, strict=False):
     """Run the trusted built-in rules. Target files are read as text and never executed.
 
-    A missing optional parser skips its files and is recorded in `parser_coverage`. With
-    `strict` (`--engines all`) it is also one error per parser family, which fails the scan."""
+    A missing optional parser skips its files and is recorded in `parser_coverage` (Compose: in
+    `container_coverage`). With `strict` (`--engines all`) it is also one error per parser family,
+    which fails the scan."""
     findings = []
     errors = []
     scanned = 0
     coverage = {"dockerfile": _scope(), "compose": _scope()}
     parsers = {family: _scope() for family in PARSERS}
-    missing = {family: missing_parser(family, grammar) for family in PARSERS}
-    skipped = dict.fromkeys(PARSERS, 0)
+    missing = {family: missing_parser(family, grammar) for family in MODULES}
+    skipped = dict.fromkeys(MODULES, 0)
 
     def check_mojo(source):
         return mojo(source, grammar)
@@ -136,8 +138,9 @@ def scan(root, *, grammar=None, strict=False):
                 try:
                     if not stat.S_ISREG(path.lstat().st_mode):
                         continue
-                    if family and missing[family]:
-                        skipped[family] += 1
+                    optional = family or ("compose" if scope == "compose" else None)
+                    if optional and missing[optional]:
+                        skipped[optional] += 1
                         continue
                     with path.open("rb") as stream:
                         raw = stream.read(LIMIT + 1)
@@ -170,8 +173,9 @@ def scan(root, *, grammar=None, strict=False):
     for family, count in skipped.items():
         if count:
             # Recorded like an engine that `auto` skips: no findings, never a clean result.
-            reasons = set(parsers[family]["reasons"]) - {"not_applicable"}
-            parsers[family]["reasons"] = sorted(reasons | {missing[family]})
+            target = parsers.get(family) or coverage[family]
+            reasons = set(target["reasons"]) - {"not_applicable"}
+            target["reasons"] = sorted(reasons | {missing[family]})
             if strict:
                 errors.append({"producer": "crab", "reason": f"{family}_{missing[family]}"})
     findings.sort(key=lambda f: (f["path"], f["line"], f["rule"]))

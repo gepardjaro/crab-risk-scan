@@ -128,6 +128,10 @@ Pipelines that relied on exit 2 for a default install without the `pinch` or `te
 Checkov resource names outside the supported character set are now normalized instead of rejecting the report;
 resources that were already valid keep their fingerprints.
 
+A missing PyYAML no longer adds one error per Compose file either: the `compose` scope in `container_coverage`
+is `skipped` with `parser_not_installed`, and `--engines all` reports one `compose_parser_not_installed` error.
+Pipelines that relied on exit 2 for a scanner without the `compose` extra should use `--engines all` or install it.
+
 Checkov imports can now carry per-framework coverage. A comparison needs a completed head evaluation for the missing finding's framework to call it fixed; older reports still load, but an older head cannot provide that evidence. Upgrade schema-validating consumers (including the CRAB server) before uploading reports from newer scanners.
 
 A `--new-since` baseline now needs the same repository URL and target as the scan. `ci` fills the URL on GitHub Actions, GitLab CI, Azure Pipelines and Jenkins; with `scan`, or `ci` elsewhere, pass the same `--repository` when producing the baseline and the scan. Otherwise every finding is new and missing ones are `unverified`, so a new-only gate fails on existing findings. Saved reports keep the `new` flags of their original comparison: `gate` without `--new-since` does not check identity again, so re-run `gate --new-since BASE` for reports compared before the upgrade. Server comparisons count a finding as unchanged only between scans with the same target and repository.

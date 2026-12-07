@@ -101,7 +101,7 @@ class ScanTests(unittest.TestCase):
 
     def run_without_parsers(self, status, *extra):
         # Simulate a default install: optional parser modules cannot be found or imported.
-        code = ("import sys; sys.modules.update(dict.fromkeys(['sqlfluff', 'tree_sitter', 'jinja2'])); "
+        code = ("import sys; sys.modules.update(dict.fromkeys(['sqlfluff', 'tree_sitter', 'jinja2', 'yaml'])); "
                 "from crab_risk_scan.__main__ import main; raise SystemExit(main(sys.argv[1:]))")
         result = subprocess.run([sys.executable, "-c", code, "scan", str(self.root), *extra],
                                 capture_output=True, text=True, cwd=ROOT)
@@ -162,6 +162,35 @@ class ScanTests(unittest.TestCase):
             local = pipeline.scan(self.root)
         self.assertEqual(local["errors"], [{"path": "q.sql", "reason": "PermissionError"}])
         self.assertEqual(local["parser_coverage"]["sql"]["status"], "partial")
+
+    def test_missing_compose_parser_skips_the_compose_scope(self):
+        from crab_risk_scan.reports import sarif, summary
+
+        (self.root / "compose.yaml").write_text("services:\n  web:\n    privileged: true\n")
+        (self.root / "Dockerfile").write_text("FROM base\nUSER root\n")
+        report = self.run_without_parsers(1, "--engines", "none")
+        self.assertEqual(report["errors"], [])
+        self.assertEqual([f["rule"] for f in report["findings"]], ["CRAB-CTR-001"])
+        self.assertEqual(report["container_coverage"]["compose"],
+                         {"status": "skipped", "targets": 0, "findings": 0, "reasons": ["parser_not_installed"]})
+        self.assertFalse(summary.posture(report)["coverage_complete"])
+        self.assertIn("crab/compose skipped: parser_not_installed",
+                      [n["message"]["text"] for n in sarif.notifications(report)])
+        strict = self.run_without_parsers(2, "--engines", "all", "--engine-path", f"bandit={sys.executable}")
+        self.assertIn({"producer": "crab", "reason": "compose_parser_not_installed"}, strict["errors"])
+        self.assertEqual(self.run_scan(1)["container_coverage"]["compose"]["status"], "complete")
+
+    def test_skipped_compose_scope_blocks_fixed_comparison(self):
+        repo = ("--repository", "https://example.invalid/repo")
+        (self.root / "compose.yaml").write_text("services:\n  web:\n    privileged: true\n")
+        base = self.run_scan(1, *repo)
+        outside = tempfile.TemporaryDirectory()
+        self.addCleanup(outside.cleanup)
+        base_path = Path(outside.name) / "base.json"
+        base_path.write_text(json.dumps(base))
+        head = self.run_without_parsers(0, "--engines", "none", *repo, "--new-since", str(base_path))
+        self.assertEqual(head["comparison"]["fixed"], [])
+        self.assertEqual([f["rule"] for f in head["comparison"]["unverified"]], ["CRAB-COMPOSE-001"])
 
     def test_skipped_parser_blocks_fixed_comparison(self):
         repo = ("--repository", "https://example.invalid/repo")
