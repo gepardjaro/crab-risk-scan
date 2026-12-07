@@ -203,6 +203,29 @@ class ValidationTests(Base):
         except (OSError, NotImplementedError):
             self.skipTest("symbolic links are unavailable")
         self.assertEqual(self.reason(layout), "image_archive_invalid")
+        # A linked folder on the way to a blob is refused as well, even when the blob itself is a file.
+        other = write_dir(self.base / "other", self.files)
+        (other / "blobs").rename(self.base / "moved-blobs")
+        os.symlink(self.base / "moved-blobs", other / "blobs", target_is_directory=True)
+        self.assertEqual(self.reason(other), "image_archive_invalid")
+
+    @unittest.skipUnless(os.name == "nt", "junctions are a Windows reparse point")
+    def test_directory_layout_refuses_junctions(self):
+        import _winapi
+
+        layout = write_dir(self.base / "layout", self.files)
+        (layout / "blobs").rename(self.base / "moved-blobs")
+        _winapi.CreateJunction(str(self.base / "moved-blobs"), str(layout / "blobs"))
+        self.assertEqual(self.reason(layout), "image_archive_invalid")
+
+    @unittest.skipUnless(hasattr(os, "mkfifo"), "named pipes need POSIX")
+    def test_directory_layout_refuses_special_files(self):
+        # Opened without blocking and refused before any read: a pipe could never deliver its size.
+        layout = write_dir(self.base / "fifo", self.files)
+        name = blob(self.image.manifest)
+        (layout / name).unlink()
+        os.mkfifo(layout / name)
+        self.assertEqual(self.reason(layout), "image_archive_invalid")
 
     def test_network_paths_are_rejected_before_any_access(self):
         with mock.patch.object(image_archive.os, "lstat", side_effect=AssertionError("file system accessed")):
