@@ -1,0 +1,82 @@
+name: Scorecard
+'on':
+  schedule:
+    - cron: "17 5 * * 1"
+  workflow_dispatch:
+permissions: {}
+cache-mode: none
+concurrency:
+  group: scorecard-${{ github.ref }}
+  cancel-in-progress: false
+
+# Scorecard accepts published results only if this job is the workflow's single Scorecard job, uses
+# only its approved actions with no run steps, env or defaults, and is the only job holding id-token.
+# The Scorecard API also receives this job's GITHUB_TOKEN, so it holds no other scope.
+# tests/test_delivery.py checks these rules. See docs/ci.md (Repository security checks).
+jobs:
+  analysis:
+    name: Scorecard analysis
+    if: github.event_name == 'schedule' || github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write
+    outputs:
+      results-published: ${{ steps.scorecard.outputs.results_published }}
+      publication-status: ${{ steps.scorecard.outputs.publication_status }}
+    steps:
+      - name: Run Scorecard
+        id: scorecard
+        uses: ossf/scorecard-action@23f22cd43608bae7a1f1fa2603d7314dee9538a5 # v2.6.0
+        with:
+          results_file: results.sarif
+          results_format: sarif
+          # Publishing also writes results.json from the same scan. Forks never publish.
+          publish_results: ${{ github.repository == 'jarhu/crab-risk-scan' }}
+          fail_on_publish_error: true
+      - name: Keep the results
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: scorecard-results
+          path: |
+            results.sarif
+            results.json
+          if-no-files-found: ignore
+          retention-days: 90
+
+  code-scanning:
+    name: Upload Scorecard alerts
+    needs: analysis
+    if: always() && needs.analysis.result != 'skipped'
+    runs-on: ubuntu-latest
+    permissions:
+      security-events: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: scorecard-results
+      - uses: github/codeql-action/upload-sarif@1bd86f2fdb4b86187fa4059f16f31a3202acc9ea # v4.39.4
+        with:
+          sarif_file: results.sarif
+
+  summary:
+    name: Scorecard checks
+    needs: analysis
+    if: always() && needs.analysis.result != 'skipped'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: scorecard-results
+          path: ${{ runner.temp }}/scorecard
+      - name: List the aggregate score and every check
+        env:
+          RESULTS: ${{ runner.temp }}/scorecard/results.json
+          RESULTS_PUBLISHED: ${{ needs.analysis.outputs.results-published }}
+          PUBLICATION_STATUS: ${{ needs.analysis.outputs.publication-status }}
+        run: python3 tests/deployment/scorecard_summary.py "$RESULTS"
