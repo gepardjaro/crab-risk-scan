@@ -196,6 +196,42 @@ services:
 """
         self.assertEqual(inspect_compose(clean, "compose.yml"), ([], []))
 
+    def test_merge_key_spelling_and_tagged_sources(self):
+        merged = "x-a: &a {privileged: true, cap_add: [SYS_ADMIN]}\nservices:\n  app:\n    "
+        for key in ("!!merge <<", "!<tag:yaml.org,2002:merge> <<"):
+            with self.subTest(key=key):
+                hits, reasons = inspect_compose(merged + key + ": *a", "compose.yml")
+                self.assertEqual(([h.rule for h in hits], reasons), (["CRAB-COMPOSE-001", "CRAB-COMPOSE-004"], []))
+        mount = "x-m: &m {type: bind, source: /var/run/docker.sock}\nservices: {app: {volumes: [{!!merge <<: *m, target: /s}]}}"
+        self.assertEqual([h.rule for h in inspect_compose(mount, "compose.yml")[0]], ["CRAB-COMPOSE-002"])
+        # Compose reads a quoted or aliased << as a literal key, not a merge.
+        for literal in ('services: {app: {"<<": {privileged: true}}}',
+                        "x-k: &k <<\nservices:\n  app:\n    *k : {privileged: true}"):
+            with self.subTest(literal=literal):
+                self.assertEqual(inspect_compose(literal, "compose.yml"), ([], []))
+        # A tagged merge source is a Compose directive: unresolved, and other services are still checked.
+        for source in ("!reset null", "!reset", "!override {privileged: true}", "[*a, !reset {}]"):
+            with self.subTest(source=source):
+                text = f"x-a: &a {{privileged: true}}\nservices:\n  web: {{privileged: true}}\n  app:\n    <<: {source}\n"
+                hits, reasons = inspect_compose(text, "compose.yml")
+                self.assertEqual(([(h.resource, h.line) for h in hits], reasons), ([("web", 3)], ["compose_override"]))
+
+    def test_repeated_aliases_report_each_declaration_once(self):
+        source = ("x-s: &s /var/run/docker.sock:/s\nx-c: &c SYS_ADMIN\nx-v: &v [" + ", ".join(["*s"] * 500) + "]\n"
+                  "services:\n" + "".join(f"  s{i}: {{volumes: *v, cap_add: [*c, *c]}}\n" for i in range(20)))
+        hits, reasons = inspect_compose(source, "compose.yml")
+        self.assertEqual(reasons, [])
+        self.assertEqual(sorted((h.rule, h.line) for h in hits if h.resource == "s0"),
+                         [("CRAB-COMPOSE-002", 1), ("CRAB-COMPOSE-004", 2)])
+        self.assertEqual(len(hits), 40)
+
+    def test_windows_socket_sources(self):
+        for mount in (r"'C:\Users\me\docker.sock:/var/run/docker.sock'", r"{type: bind, source: 'C:\x\docker.sock', target: /s}",
+                      r"'\\host\share\docker.sock:/s'"):
+            with self.subTest(mount=mount):
+                hits, reasons = inspect_compose(f"services: {{app: {{volumes: [{mount}]}}}}", "compose.yml")
+                self.assertEqual(([h.rule for h in hits], reasons), (["CRAB-COMPOSE-002"], []))
+
     def test_redefined_anchor_uses_the_latest_definition(self):
         source = "x-a: &a {privileged: false}\nx-b: &a {privileged: true}\nservices: {app: {<<: *a}}"
         hits, reasons = inspect_compose(source, "compose.yml")
@@ -211,6 +247,8 @@ services:
         bomb += [f"a{i}: &a{i} [{', '.join([f'*a{i - 1}'] * 10)}]" for i in range(1, 9)]
         bomb = "x-bomb:\n" + "".join(f"  {line}\n" for line in bomb) + "services: {app: {cap_add: *a8}}"
         self.assertEqual(inspect_compose(bomb, "compose.yml"), ([], ["compose_limit"]))
+        deep = "x-0: &a0 {k: v}\n" + "".join(f"x-{i}: &a{i} {{k: *a{i - 1}}}\n" for i in range(1, 70)) + "services: {}"
+        self.assertEqual(inspect_compose(deep, "compose.yml"), ([], ["compose_limit"]))
 
     def test_malformed_documents_and_ambiguous_values(self):
         for invalid in ("", "services:\n  app: [", "services: []", "services: {app: *undefined}",

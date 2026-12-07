@@ -56,9 +56,16 @@ def _loader():
             self.nodes += 1
             if self.depth >= 64 or self.nodes > 25000:
                 raise _LimitError
-            if not self.check_event(yaml.AliasEvent):
-                # Compose lets a later anchor redefine an earlier name; PyYAML would reject it.
-                self.anchors.pop(self.peek_event().anchor, None)
+            if self.check_event(yaml.AliasEvent):
+                node = super().compose_node(parent, index)
+                if node.id != "scalar":
+                    return node
+                # A scalar copy remembers it came from an alias: an aliased << is a literal key.
+                copy = yaml.ScalarNode(node.tag, node.value, node.start_mark, node.end_mark, node.style)
+                copy.aliased = True
+                return copy
+            # Compose lets a later anchor redefine an earlier name; PyYAML would reject it.
+            self.anchors.pop(self.peek_event().anchor, None)
             self.depth += 1
             try:
                 return super().compose_node(parent, index)
@@ -69,8 +76,9 @@ def _loader():
 
 
 def _merge_key(node):
-    # Only a plain << is a merge key; a quoted one is an ordinary key.
-    return node.id == "scalar" and node.tag == _TAG + "str" and node.style is None and node.value == "<<"
+    # A plain or !!merge-tagged << written in place is a merge key; a quoted or aliased one is a literal key.
+    return (node.id == "scalar" and node.value == "<<" and not getattr(node, "aliased", False)
+            and (node.tag == _TAG + "merge" or (node.tag == _TAG + "str" and node.style is None)))
 
 
 def _key(node):
@@ -110,11 +118,12 @@ def _expand(root, reasons):
                     raise yaml.YAMLError("repeated merge key")
                 merged = walk(value, depth + 1)
                 sources = merged.value if merged.id == "sequence" else [merged]
-                if merged.id == "scalar" or any(item.id != "mapping" for item in sources):
-                    raise yaml.YAMLError("merge value is not a mapping")
-                if merged.tag not in {_TAG + "map", _TAG + "seq"} or any(item.tag != _TAG + "map" for item in sources):
-                    reasons.add(_OVERRIDE)  # A tagged merge source is not a plain mapping.
+                standard = {_TAG + "map", _TAG + "seq", _TAG + "str"}
+                if merged.tag not in standard or any(item.tag not in standard for item in sources):
+                    reasons.add(_OVERRIDE)  # A tagged source such as !reset is a Compose directive.
                     sources = []
+                elif merged.id == "scalar" or any(item.id != "mapping" for item in sources):
+                    raise yaml.YAMLError("merge value is not a mapping")
             # Explicit keys win, then earlier merge sources over later ones. Duplicates
             # inside one mapping stay visible so the field reader can reject them.
             seen = {_key(key) for key, _ in pairs}
@@ -174,7 +183,8 @@ def _absolute(path):
 
 
 def _socket(path):
-    if path.replace("\\", "/").lower() == "//./pipe/docker_engine":
+    path = path.replace("\\", "/")
+    if path.lower() == "//./pipe/docker_engine":
         return True
     return posixpath.basename(posixpath.normpath(path)) == "docker.sock"
 
@@ -240,7 +250,14 @@ def _boolean(node, reasons):
 
 
 def _service(name, node, hits, volumes, reasons):
+    emitted = set()
+
     def emit(rule, value, message):
+        # Alias copies keep their declaration's position: one finding per declaration and service.
+        key = (rule, value.start_mark.index)
+        if key in emitted:
+            return
+        emitted.add(key)
         hits.append(ComposeHit(f"CRAB-COMPOSE-{rule}", value.start_mark.line + 1, "high", message, resource=name))
 
     fields = _fields(node, reasons)
