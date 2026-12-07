@@ -1,7 +1,8 @@
 """Static Compose service checks. Never expand environment variables or open referenced files."""
+import ipaddress
 import posixpath
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from functools import cache
 from pathlib import Path
 
@@ -18,6 +19,7 @@ _ID = re.compile(r"[a-zA-Z0-9._-]+")
 _TAG = "tag:yaml.org,2002:"
 _INVALID = "compose_invalid"
 _OVERRIDE = "compose_override"
+_BINDING = "compose_port_binding"
 _HIGH_CAPS = frozenset("ALL BPF CHECKPOINT_RESTORE DAC_OVERRIDE DAC_READ_SEARCH MKNOD NET_ADMIN NET_RAW "
                        "PERFMON SYS_ADMIN SYS_BOOT SYS_MODULE SYS_PTRACE SYS_RAWIO SYS_TIME SYSLOG".split())
 _OTHER_CAPS = frozenset("AUDIT_CONTROL AUDIT_READ AUDIT_WRITE BLOCK_SUSPEND CHOWN FOWNER FSETID IPC_LOCK "
@@ -32,6 +34,122 @@ _NAMESPACES = {
 _SHORT_PATH = r"(?:[a-zA-Z]:[/\\])?[^:]+"
 _SHORT_MOUNT = re.compile(rf"({_SHORT_PATH})(?::({_SHORT_PATH})(?::([^:]+))?)?")
 _VOLUME_MODES = frozenset("ro rw z Z cached delegated consistent private rprivate shared rshared slave rslave nocopy".split())
+# Host paths: exact, below or above one of these is sensitive when writable (Windows paths are case-folded).
+_SENSITIVE = ("/etc", "/root", "/boot", "/proc", "/sys", "/dev", "/usr", "/bin", "/sbin", "/lib", "/lib32", "/lib64",
+              "/libx32", "/var/lib/docker", "/var/lib/containerd", "/var/lib/kubelet")
+_WINDOWS_SENSITIVE = ("/windows", "/programdata/docker")
+# Directories that usually hold container runtime sockets, and the host root above them.
+_SOCKET_DIRS = frozenset(("/", "/run", "/var/run", "/run/containerd", "/var/run/containerd", "/run/crio", "/var/run/crio",
+                          "/run/podman", "/var/run/podman", "/run/user", "/var/run/user"))
+_USER_RUN = re.compile(r"/(?:var/)?run/user/[0-9]{1,10}(?:/podman)?")
+_RUNTIME_SOCKETS = frozenset("containerd.sock containerd.sock.ttrpc crio.sock podman.sock dockershim.sock "
+                             "cri-dockerd.sock buildkitd.sock balena-engine.sock".split())
+_RUNTIME_PATHS = frozenset(("/var/lib/lxd/unix.socket", "/var/snap/lxd/common/lxd/unix.socket"))
+_DEVICE_MODE = re.compile(r"[rwm]{1,3}")
+_CDI = re.compile(r"[a-z0-9][a-z0-9.-]*/[a-zA-Z0-9][a-zA-Z0-9._-]*=[a-zA-Z0-9*][a-zA-Z0-9._:*-]*")
+_CGROUP_RULE = re.compile(r"([abc]) (\*|[0-9]{1,9}):(\*|[0-9]{1,9}) ([rwm]{1,3})")
+_BOOLEANS = {"1": True, "t": True, "true": True, "0": False, "f": False, "false": False}
+_DISABLED = {("seccomp", "unconfined"): "seccomp", ("apparmor", "unconfined"): "AppArmor", ("label", "disable"): "SELinux"}
+_MEMORY = re.compile(r"([0-9]{1,15}(?:\.[0-9]{1,9})?) ?([kKmMgGtTpP]?)[iI]?[bB]?")
+_UNITS = {"": 1, "k": 1024, "m": 1024 ** 2, "g": 1024 ** 3, "t": 1024 ** 4, "p": 1024 ** 5}
+_CPUS = re.compile(r"[0-9]{1,6}(?:\.[0-9]{1,9})?")
+_QUOTA = re.compile(r"-1|[0-9]{1,15}")  # -1 is the engine's explicit "no quota".
+_PORT_RANGE = re.compile(r"([0-9]{1,5})(?:-([0-9]{1,5}))?")
+_PROTOCOLS = frozenset(("tcp", "udp", "sctp"))
+_EXPRESSION = re.compile(r"\$\{[^}]*\}|\$[A-Za-z_][A-Za-z0-9_]*")
+_SEVERITY = {"001": "high", "002": "high", "003": "high", "004": "high", "005": "high", "006": "high",
+             "007": "medium", "008": "high", "009": "medium", "010": "medium", "011": "medium",
+             "012": "low", "013": "low", "014": "low", "015": "low"}
+
+HARDENING = {"no-new-privileges": "CRAB-COMPOSE-012", "read-only": "CRAB-COMPOSE-013",
+             "memory-limit": "CRAB-COMPOSE-014", "cpu-limit": "CRAB-COMPOSE-015"}
+ADMIN_PORTS_RULE = "CRAB-COMPOSE-011"
+# SSH, Telnet, Docker Engine API, etcd, RDP, VNC, WinRM, Kubernetes API server and kubelet.
+DEFAULT_ADMIN_PORTS = ((22, 23), (2375, 2376), (2379, 2380), (3389, 3389), (5900, 5900), (5985, 5986), (6443, 6443),
+                       (10250, 10250))
+
+
+def _merge_ranges(ranges):
+    merged = []
+    for low, high in sorted(ranges):
+        if merged and low <= merged[-1][1] + 1:
+            merged[-1] = (merged[-1][0], max(high, merged[-1][1]))
+        else:
+            merged.append((low, high))
+    return tuple(merged)
+
+
+def parse_admin_ports(value):
+    """`none` or a comma list of ports and LOW-HIGH ranges. Raises ValueError."""
+    if value.strip().lower() == "none":
+        return ()
+    items = value.split(",")
+    if len(items) > 64:
+        raise ValueError("at most 64 ports or ranges")
+    ranges = []
+    for item in items:
+        parts = _PORT_RANGE.fullmatch(item.strip())
+        bounds = parts and _port_range(parts)
+        if not bounds:
+            raise ValueError("expected none or ports and LOW-HIGH ranges between 1 and 65535")
+        ranges.append(bounds)
+    return _merge_ranges(ranges)
+
+
+def parse_hardening(value):
+    """`all` or a comma list of hardening check names. Raises ValueError."""
+    names = {item.strip() for item in value.split(",")}
+    if names == {"all"}:
+        return frozenset(HARDENING)
+    if not names or not names <= HARDENING.keys():
+        raise ValueError(f"expected all or a comma list of {', '.join(HARDENING)}")
+    return frozenset(names)
+
+
+@dataclass(frozen=True)
+class ComposeSettings:
+    """Scan-time options. Hardening checks are opt-in; the administrative port list is replaceable."""
+    hardening: frozenset = field(default_factory=frozenset)
+    admin_ports: tuple = DEFAULT_ADMIN_PORTS
+
+    def recorded(self):
+        """Report form of settings that differ from the defaults, otherwise None."""
+        if self == ComposeSettings():
+            return None
+        return {"hardening": sorted(self.hardening),
+                "admin_ports": [str(a) if a == b else f"{a}-{b}" for a, b in self.admin_ports]}
+
+
+def _report_settings(report):
+    """Settings recorded in an untrusted report; defaults when absent, None when malformed."""
+    coverage = report.get("container_coverage") if isinstance(report, dict) else None
+    scope = coverage.get("compose") if isinstance(coverage, dict) else None
+    if not isinstance(scope, dict) or "settings" not in scope:
+        return ComposeSettings()
+    value = scope["settings"]
+    if not isinstance(value, dict) or set(value) != {"hardening", "admin_ports"}:
+        return None
+    hardening, ports = value["hardening"], value["admin_ports"]
+    if (not isinstance(hardening, list) or not isinstance(ports, list) or len(ports) > 64
+            or not all(isinstance(item, str) and item in HARDENING for item in hardening)
+            or not all(isinstance(item, str) for item in ports)):
+        return None
+    try:
+        return ComposeSettings(frozenset(hardening), parse_admin_ports(",".join(ports)) if ports else ())
+    except ValueError:
+        return None
+
+
+def unevaluated_rules(base, head):
+    """Configurable Compose rules whose absence from head does not show that a base finding was fixed."""
+    old, new = _report_settings(base), _report_settings(head)
+    configurable = {"crab/" + rule for rule in (ADMIN_PORTS_RULE, *HARDENING.values())}
+    if old is None or new is None:
+        return configurable
+    rules = {"crab/" + rule for name, rule in HARDENING.items() if name not in new.hardening}
+    if old.admin_ports != new.admin_ports:
+        rules.add("crab/" + ADMIN_PORTS_RULE)
+    return rules
 
 
 def is_compose(path):
@@ -79,23 +197,44 @@ def _typed(node, kind, reasons):
     return False
 
 
-def _scalar(node, reasons):
+def _interpolated(value):
+    return "$" in value and re.search(r"\$(?:[A-Za-z_]|\{)", value.replace("$$", "")) is not None
+
+
+def _interpolation(node, reasons):
+    reasons.add(f"compose_interpolation.line-{node.start_mark.line + 1}")
+
+
+def _raw(node, reasons):
+    """A plain string value that may still contain interpolation."""
     if not _typed(node, "scalar", reasons):
         return None
     value = node.value
     if not value or (node.style is None and value.lower() in {"null", "~"}) or re.search(r"[\x00-\x1f]", value):
         reasons.add(_INVALID)
         return None
-    if "$" in value and re.search(r"\$(?:[A-Za-z_]|\{)", value.replace("$$", "")):
-        reasons.add(f"compose_interpolation.line-{node.start_mark.line + 1}")
+    return value
+
+
+def _scalar(node, reasons):
+    value = _raw(node, reasons)
+    if value is None:
+        return None
+    if _interpolated(value):
+        _interpolation(node, reasons)
         return None
     return value.replace("$$", "$") if "$$" in value else value
 
 
+def _null(node):
+    return (node is not None and node.id == "scalar" and node.tag == _TAG + "str" and node.style is None
+            and node.value.lower() in {"", "~", "null"})
+
+
 def _fields(node, reasons):
+    """Keys of a mapping. A duplicated key maps to None: neither value is authoritative."""
     fields = {}
     if _typed(node, "mapping", reasons):
-        duplicates = set()
         for key_node, value in node.value:
             key = _scalar(key_node, reasons)
             if key is None:
@@ -103,13 +242,15 @@ def _fields(node, reasons):
             if key == "<<":
                 reasons.add(_OVERRIDE)
             elif key in fields:
-                duplicates.add(key)
+                fields[key] = None
                 reasons.add(_INVALID)
             else:
                 fields[key] = value
-        for key in duplicates:
-            del fields[key]  # Neither value is authoritative.
     return fields
+
+
+def _merged(node):
+    return any(key.id == "scalar" and key.value == "<<" for key, _ in node.value)
 
 
 def _absolute(path):
@@ -122,8 +263,49 @@ def _socket(path):
     return posixpath.basename(posixpath.normpath(path)) == "docker.sock"
 
 
-def _socket_source(mount, volumes, reasons):
-    """Return the evidence node for a host socket, never a container-only target."""
+def _related(path, roots):
+    """True if path is a root, lies below one, or is an ancestor of one (component-wise)."""
+    above = path.rstrip("/") + "/"
+    return any(path == root or path.startswith(root + "/") or root.startswith(above) for root in roots)
+
+
+def _host_kind(source):
+    """Classify a host path lexically: runtime socket, socket directory, sensitive path or None."""
+    text = source.replace("\\", "/")
+    if text.lower().startswith("//./pipe/"):
+        name = text[9:].lower()
+        return "runtime" if name == "containerd-containerd" or name.startswith("podman-") else None
+    if re.match(r"[a-zA-Z]:/", text):
+        path = posixpath.normpath("/" + text[3:].lower())
+        return "sensitive" if path == "/" or _related(path, _WINDOWS_SENSITIVE) else None
+    path = posixpath.normpath(text)
+    if posixpath.basename(path) in _RUNTIME_SOCKETS:
+        return "runtime"
+    if not path.startswith("/") or path.startswith("//"):
+        return None  # Relative to an unknown project directory, or a UNC share.
+    if path in _RUNTIME_PATHS:
+        return "runtime"
+    if path in _SOCKET_DIRS or _USER_RUN.fullmatch(path):
+        return "socket_dir"
+    return "sensitive" if _related(path, _SENSITIVE) else None
+
+
+def _host_rule(source, read_only):
+    """Rule for a host bind source. read_only None means the mode is unresolved."""
+    if _socket(source):
+        return "002"
+    kind = _host_kind(source)
+    if kind == "runtime":
+        return "006"
+    if kind is None or read_only is None:
+        return None
+    if not read_only:
+        return "005"
+    return "006" if kind == "socket_dir" else None
+
+
+def _mount(mount, volumes, reasons):
+    """Return (rule, evidence node) for a host mount, never for a container-only target."""
     if mount.id == "scalar":
         spec = _scalar(mount, reasons)
         if spec is None:
@@ -137,11 +319,17 @@ def _socket_source(mount, volumes, reasons):
             if not _absolute(source):
                 reasons.add(_INVALID)
             return None
-        if not _absolute(target) or (modes and not set(modes.split(",")) <= _VOLUME_MODES):
+        modes = modes.split(",") if modes else []
+        if not _absolute(target) or not set(modes) <= _VOLUME_MODES:
             reasons.add(_INVALID)
             return None
         if _absolute(source) or source.startswith(("./", "../", "~/")):
-            return mount if _socket(source) else None
+            read_only = False
+            for mode in modes:  # Compose applies ro and rw in order.
+                if mode in {"ro", "rw"}:
+                    read_only = mode == "ro"
+            rule = _host_rule(source, read_only)
+            return (rule, mount) if rule else None
         if _ID.fullmatch(source):
             volumes.add(source)
         else:
@@ -154,12 +342,12 @@ def _socket_source(mount, volumes, reasons):
     if target is not None and not _absolute(target):
         reasons.add(_INVALID)
         return None
-    if "read_only" in fields:
-        _boolean(fields["read_only"], reasons)
+    read_only = _boolean(fields["read_only"], reasons) if "read_only" in fields else False
     required = kind in {"bind", "npipe", "image"}
     source = _scalar(fields.get("source"), reasons) if required or "source" in fields else None
-    if kind in {"bind", "npipe"} and target and source and _socket(source):
-        return fields["source"]
+    if kind in {"bind", "npipe"} and target and source:
+        rule = _host_rule(source, read_only)
+        return (rule, fields["source"]) if rule else None
     if kind == "volume" and source:
         if _ID.fullmatch(source):
             volumes.add(source)
@@ -181,19 +369,283 @@ def _boolean(node, reasons):
     return None
 
 
-def _service(name, node, hits, volumes, reasons):
-    def emit(rule, value, message):
-        hits.append(ComposeHit(f"CRAB-COMPOSE-{rule}", value.start_mark.line + 1, "high", message, resource=name))
+def _device(item, reasons):
+    """True for a device mapping, also when its unresolved value cannot change that verdict."""
+    if item.id == "mapping":
+        fields = _fields(item, reasons)
+        if "source" not in fields or set(fields) - {"source", "target", "permissions"} - {
+                k for k in fields if k.startswith("x-")}:
+            reasons.add(_INVALID)
+            return False
+        values = {key: _raw(fields[key], reasons) for key in ("source", "target", "permissions") if key in fields}
+        if None in values.values():
+            return False
+        literal = {key: value for key, value in values.items() if not _interpolated(value)}
+        if (("source" in literal and not _absolute(literal["source"]))
+                or ("target" in literal and not _absolute(literal["target"]))
+                or ("permissions" in literal and not _DEVICE_MODE.fullmatch(literal["permissions"]))):
+            reasons.add(_INVALID)
+            return False
+        return True
+    value = _raw(item, reasons)
+    if value is None:
+        return False
+    if _interpolated(value) or _CDI.fullmatch(value):
+        return True
+    parts = value.split(":")
+    if len(parts) == 2 and _DEVICE_MODE.fullmatch(parts[1]):
+        parts = [parts[0], parts[0], parts[1]]
+    if (len(parts) > 3 or not all(_absolute(part) for part in parts[:2])
+            or (len(parts) == 3 and not _DEVICE_MODE.fullmatch(parts[2]))):
+        reasons.add(_INVALID)
+        return False
+    return True
+
+
+def _broad_cgroup_rule(item, reasons):
+    value = _scalar(item, reasons)
+    if value is None:
+        return False
+    rule = _CGROUP_RULE.fullmatch(value)
+    if not rule:
+        reasons.add(_INVALID)
+        return False
+    kind, major, minor, access = rule.groups()
+    return kind == "a" or major == "*" or (minor == "*" and bool(set(access) & {"w", "m"}))
+
+
+def _security_option(item, reasons):
+    """(key, value) of a security_opt entry, split like Compose: `=` first, then the legacy `:`."""
+    value = _scalar(item, reasons)
+    if value is None:
+        return None
+    if value == "no-new-privileges":
+        return value, "true"
+    key, separator, option = value.partition("=")
+    if not separator:
+        key, separator, option = value.partition(":")
+    if not separator or not key or not option:
+        reasons.add(_INVALID)
+        return None
+    return key, option
+
+
+def _root_user(node, reasons):
+    """True or False for an explicit user; None when unresolved or invalid. Only the user part decides."""
+    value = _raw(node, reasons)
+    if value is None:
+        return None
+    user, separator, group = value.partition(":")
+    if not user or (separator and (not group or ":" in group)):
+        reasons.add(_INVALID)
+        return None
+    if _interpolated(user):
+        _interpolation(node, reasons)
+        return None
+    return user == "root" or re.fullmatch("0+", user) is not None
+
+
+def _port_range(match):
+    low = int(match.group(1))
+    high = int(match.group(2)) if match.group(2) else low
+    return (low, high) if 1 <= low <= high <= 65535 else None
+
+
+def _ports(text):
+    match = _PORT_RANGE.fullmatch(text)
+    return _port_range(match) if match else None
+
+
+def _intersects(bounds, ranges):
+    return any(bounds[0] <= high and low <= bounds[1] for low, high in ranges)
+
+
+def _address(value, reasons):
+    """'all', 'loopback' or 'specific' for a literal host address; None when invalid."""
+    text = value[1:-1] if value.startswith("[") and value.endswith("]") else value
+    try:
+        address = ipaddress.ip_address(text)
+    except ValueError:
+        reasons.add(_INVALID)
+        return None
+    if address.is_unspecified:
+        return "all"
+    return "loopback" if address.is_loopback else "specific"
+
+
+def _short_port(item, admin, reasons):
+    """(host address class or "default", evidence) when the entry publishes an admin port, else None."""
+    value = _raw(item, reasons)
+    if value is None:
+        return None
+    # Mask whole interpolation expressions so a colon inside a default value cannot shift the fields.
+    masked = _EXPRESSION.sub("\x00", value.replace("$$", "\x01"))
+    parts = masked.split(":")
+    container, slash, protocol = parts[-1].partition("/")
+    host = parts[-2] if len(parts) > 1 else ""
+    address = ":".join(parts[:-2])
+
+    def unresolved(text):
+        return any(c in text for c in "\x00${}")
+
+    if unresolved(parts[-1]):
+        _interpolation(item, reasons)
+        return None
+    bounds = _ports(container)
+    if not bounds or (slash and protocol not in _PROTOCOLS):
+        reasons.add(_INVALID)
+        return None
+    if not _intersects(bounds, admin):
+        return None  # The host part cannot change a literal container port.
+    if unresolved(host) or unresolved(address):
+        _interpolation(item, reasons)
+        return None
+    if host:
+        published = _ports(host)
+        if not published or (bounds[0] != bounds[1] and published[1] - published[0] != bounds[1] - bounds[0]):
+            reasons.add(_INVALID)
+            return None
+    if not address:
+        return "default", item
+    state = _address(address, reasons)
+    return (state, item) if state else None
+
+
+def _long_port(item, admin, reasons):
+    fields = _fields(item, reasons)
+    if "target" not in fields:
+        reasons.add(_INVALID)
+        return None
+    target = _scalar(fields["target"], reasons)
+    if target is None:
+        return None
+    bounds = re.fullmatch(r"[0-9]{1,5}", target) and _ports(target)
+    if not bounds:
+        reasons.add(_INVALID)
+        return None
+    if not _intersects(bounds, admin):
+        return None
+    if "host_ip" not in fields:
+        return "default", fields["target"]
+    host = _scalar(fields["host_ip"], reasons)
+    state = host and _address(host, reasons)
+    return (state, fields["target"]) if state else None
+
+
+def _mapping(node):
+    return node is not None and node.id == "mapping" and node.tag == _TAG + "map" and not _merged(node)
+
+
+def _default_binding(fields, document, reasons):
+    """Address class for ports published without a host address, from the in-file networks of the service."""
+    if "network_mode" in fields:
+        return "all"  # Not attached to Compose networks: the engine default applies.
+    names = ["default"]
+    if "networks" in fields:
+        node = fields["networks"]
+        if node is not None and node.id == "sequence":
+            names = [_scalar(item, reasons) for item in node.value] if _typed(node, "sequence", reasons) else [None]
+        elif _mapping(node):
+            names = list(_fields(node, reasons))
+        else:
+            _fields(node, reasons)
+            return None
+        if not names:
+            reasons.add(_INVALID)
+        if not names or None in names:
+            return None
+    declarations = _fields(document["networks"], reasons) if "networks" in document else {}
+    states = set()
+    for name in names:
+        if name not in declarations or _null(declarations[name]):
+            states.add("all")
+            continue
+        if declarations[name] is None:
+            states.add(None)  # A duplicated declaration, already recorded as invalid.
+            continue
+        options = _fields(declarations[name], reasons).get("driver_opts")
+        binding = _fields(options, reasons).get("com.docker.network.bridge.host_binding_ipv4") if options else None
+        if binding is None:
+            states.add("all")
+            continue
+        address = _scalar(binding, reasons)
+        states.add(_address(address, reasons) if address else None)
+    if None in states:
+        return None  # The unresolved or invalid binding is already recorded.
+    if len(states) > 1:
+        reasons.add(_BINDING)  # The engine picks one network's binding; the file does not say which.
+        return None
+    return states.pop()
+
+
+def _amount(node, kind, reasons):
+    """A resource value; zero or negative means unlimited. None when unresolved or invalid."""
+    value = _scalar(node, reasons)
+    if value is None:
+        return None
+    if kind == "memory":
+        match = _MEMORY.fullmatch(value)
+        if match:
+            return float(match.group(1)) * _UNITS[match.group(2).lower()]
+    elif (_CPUS if kind == "cpus" else _QUOTA).fullmatch(value):
+        return float(value)
+    reasons.add(_INVALID)
+    return None
+
+
+def _limit(fields, keys, deploy, kind, reasons):
+    """(state, evidence): 'limited', 'unlimited' (evidence: first value), 'absent' or 'unknown'."""
+    values = [(fields[key], _amount(fields[key], parser, reasons)) for key, parser in keys if key in fields]
+    paired = values[0][1] if values and keys[0][0] in fields else None
+    if deploy is not False:
+        values.append((deploy, _amount(deploy, kind, reasons)))
+    if not values:
+        return "absent", None
+    if any(amount is None for _, amount in values):
+        return "unknown", None
+    if deploy is not False and paired and paired > 0 and values[-1][1] > 0 and paired != values[-1][1]:
+        reasons.add(_INVALID)  # Compose rejects distinct service and deploy limits.
+        return "unknown", None
+    if any(amount > 0 for _, amount in values):
+        return "limited", None
+    return "unlimited", values[0][0]
+
+
+def _deploy_limits(fields, reasons):
+    """deploy.resources.limits fields; {} when not declared, None when unresolved."""
+    node = fields
+    for key in ("deploy", "resources", "limits"):
+        if key not in node:
+            return {}
+        child = node[key]
+        if not _mapping(child):
+            _fields(child, reasons)  # Records why the path is unresolved.
+            return None
+        node = _fields(child, reasons)
+    return node
+
+
+def _service(name, key_line, node, context, hits, volumes, reasons):
+    settings, document, inherits = context
+
+    def emit(rule, evidence, message):
+        line = evidence if isinstance(evidence, int) else evidence.start_mark.line + 1
+        hits.append(ComposeHit(f"CRAB-COMPOSE-{rule}", line, _SEVERITY[rule], message, resource=name))
 
     fields = _fields(node, reasons)
     if fields.keys() & {"extends", "volumes_from"}:
         reasons.add(_OVERRIDE)
+    # Absence is evidence only for a literal service mapping that inherits nothing.
+    complete = not inherits and _mapping(node) and "extends" not in fields
+    host_network = False
+    no_new_privileges = set()
     for key, value in fields.items():
         if key == "privileged" and _boolean(value, reasons):
             emit("001", value, "Disable privileged mode and grant only the permissions the service needs.")
         elif key in _NAMESPACES:
             mode = _scalar(value, reasons)
             if mode == "host":
+                host_network = host_network or key == "network_mode"
                 emit("003", value, f"Use an isolated namespace instead of host {key}.")
             elif mode is not None and mode not in _NAMESPACES[key]:
                 if key in {"network_mode", "ipc", "pid"} and re.fullmatch(r"(?:service|container):[a-zA-Z0-9_.-]+", mode):
@@ -204,9 +656,17 @@ def _service(name, node, hits, volumes, reasons):
                 reasons.add(_INVALID)
         elif key == "volumes" and _typed(value, "sequence", reasons):
             for mount in value.value:
-                source = _socket_source(mount, volumes, reasons)
-                if source is not None:
-                    emit("002", source, "Remove the host Docker socket mount; read-only access still exposes the daemon API.")
+                found = _mount(mount, volumes, reasons)
+                if found and found[0] == "002":
+                    emit("002", found[1], "Remove the host Docker socket mount; read-only access still exposes the daemon API.")
+                elif found and found[0] == "006":
+                    emit("006", found[1], "Remove the host mount of a container runtime socket or socket directory; "
+                                          "read-only access can still expose the runtime API.")
+                elif found:
+                    emit("005", found[1], "Mount the sensitive host path read-only or remove it; "
+                                          "a writable mount lets the service modify the host.")
+        elif key == "use_api_socket" and _boolean(value, reasons):
+            emit("002", value, "Remove use_api_socket; it mounts the Docker API socket into the service.")
         elif key == "cap_add" and _typed(value, "sequence", reasons):
             for item in value.value:
                 cap = _scalar(item, reasons)
@@ -217,6 +677,76 @@ def _service(name, node, hits, volumes, reasons):
                     emit("004", item, "Remove the explicitly added high-risk capability unless required.")
                 elif cap not in _OTHER_CAPS:
                     reasons.add(_INVALID)
+        elif key == "devices" and _typed(value, "sequence", reasons):
+            for item in value.value:
+                if _device(item, reasons):
+                    emit("007", item, "Remove the host device mapping unless the service requires that device.")
+        elif key == "device_cgroup_rules" and _typed(value, "sequence", reasons):
+            for item in value.value:
+                if _broad_cgroup_rule(item, reasons):
+                    emit("008", item, "Narrow the device cgroup rule to the device type, major and minor number "
+                                      "the service needs.")
+        elif key == "security_opt":
+            if not _typed(value, "sequence", reasons):
+                no_new_privileges.add("unknown")
+                continue
+            for item in value.value:
+                option = _security_option(item, reasons)
+                if option is None:
+                    no_new_privileges.add("unknown")
+                elif option in _DISABLED:
+                    emit("009", item, f"Keep the default {_DISABLED[option]} confinement instead of disabling it.")
+                elif option[0] == "no-new-privileges":
+                    enabled = _BOOLEANS.get(option[1].lower())
+                    if enabled is None:
+                        reasons.add(_INVALID)
+                        no_new_privileges.add("unknown")
+                    elif enabled:
+                        no_new_privileges.add("enabled")
+                    else:
+                        no_new_privileges.add("disabled")
+                        if "no-new-privileges" in settings.hardening:
+                            emit("012", item, "Set no-new-privileges:true so service processes cannot gain privileges.")
+        elif key == "user" and _root_user(value, reasons):
+            emit("010", value, "Run the service as a non-root user.")
+
+    if settings.admin_ports and not host_network and "ports" in fields and _typed(fields["ports"], "sequence", reasons):
+        binding = None
+        for item in fields["ports"].value:
+            exposed = (_long_port if item.id == "mapping" else _short_port)(item, settings.admin_ports, reasons)
+            if not exposed:
+                continue
+            state, evidence = exposed
+            if state == "default":
+                binding = binding or [_default_binding(fields, document, reasons)]
+                state = binding[0]
+            if state == "all":
+                emit("011", evidence, "Publish the administrative port on a loopback or specific host address, "
+                                      "or keep it container-only with expose.")
+
+    hardening = settings.hardening
+    if "no-new-privileges" in hardening and complete and not no_new_privileges:
+        emit("012", key_line, "Set no-new-privileges:true so service processes cannot gain privileges.")
+    if "read-only" in hardening:
+        if "read_only" in fields:
+            if _boolean(fields["read_only"], reasons) is False:
+                emit("013", fields["read_only"], "Set read_only: true and mount only the paths the service writes.")
+        elif complete:
+            emit("013", key_line, "Set read_only: true and mount only the paths the service writes.")
+    if hardening & {"memory-limit", "cpu-limit"}:
+        limits = _deploy_limits(fields, reasons)
+        for check, rule, keys, kind, message in (
+                ("memory-limit", "014", (("mem_limit", "memory"),), "memory",
+                 "Set a memory limit with mem_limit or deploy.resources.limits.memory."),
+                ("cpu-limit", "015", (("cpus", "cpus"), ("cpu_quota", "quota")), "cpus",
+                 "Set a CPU limit with cpus or deploy.resources.limits.cpus.")):
+            if check not in hardening or limits is None:
+                continue
+            state, evidence = _limit(fields, keys, limits.get(kind, False), kind, reasons)
+            if state == "unlimited":
+                emit(rule, evidence, message)
+            elif state == "absent" and complete:
+                emit(rule, key_line, message)
 
 
 def _named_volumes(document, referenced, reasons):
@@ -227,8 +757,7 @@ def _named_volumes(document, referenced, reasons):
     for name in referenced:
         node = declarations.get(name)
         # A null declaration requests an ordinary local volume with default options.
-        if (node is not None and node.id == "scalar" and node.tag == _TAG + "str" and node.style is None
-                and node.value.lower() in {"", "~", "null"}):
+        if _null(node):
             continue
         fields = _fields(node, reasons)
         if "name" in fields:
@@ -247,7 +776,7 @@ def _named_volumes(document, referenced, reasons):
                     _scalar(value, reasons)
 
 
-def inspect_compose(source, path):
+def inspect_compose(source, path, settings=None):
     """Inspect one file independently. Return explicit service evidence and stable coverage reasons."""
     try:
         import yaml
@@ -262,12 +791,17 @@ def inspect_compose(source, path):
 
     hits, volumes, reasons = [], set(), set()
     document = _fields(root, reasons)
-    if "override" in Path(path).name.lower().split(".")[1:-1] or "include" in document:
+    override = "override" in Path(path).name.lower().split(".")[1:-1]
+    if override or "include" in document:
         reasons.add(_OVERRIDE)
-    services = _fields(document.get("services"), reasons)
-    for name, service in services.items():
+    services = document.get("services")
+    context = (settings or ComposeSettings(), document, override)
+    lines = {}
+    if services is not None and services.id == "mapping":
+        lines = {key.value: key.start_mark.line + 1 for key, _ in services.value if key.id == "scalar"}
+    for name, service in _fields(services, reasons).items():
         if len(name) <= 128 and _ID.fullmatch(name):
-            _service(name, service, hits, volumes, reasons)
+            _service(name, lines[name], service, context, hits, volumes, reasons)
         else:
             reasons.add(_INVALID)
     _named_volumes(document, volumes, reasons)

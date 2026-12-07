@@ -10,7 +10,8 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 from . import engines, reports
-from .compose import inspect_compose, is_compose
+from .compose import (DEFAULT_ADMIN_PORTS, ComposeSettings, inspect_compose, is_compose, parse_admin_ports,
+                      parse_hardening)
 from .evidence import LEVELS, token
 from .image_config import inspect_image
 from .jinja import inspect_jinja
@@ -53,6 +54,7 @@ class ScanOptions:
     engine_timeout: int = 900
     mojo_grammar: Path | None = None
     image_archive: Path | None = None
+    compose: ComposeSettings = field(default_factory=ComposeSettings)
 
 
 @dataclass
@@ -76,11 +78,12 @@ def _record(scope, findings, reasons, targets=1):
     scope["status"] = "partial" if scope["reasons"] else "complete"
 
 
-def scan(root, *, grammar=None):
+def scan(root, *, grammar=None, compose=None):
     """Run the trusted built-in rules. Target files are read as text and never executed."""
     findings = []
     errors = []
     scanned = 0
+    compose = compose or ComposeSettings()
     coverage = {"dockerfile": _scope(), "compose": _scope()}
 
     def check_mojo(source):
@@ -123,7 +126,7 @@ def scan(root, *, grammar=None):
                     source = raw.decode("utf-8-sig")
                     if scope:
                         hits, reasons = (inspect_dockerfile(source) if scope == "dockerfile"
-                                         else inspect_compose(source, path))
+                                         else inspect_compose(source, path, compose))
                         _record(coverage[scope], len(hits), reasons)
                         errors.extend({"path": rel, "reason": reason} for reason in reasons)
                     else:
@@ -137,6 +140,9 @@ def scan(root, *, grammar=None):
                         _record(coverage[scope], 0, [type(exc).__name__])
     findings.sort(key=lambda f: (f["path"], f["line"], f["rule"]))
     coverage["image-config"] = _scope("no_image_archive")
+    settings = compose.recorded()
+    if settings:
+        coverage["compose"]["settings"] = settings
     return {"files_scanned": scanned, "findings": findings, "container_coverage": coverage,
             "errors": sorted(errors, key=lambda e: (e["path"], e["reason"]))}
 
@@ -196,6 +202,20 @@ def identifier(value):
         raise argparse.ArgumentTypeError("invalid identifier") from None
 
 
+def compose_hardening(value):
+    try:
+        return parse_hardening(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(str(exc)) from None
+
+
+def compose_admin_ports(value):
+    try:
+        return parse_admin_ports(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(str(exc)) from None
+
+
 def add_output_arguments(parser):
     parser.add_argument("--output", type=Path, action="append", default=[], metavar="FILE",
                         help="write a report file; the format follows the file name (repeatable)")
@@ -225,6 +245,12 @@ def add_scan_arguments(parser):
                         help="run the trivy-image engine against an image reference")
     parser.add_argument("--image-archive", type=Path, metavar="FILE",
                         help="inspect the runtime user of a local OCI image tar, without running or pulling it")
+    parser.add_argument("--compose-hardening", type=compose_hardening, default=frozenset(), metavar="CHECKS",
+                        help="also check Compose services for missing hardening: all or a comma list of "
+                             "no-new-privileges, read-only, memory-limit, cpu-limit (default: off)")
+    parser.add_argument("--compose-admin-ports", type=compose_admin_ports, default=DEFAULT_ADMIN_PORTS, metavar="PORTS",
+                        help="container ports that must not be published on all interfaces: comma list of "
+                             "ports and LOW-HIGH ranges replacing the built-in list, or none")
     inventory = parser.add_mutually_exclusive_group()
     inventory.add_argument("--inventory", type=Path, metavar="FILE", help="link an existing CycloneDX JSON SBOM")
     inventory.add_argument("--sbom", action="store_true", help="generate CycloneDX with Syft and link it")
@@ -300,13 +326,14 @@ def options_from_args(args):
         inventory=args.inventory, sbom_formats=_sbom_formats(args), policy=args.policy,
         exceptions=args.exceptions, fail_on=args.fail_on, new_since=args.new_since, epss=args.epss,
         kev=args.kev, offline=args.offline, cache_dir=args.cache_dir, engine_paths=paths,
-        engine_timeout=args.engine_timeout, mojo_grammar=grammar)
+        engine_timeout=args.engine_timeout, mojo_grammar=grammar,
+        compose=ComposeSettings(args.compose_hardening, args.compose_admin_ports))
 
 
 def execute(options):
     """Run built-in checks, engines and imports for one snapshot and evaluate the policy."""
     root = options.directory
-    local = scan(root, grammar=options.mojo_grammar)
+    local = scan(root, grammar=options.mojo_grammar, compose=options.compose)
     scope = local["container_coverage"]["image-config"]
     if options.image_archive is not None:
         digest, root_user, reason = inspect_image(options.image_archive)
