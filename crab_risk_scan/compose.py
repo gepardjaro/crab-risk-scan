@@ -38,9 +38,11 @@ _VOLUME_MODES = frozenset("ro rw z Z cached delegated consistent private rprivat
 _SENSITIVE = ("/etc", "/root", "/boot", "/proc", "/sys", "/dev", "/usr", "/bin", "/sbin", "/lib", "/lib32", "/lib64",
               "/libx32", "/var/lib/docker", "/var/lib/containerd", "/var/lib/kubelet")
 _WINDOWS_SENSITIVE = ("/windows", "/programdata/docker")
-# Directories that usually hold container runtime sockets, and the host root above them.
+# Directories that usually hold container runtime sockets, and the host root above them. The LXD
+# entries are the directories of the sockets in _RUNTIME_PATHS and their LXD-only snap parents.
 _SOCKET_DIRS = frozenset(("/", "/run", "/var/run", "/run/containerd", "/var/run/containerd", "/run/crio", "/var/run/crio",
-                          "/run/podman", "/var/run/podman", "/run/user", "/var/run/user"))
+                          "/run/podman", "/var/run/podman", "/run/user", "/var/run/user", "/var/lib/lxd",
+                          "/var/snap/lxd", "/var/snap/lxd/common", "/var/snap/lxd/common/lxd"))
 _USER_RUN = re.compile(r"/(?:var/)?run/user/[0-9]{1,10}(?:/podman)?")
 _RUNTIME_SOCKETS = frozenset("containerd.sock containerd.sock.ttrpc crio.sock podman.sock dockershim.sock "
                              "cri-dockerd.sock buildkitd.sock balena-engine.sock".split())

@@ -121,6 +121,13 @@ configuration. Historical reports remain readable. Update strict report validato
 server before uploading reports from the new scanner. Install the `compose` extra on standalone scanners
 that evaluate Compose YAML; the scanner image includes it.
 
+Scans now include an optional schema-3 `parser_coverage` field for the SQL, Mojo and Jinja checks. A missing
+optional parser no longer adds one error per file: it is recorded as `skipped` and exits 2 only with `--engines all`.
+Pipelines that relied on exit 2 for a default install without the `pinch` or `templates` extras should use
+`--engines all` or install the extras. Update strict report validators and the receiving CRAB server first.
+Checkov resource names outside the supported character set are now normalized instead of rejecting the report;
+resources that were already valid keep their fingerprints.
+
 Checkov imports can now carry per-framework coverage. A comparison needs a completed head evaluation for the missing finding's framework to call it fixed; older reports still load, but an older head cannot provide that evidence. Upgrade schema-validating consumers (including the CRAB server) before uploading reports from newer scanners.
 
 A `--new-since` baseline now needs the same repository URL and target as the scan. `ci` fills the URL on GitHub Actions, GitLab CI, Azure Pipelines and Jenkins; with `scan`, or `ci` elsewhere, pass the same `--repository` when producing the baseline and the scan. Otherwise every finding is new and missing ones are `unverified`, so a new-only gate fails on existing findings. Saved reports keep the `new` flags of their original comparison: `gate` without `--new-since` does not check identity again, so re-run `gate --new-since BASE` for reports compared before the upgrade. Server comparisons count a finding as unchanged only between scans with the same target and repository.

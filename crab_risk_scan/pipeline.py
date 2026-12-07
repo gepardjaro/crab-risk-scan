@@ -1,5 +1,6 @@
 """One scan pipeline shared by the CLI, the CI runner and the workers."""
 import argparse
+import importlib.util
 import os
 import stat
 import sys
@@ -28,6 +29,10 @@ IMPORT_PRODUCERS = ("bandit", "opengrep", "gitleaks", "checkov", "shellcheck", "
 DIRECTORY_OUTPUTS = ("report.json", "report.sarif", "report.md", "report.html", "report.csv")
 SBOM_OUTPUT = "sbom.cdx.json"
 TEMPLATES = ("technical", "executive")
+# Built-in checks that need an optional parser: family -> (modules, suffixes).
+PARSERS = {"sql": (("sqlfluff",), (".sql",)), "mojo": (("tree_sitter",), (".mojo", ".🔥")),
+           "jinja": (("jinja2",), (".j2", ".jinja", ".jinja2"))}
+FAMILIES = {suffix: family for family, (_, suffixes) in PARSERS.items() for suffix in suffixes}
 
 
 @dataclass
@@ -78,13 +83,29 @@ def _record(scope, findings, reasons, targets=1):
     scope["status"] = "partial" if scope["reasons"] else "complete"
 
 
-def scan(root, *, grammar=None, compose=None):
-    """Run the trusted built-in rules. Target files are read as text and never executed."""
+def missing_parser(family, grammar=None):
+    """Why an optional parser family cannot run here, or None. Probes without importing."""
+    modules, _ = PARSERS[family]
+    if any(importlib.util.find_spec(module) is None for module in modules):
+        return "parser_not_installed"
+    if family == "mojo" and grammar is None:
+        return "grammar_not_configured"
+    return None
+
+
+def scan(root, *, grammar=None, strict=False, compose=None):
+    """Run the trusted built-in rules. Target files are read as text and never executed.
+
+    A missing optional parser skips its files and is recorded in `parser_coverage`. With
+    `strict` (`--engines all`) it is also one error per parser family, which fails the scan."""
     findings = []
     errors = []
     scanned = 0
     compose = compose or ComposeSettings()
     coverage = {"dockerfile": _scope(), "compose": _scope()}
+    parsers = {family: _scope() for family in PARSERS}
+    missing = {family: missing_parser(family, grammar) for family in PARSERS}
+    skipped = dict.fromkeys(PARSERS, 0)
 
     def check_mojo(source):
         return mojo(source, grammar)
@@ -95,12 +116,12 @@ def scan(root, *, grammar=None, compose=None):
 
     def walk_error(exc):
         errors.append({"path": Path(exc.filename).relative_to(root).as_posix(), "reason": "walk_error"})
-        for scope in coverage.values():
+        for scope in (*coverage.values(), *parsers.values()):
             _record(scope, 0, ["walk_error"], targets=0)
 
     if root.is_symlink() or not root.is_dir():
         errors.append({"path": ".", "reason": "expected_directory"})
-        for scope in coverage.values():
+        for scope in (*coverage.values(), *parsers.values()):
             _record(scope, 0, ["expected_directory"], targets=0)
     else:
         for folder, dirs, files in os.walk(root, onerror=walk_error):
@@ -108,13 +129,18 @@ def scan(root, *, grammar=None, compose=None):
             for name in sorted(files):
                 path = Path(folder) / name
                 scope = "dockerfile" if is_dockerfile(path) else "compose" if is_compose(path) else None
+                family = None
                 if scope is None:
                     check = python_tls if path.suffix == ".py" else text_checks.get(path.suffix.lower())
                     if check is None:
                         continue
+                    family = FAMILIES.get(path.suffix.lower())
                 rel = path.relative_to(root).as_posix()
                 try:
                     if not stat.S_ISREG(path.lstat().st_mode):
+                        continue
+                    if family and missing[family]:
+                        skipped[family] += 1
                         continue
                     with path.open("rb") as stream:
                         raw = stream.read(LIMIT + 1)
@@ -122,6 +148,8 @@ def scan(root, *, grammar=None, compose=None):
                         errors.append({"path": rel, "reason": "size_limit"})
                         if scope:
                             _record(coverage[scope], 0, ["size_limit"])
+                        if family:
+                            _record(parsers[family], 0, ["size_limit"])
                         continue
                     source = raw.decode("utf-8-sig")
                     if scope:
@@ -131,6 +159,8 @@ def scan(root, *, grammar=None, compose=None):
                         errors.extend({"path": rel, "reason": reason} for reason in reasons)
                     else:
                         hits = list(check(source))
+                        if family:
+                            _record(parsers[family], len(hits), [])
                     for hit in hits:
                         findings.append(dict(path=rel, **{k: v for k, v in asdict(hit).items() if v is not None}))
                     scanned += 1
@@ -138,13 +168,23 @@ def scan(root, *, grammar=None, compose=None):
                     errors.append({"path": rel, "reason": type(exc).__name__})
                     if scope:
                         _record(coverage[scope], 0, [type(exc).__name__])
+                    if family:
+                        _record(parsers[family], 0, [type(exc).__name__])
+    for family, count in skipped.items():
+        if count:
+            # Recorded like an engine that `auto` skips: no findings, never a clean result.
+            reasons = set(parsers[family]["reasons"]) - {"not_applicable"}
+            parsers[family]["reasons"] = sorted(reasons | {missing[family]})
+            if strict:
+                errors.append({"producer": "crab", "reason": f"{family}_{missing[family]}"})
     findings.sort(key=lambda f: (f["path"], f["line"], f["rule"]))
     coverage["image-config"] = _scope("no_image_archive")
     settings = compose.recorded()
     if settings:
         coverage["compose"]["settings"] = settings
     return {"files_scanned": scanned, "findings": findings, "container_coverage": coverage,
-            "errors": sorted(errors, key=lambda e: (e["path"], e["reason"]))}
+            "parser_coverage": parsers,
+            "errors": sorted(errors, key=lambda e: (e.get("path", ""), e["reason"]))}
 
 
 class _Import(argparse.Action):
@@ -333,7 +373,7 @@ def options_from_args(args):
 def execute(options):
     """Run built-in checks, engines and imports for one snapshot and evaluate the policy."""
     root = options.directory
-    local = scan(root, grammar=options.mojo_grammar, compose=options.compose)
+    local = scan(root, grammar=options.mojo_grammar, strict=options.engines == "all", compose=options.compose)
     scope = local["container_coverage"]["image-config"]
     if options.image_archive is not None:
         digest, root_user, reason = inspect_image(options.image_archive)

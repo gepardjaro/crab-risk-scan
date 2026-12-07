@@ -246,7 +246,10 @@ def comparable_scopes(base, head):
         return set()
     blocked = {e.get("producer", "crab") for e in head["errors"]}
     covered = set()
-    if base.get("tool") == head.get("tool") and "crab" not in blocked:
+    # A built-in family skipped for a missing parser has no evidence that its findings were fixed.
+    unevaluated = any(scope["status"] == "skipped" and scope["reasons"] != ["not_applicable"]
+                      for scope in head.get("parser_coverage", {}).values())
+    if base.get("tool") == head.get("tool") and "crab" not in blocked and not unevaluated:
         covered.add(("crab", None))
     for producer in {entry["producer"] for entry in head["imports"]} - blocked:
         old = [e for e in base.get("imports", []) if e["producer"] == producer]
