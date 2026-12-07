@@ -33,6 +33,8 @@ TEMPLATES = ("technical", "executive")
 PARSERS = {"sql": (("sqlfluff",), (".sql",)), "mojo": (("tree_sitter",), (".mojo", ".🔥")),
            "jinja": (("jinja2",), (".j2", ".jinja", ".jinja2"))}
 FAMILIES = {suffix: family for family, (_, suffixes) in PARSERS.items() for suffix in suffixes}
+# The `compose` extra; without it Compose files are skipped like a missing parser family.
+COMPOSE_PARSER = ("yaml",)
 
 
 @dataclass
@@ -83,10 +85,14 @@ def _record(scope, findings, reasons, targets=1):
     scope["status"] = "partial" if scope["reasons"] else "complete"
 
 
+def _not_installed(modules):
+    return any(importlib.util.find_spec(module) is None for module in modules)
+
+
 def missing_parser(family, grammar=None):
     """Why an optional parser family cannot run here, or None. Probes without importing."""
     modules, _ = PARSERS[family]
-    if any(importlib.util.find_spec(module) is None for module in modules):
+    if _not_installed(modules):
         return "parser_not_installed"
     if family == "mojo" and grammar is None:
         return "grammar_not_configured"
@@ -96,8 +102,9 @@ def missing_parser(family, grammar=None):
 def scan(root, *, grammar=None, compose=None, strict=False):
     """Run the trusted built-in rules. Target files are read as text and never executed.
 
-    A missing optional parser skips its files and is recorded in `parser_coverage`. With
-    `strict` (`--engines all`) it is also one error per parser family, which fails the scan."""
+    A missing optional parser skips its files and is recorded in `parser_coverage` (or, for
+    Compose, in `container_coverage`). With `strict` (`--engines all`) it is also one error per
+    parser family, which fails the scan."""
     findings = []
     errors = []
     scanned = 0
@@ -106,6 +113,8 @@ def scan(root, *, grammar=None, compose=None, strict=False):
     parsers = {family: _scope() for family in PARSERS}
     missing = {family: missing_parser(family, grammar) for family in PARSERS}
     skipped = dict.fromkeys(PARSERS, 0)
+    compose_missing = "parser_not_installed" if _not_installed(COMPOSE_PARSER) else None
+    compose_skipped = 0
 
     def check_mojo(source):
         return mojo(source, grammar)
@@ -138,6 +147,10 @@ def scan(root, *, grammar=None, compose=None, strict=False):
                 if family and missing[family]:
                     if path.is_file() and not path.is_symlink():
                         skipped[family] += 1
+                    continue
+                if scope == "compose" and compose_missing:
+                    if path.is_file() and not path.is_symlink():
+                        compose_skipped += 1
                     continue
                 rel = path.relative_to(root).as_posix()
                 try:
@@ -178,6 +191,11 @@ def scan(root, *, grammar=None, compose=None, strict=False):
             parsers[family]["reasons"] = sorted(reasons | {missing[family]})
             if strict:
                 errors.append({"producer": "crab", "reason": f"{family}_{missing[family]}"})
+    if compose_skipped:
+        reasons = set(coverage["compose"]["reasons"]) - {"not_applicable"}
+        coverage["compose"]["reasons"] = sorted(reasons | {compose_missing})
+        if strict:
+            errors.append({"producer": "crab", "reason": f"compose_{compose_missing}"})
     findings.sort(key=lambda f: (f["path"], f["line"], f["rule"]))
     coverage["image-config"] = _scope("no_image_archive")
     settings = compose.recorded()

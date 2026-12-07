@@ -99,9 +99,9 @@ class ScanTests(unittest.TestCase):
         self.assertEqual(len(report["findings"]), 1)
         self.assertEqual(report["errors"], [{"path": "bad.py", "reason": "UnicodeDecodeError"}])
 
-    def run_without_parsers(self, status, *extra):
+    def run_without_parsers(self, status, *extra, modules=("sqlfluff", "tree_sitter", "jinja2")):
         # Simulate a default install: optional parser modules cannot be found or imported.
-        code = ("import sys; sys.modules.update(dict.fromkeys(['sqlfluff', 'tree_sitter', 'jinja2'])); "
+        code = (f"import sys; sys.modules.update(dict.fromkeys({list(modules)!r})); "
                 "from crab_risk_scan.__main__ import main; raise SystemExit(main(sys.argv[1:]))")
         result = subprocess.run([sys.executable, "-c", code, "scan", str(self.root), *extra],
                                 capture_output=True, text=True, cwd=ROOT)
@@ -139,6 +139,41 @@ class ScanTests(unittest.TestCase):
         (self.root / "a.sql").write_text("SELECT 1;\n")
         head = self.run_without_parsers(0, "--engines", "none", *repo, "--new-since", str(base_path))
         self.assertFalse(head["comparison"]["fixed"])
+
+    def test_missing_compose_parser_skips_coverage(self):
+        # A default install has no `compose` extra: Compose files are skipped, not one error each.
+        for name in ("compose.yaml", "docker-compose.override.yml"):
+            (self.root / name).write_text("services:\n  app:\n    privileged: true\n")
+        (self.root / "Dockerfile").write_text("FROM base\nUSER root\n")
+        no_yaml = {"modules": ("yaml",)}
+        report = self.run_without_parsers(1, "--engines", "none", **no_yaml)
+        self.assertEqual(report["errors"], [])
+        self.assertEqual(report["files_scanned"], 1)
+        self.assertEqual([f["rule"] for f in report["findings"]], ["CRAB-CTR-001"])
+        compose = report["container_coverage"]["compose"]
+        self.assertEqual((compose["status"], compose["targets"], compose["findings"], compose["reasons"]),
+                         ("skipped", 0, 0, ["parser_not_installed"]))
+        self.assertEqual(report["container_coverage"]["dockerfile"]["status"], "complete")
+        self.assertEqual(report, self.run_without_parsers(1, "--engines", "none", **no_yaml))
+        strict = self.run_without_parsers(2, "--engines", "all", "--engine-path", f"bandit={sys.executable}",
+                                          **no_yaml)
+        self.assertEqual([e for e in strict["errors"] if e.get("producer") == "crab"],
+                         [{"producer": "crab", "reason": "compose_parser_not_installed"}])
+        self.assertFalse([e for e in strict["errors"] if e.get("path", "").endswith((".yaml", ".yml"))])
+
+    def test_skipped_compose_blocks_fixed_comparison(self):
+        repo = ("--repository", "https://example.invalid/repo")
+        (self.root / "compose.yaml").write_text("services:\n  app:\n    privileged: true\n")
+        base = self.run_scan(1, *repo)
+        self.assertEqual([f["rule"] for f in base["findings"]], ["CRAB-COMPOSE-001"])
+        outside = tempfile.TemporaryDirectory()
+        self.addCleanup(outside.cleanup)
+        base_path = Path(outside.name) / "base.json"
+        base_path.write_text(json.dumps(base))
+        head = self.run_without_parsers(0, "--engines", "none", *repo, "--new-since", str(base_path),
+                                        modules=("yaml",))
+        self.assertEqual(head["comparison"]["fixed"], [])
+        self.assertEqual([e["rule"] for e in head["comparison"]["unverified"]], ["CRAB-COMPOSE-001"])
 
     def test_mojo_without_grammar_is_skipped(self):
         (self.root / "a.mojo").write_text("fn main(): pass\n")
