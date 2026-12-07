@@ -5,7 +5,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from crab_risk_scan.adapters import checkov, gitleaks, sarif
+from crab_risk_scan.adapters import checkov, gitleaks, sarif, trivy
 from crab_risk_scan.evidence import assign_fingerprints, purl_key
 from test_reports import cli, validate
 
@@ -197,6 +197,46 @@ class ArchitectureTests(unittest.TestCase):
         self.assertEqual((hit["category"], hit["module"], hit["severity"]), ("secrets", "Sniffer", "high"))
         self.assertNotIn("resource", hit)
         self.assertNotIn(secret_hash, json.dumps(hit))
+
+    def test_checkov_github_actions_workflow_names_and_file_level_checks(self):
+        # Issues #103 and #123: one target-named resource or file-level row must not drop the report.
+        def row(resource, lines, check="CKV_GHA_7"):
+            return {"check_id": check, "file_path": "/.github/workflows/ci.yml",
+                    "repo_file_path": "/.github/workflows/ci.yml", "resource": resource, "file_line_range": lines}
+
+        rows = [row("on(Stale issues and PRs)", [7, 7]), row("on(check)", [0, 1], "CKV2_GHA_1"),
+                row("on(a\tb|c<d>\x1b🔥)", [2, 3]), row("on(" + "x" * 600 + ")", [4, 4]),
+                row("jobs(build).steps[1]", [5, 6])]
+        out = checkov({"check_type": "github_actions", "results": {"failed_checks": rows}}, self.root)
+        self.assertEqual([(f["resource"], f["line"]) for f in out.findings], [
+            ("on(Stale issues and PRs)", 7), ("on(check)", None), ("on(a_b_c_d___)", 2), (("on(" + "x" * 600)[:512], 4),
+            ("jobs(build).steps[1]", 5)])
+        self.assertNotIn("end_line", out.findings[1])
+        for bad in (None, "", 7):
+            with self.subTest(resource=bad), self.assertRaises(ValueError):
+                checkov({"check_type": "github_actions", "results": {"failed_checks": [row(bad, [1, 1])]}}, self.root)
+        for lines in ([-1, 1], [1, 0], [0, -1], [False, 1]):
+            with self.subTest(lines=lines), self.assertRaises(ValueError):
+                checkov({"check_type": "github_actions", "results": {"failed_checks": [row("on(x)", lines)]}},
+                        self.root)
+        report = self.save("checkov.json", {"check_type": "github_actions", "results": {"failed_checks": rows}})
+        doc = self.collect(1, "--checkov", report)
+        self.assertEqual(doc["imports"][0]["status"], "imported")
+        self.assertEqual(len(doc["findings"]), 5)
+
+    def test_trivy_accepts_a_git_working_tree(self):
+        # Issue #102: `trivy fs` on a Git checkout labels the document "repository".
+        doc = {"SchemaVersion": 2, "ArtifactType": "repository", "Results": [
+            {"Class": "lang-pkgs", "Type": "npm", "Target": "package-lock.json", "Vulnerabilities": [
+                {"VulnerabilityID": "CVE-2099-1000", "PkgName": "widget", "InstalledVersion": "1", "Severity": "HIGH"}]}]}
+        hit, = trivy(doc, self.root).findings
+        self.assertEqual((hit["rule"], hit["path"]), ("CVE-2099-1000", "package-lock.json"))
+        fs = trivy(dict(doc, ArtifactType="filesystem"), self.root).findings
+        self.assertEqual(fs[0]["fingerprint"], hit["fingerprint"])
+        for kind, image in (("repository", True), ("container_image", False), ("vm", False)):
+            with self.subTest(kind=kind, image=image), self.assertRaises(ValueError):
+                trivy(dict(doc, ArtifactType=kind), self.root, image=image)
+        self.collect(1, "--trivy", self.save("trivy.json", doc))
 
     def test_checkov_virtual_root_on_windows_and_posix(self):
         rows = [{"check_id": "CKV_AWS_24", "file_path": virtual, "repo_file_path": "/crab-synth/infra/main.tf",

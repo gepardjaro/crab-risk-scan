@@ -28,6 +28,15 @@
         "image-config": {"$ref": "#/$defs/containerScope"}
       }
     },
+    "parser_coverage": {
+      "type": "object", "additionalProperties": false,
+      "required": ["sql", "mojo", "jinja"],
+      "properties": {
+        "sql": {"$ref": "#/$defs/containerScope"},
+        "mojo": {"$ref": "#/$defs/containerScope"},
+        "jinja": {"$ref": "#/$defs/containerScope"}
+      }
+    },
     "imports": {"type": "array", "items": {"$ref": "#/$defs/import"}},
     "findings": {"type": "array", "items": {"$ref": "#/$defs/finding"}},
     "groups": {"type": "array", "items": {"$ref": "#/$defs/group"}},

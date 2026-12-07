@@ -137,8 +137,17 @@ export interface Comparison {
   unverified?: FixedFinding[];
 }
 
+/** A built-in parser family (sql, mojo, jinja) from the report's `parser_coverage`. */
+export interface BuiltinScope {
+  status: string;
+  targets: number;
+  findings: number;
+  reasons: string[];
+}
+
 export interface ScanDetail extends ScanSummary {
   imports: ReportImport[];
+  parser_coverage?: Record<string, BuiltinScope>;
   errors: ReportError[];
   policy: PolicyResult & { passed: boolean; violations: PolicyViolation[] };
   comparison: Comparison | null;

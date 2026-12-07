@@ -210,8 +210,9 @@ def collect(local, *, root, inputs=(), run_manifest=None, revision=None, branch=
               "target": target, "revision": revision, "branch": branch, "repository": repository,
               "files_scanned": local["files_scanned"], "imports": imports, "findings": observations,
               "groups": [], "errors": errors}
-    if "container_coverage" in local:
-        report["container_coverage"] = local["container_coverage"]
+    for key in ("container_coverage", "parser_coverage"):
+        if key in local:
+            report[key] = local[key]
     if inventory is not None:
         try:
             doc = inventory if isinstance(inventory, dict) else load_json(Path(inventory), INVENTORY_LIMIT)
