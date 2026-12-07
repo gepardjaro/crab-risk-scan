@@ -99,6 +99,54 @@ class ScanTests(unittest.TestCase):
         self.assertEqual(len(report["findings"]), 1)
         self.assertEqual(report["errors"], [{"path": "bad.py", "reason": "UnicodeDecodeError"}])
 
+    def run_without_parsers(self, status, *extra):
+        # Simulate a default install: optional parser modules cannot be found or imported.
+        code = ("import sys; sys.modules.update(dict.fromkeys(['sqlfluff', 'tree_sitter', 'jinja2'])); "
+                "from crab_risk_scan.__main__ import main; raise SystemExit(main(sys.argv[1:]))")
+        result = subprocess.run([sys.executable, "-c", code, "scan", str(self.root), *extra],
+                                capture_output=True, text=True, cwd=ROOT)
+        self.assertEqual(result.returncode, status, result.stderr + result.stdout[:2000])
+        report = json.loads(result.stdout)
+        validate(report)
+        return report
+
+    def test_missing_optional_parsers_skip_coverage(self):
+        # Issue #109: a default install records skipped coverage instead of one error per file.
+        for name in ("a.sql", "b.sql", "c.mojo", "d.j2"):
+            (self.root / name).write_text("GRANT SELECT ON TABLE t TO PUBLIC;\n")
+        (self.root / "Dockerfile").write_text("FROM base\nUSER root\n")
+        report = self.run_without_parsers(1, "--engines", "none")
+        self.assertEqual(report["errors"], [])
+        self.assertEqual(report["files_scanned"], 1)
+        self.assertEqual({k: (v["status"], v["reasons"]) for k, v in report["parser_coverage"].items()},
+                         {k: ("skipped", ["parser_not_installed"]) for k in ("sql", "mojo", "jinja")})
+        self.assertEqual(report, self.run_without_parsers(1, "--engines", "none"))
+        strict = self.run_without_parsers(2, "--engines", "all", "--engine-path", f"bandit={sys.executable}")
+        crab = [e for e in strict["errors"] if e.get("producer") == "crab"]
+        self.assertEqual(crab, [{"producer": "crab", "reason": f"{k}_parser_not_installed"}
+                                for k in ("jinja", "mojo", "sql")])
+
+    def test_skipped_parser_blocks_fixed_comparison(self):
+        repo = ("--repository", "https://example.invalid/repo")
+        (self.root / "Dockerfile").write_text("FROM base\nUSER root\n")
+        base = self.run_scan(1, *repo)
+        outside = tempfile.TemporaryDirectory()
+        self.addCleanup(outside.cleanup)
+        base_path = Path(outside.name) / "base.json"
+        base_path.write_text(json.dumps(base))
+        (self.root / "Dockerfile").write_text("FROM base\nUSER app\n")
+        self.assertTrue(self.run_scan(0, *repo, "--new-since", str(base_path))["comparison"]["fixed"])
+        (self.root / "a.sql").write_text("SELECT 1;\n")
+        head = self.run_without_parsers(0, "--engines", "none", *repo, "--new-since", str(base_path))
+        self.assertFalse(head["comparison"]["fixed"])
+
+    def test_mojo_without_grammar_is_skipped(self):
+        (self.root / "a.mojo").write_text("fn main(): pass\n")
+        report = self.run_scan(0)
+        self.assertIn(report["parser_coverage"]["mojo"]["reasons"],
+                      (["grammar_not_configured"], ["parser_not_installed"]))
+        self.assertEqual(report["errors"], [])
+
     def test_missing(self):
         self.root /= "absent"
         self.assertEqual(self.run_scan(2)["errors"][0]["reason"], "expected_directory")
