@@ -451,20 +451,26 @@ def artifact_paths(output_dir, *, sbom=False, extra_formats=(), extra_outputs=()
     return list(dict.fromkeys(paths))
 
 
-def write_artifacts(result, paths, *, template=None, generated_at=None):
+def write_artifacts(result, paths, *, template=None, generated_at=None, untrusted=()):
     """Write each artifact atomically. Returns the written paths and the first failure, if any."""
     from . import reports
 
     written = []
     for path in paths:
         try:
-            path.parent.mkdir(parents=True, exist_ok=True)
             written += reports.write_outputs(result.report, [path], sboms=result.sboms, template=template,
-                                             generated_at=generated_at)
+                                             generated_at=generated_at, untrusted=untrusted)
+        except reports.UnsafeOutputError as exc:
+            return written, f"{path.name}: {_reason(exc)}"
         except (OSError, ValueError, ImportError) as exc:
             reason = str(exc) if type(exc) is ValueError else type(exc).__name__
             return written, f"{path.name}: {reason}"
     return written, None
+
+
+def _reason(exc):
+    """A refusal message on one bounded line: it names paths, never file content."""
+    return " ".join(plain(str(exc)).split())[:300]
 
 
 def finish(result, *, directory, output_dir, platform, extra_formats=(), extra_outputs=(), template=None,
@@ -475,14 +481,17 @@ def finish(result, *, directory, output_dir, platform, extra_formats=(), extra_o
     stdout = sys.stdout if stdout is None else stdout
     stderr = sys.stderr if stderr is None else stderr
     started_at = started_at or _now()
-    output_dir = Path(output_dir)
+    output_dir = Path(os.path.abspath(output_dir))
     report = result.report
     generated_at = _now()
     exit_code = 0 if result.exit_code == 1 and no_fail else result.exit_code
+    # The scanned directory, the CI workspace and the working directory may hold links planted by a checkout.
+    untrusted = tuple(path for path in (directory, platform.workspace) if path)
 
     paths = artifact_paths(output_dir, sbom="cyclonedx-json" in (result.sboms or {}),
                            extra_formats=extra_formats, extra_outputs=extra_outputs)
-    written, artifact_error = write_artifacts(result, paths, template=template, generated_at=generated_at)
+    written, artifact_error = write_artifacts(result, paths, template=template, generated_at=generated_at,
+                                              untrusted=untrusted)
     if artifact_error:
         print(f"error: writing artifacts failed: {plain(artifact_error)}", file=stderr)
         exit_code = 2
@@ -523,10 +532,12 @@ def finish(result, *, directory, output_dir, platform, extra_formats=(), extra_o
         "upload": upload_result,
     }
     try:
-        from .reports import atomic_write
-        output_dir.mkdir(parents=True, exist_ok=True)
-        atomic_write(output_dir / RUN_FILE, (json.dumps(run, indent=2) + "\n").encode("utf-8"))
-        written.append(output_dir / RUN_FILE)
+        from .reports import UnsafeOutputError, atomic_write
+        written.append(atomic_write(output_dir / RUN_FILE, (json.dumps(run, indent=2) + "\n").encode("utf-8"),
+                                    untrusted=untrusted))
+    except UnsafeOutputError as exc:
+        print(f"error: writing {RUN_FILE} failed: {_reason(exc)}", file=stderr)
+        exit_code = 2
     except OSError as exc:
         print(f"error: writing {RUN_FILE} failed: {type(exc).__name__}", file=stderr)
         exit_code = 2
@@ -534,13 +545,13 @@ def finish(result, *, directory, output_dir, platform, extra_formats=(), extra_o
     prefix = path_prefix(directory, platform.workspace)
     if platform.name == "github":
         _publish_github(report, output_dir, written, exit_code, upload_result, annotations, prefix,
-                        environ, stdout, stderr)
+                        environ, stdout, stderr, template=template, generated_at=generated_at)
     elif platform.name == "azure":
         for line in azure_annotations(report, annotations, prefix):
             print(line, file=stdout)
         summary = output_dir / "report.md"
         if summary in written:
-            print(azure_command("task.uploadsummary", str(summary.resolve())), file=stdout)
+            print(azure_command("task.uploadsummary", str(summary)), file=stdout)
     else:
         lines = finding_lines(report, annotations)
         if lines:
@@ -568,14 +579,19 @@ def _output_name(path, output_dir):
 
 
 def _publish_github(report, output_dir, written, exit_code, upload_result, limit, prefix,
-                    environ, stdout, stderr):
+                    environ, stdout, stderr, *, template=None, generated_at=None):
+    from . import reports
+
     for line in github_annotations(report, limit, prefix):
         print(line, file=stdout)
     summary_path = environ.get("GITHUB_STEP_SUMMARY")
-    markdown_path = output_dir / "report.md"
     if summary_path:
         try:
-            markdown = markdown_path.read_text(encoding="utf-8") if markdown_path in written else ""
+            # Rendered again from the report, never read back from the results folder.
+            markdown = ""
+            if output_dir / "report.md" in written:
+                markdown = reports.render(report, "markdown", template=reports.template_for("markdown", template),
+                                          generated_at=generated_at).decode("utf-8")
             append_github_summary(summary_path, markdown or compact_markdown(report, exit_code),
                                   compact_markdown(report, exit_code))
         except OSError as exc:
@@ -583,7 +599,9 @@ def _publish_github(report, output_dir, written, exit_code, upload_result, limit
     output_path = environ.get("GITHUB_OUTPUT")
     if output_path:
         policy = report.get("policy", {})
-        files = {path.name: str(path.resolve()) for path in written if path.parent == output_dir}
+        # Only files written in the checked folder are advertised. A refused folder holds none, so later
+        # steps get no results-dir to publish.
+        files = {path.name: str(path) for path in written if path.parent == output_dir}
         values = {
             "exit-code": exit_code,
             "passed": "true" if policy.get("passed") else "false",
@@ -592,7 +610,7 @@ def _publish_github(report, output_dir, written, exit_code, upload_result, limit
             "findings": len(report.get("findings", [])),
             "errors": len(report.get("errors", [])),
             **severity_counts(report),
-            "results-dir": str(output_dir.resolve()),
+            "results-dir": str(output_dir) if files else "",
             "json": files.get("report.json", ""),
             "sarif": files.get("report.sarif", ""),
             "markdown": files.get("report.md", ""),
@@ -693,7 +711,7 @@ def run_ci(args):
     except (OSError, ValueError) as exc:
         reason = str(exc) if type(exc) is ValueError else type(exc).__name__
         print(f"error: scan failed: {plain(reason)}", file=sys.stderr)
-        _write_failed_run(args.output_dir, platform, started_at, reason)
+        _write_failed_run(args.output_dir, platform, started_at, reason, untrusted=(args.directory, platform.workspace))
         return 2
     token = (args.token or os.environ.get("CRAB_TOKEN") or "").strip() or None
     return finish(result, directory=args.directory, output_dir=args.output_dir, platform=platform,
@@ -703,16 +721,18 @@ def run_ci(args):
                   started_at=started_at)
 
 
-def _write_failed_run(output_dir, platform, started_at, reason):
+def _write_failed_run(output_dir, platform, started_at, reason, *, untrusted=()):
     """Record a scan that produced no report, so CI troubleshooting finds the reason."""
-    from .reports import atomic_write
+    from .reports import UnsafeOutputError, atomic_write
 
     run = {"version": 1, "tool": {"name": "crab-risk-scan", "version": __version__},
            "platform": {key: value for key, value in asdict(platform).items() if key != "workspace"},
            "started_at": started_at, "finished_at": _now(), "outputs": [], "scan_error": reason,
            "exit_code": 2, "upload": None}
     try:
-        Path(output_dir).mkdir(parents=True, exist_ok=True)
-        atomic_write(Path(output_dir) / RUN_FILE, (json.dumps(run, indent=2) + "\n").encode("utf-8"))
+        atomic_write(Path(output_dir) / RUN_FILE, (json.dumps(run, indent=2) + "\n").encode("utf-8"),
+                     untrusted=tuple(path for path in untrusted if path))
+    except UnsafeOutputError as exc:
+        print(f"error: writing {RUN_FILE} failed: {_reason(exc)}", file=sys.stderr)
     except OSError as exc:
         print(f"error: writing {RUN_FILE} failed: {type(exc).__name__}", file=sys.stderr)

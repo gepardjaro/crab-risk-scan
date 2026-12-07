@@ -125,6 +125,22 @@ The region is line 1. A `logicalLocations` entry names the package and its purl,
 | CSV | Text cells that start with `=`, `+`, `-`, `@`, tab or carriage return get a leading apostrophe, so spreadsheets do not evaluate them as formulas. Numbers are written as numbers. |
 | DOCX | XML-illegal control characters are replaced. python-docx is imported only when a DOCX is rendered. |
 
+## Output files and directories
+
+`scan`, `report`, `ci` and `sbom --output` write each file atomically: to an owner-only temporary file in the same directory, then by rename. A failure before the rename leaves the previous file intact and removes the temporary file. A hard process kill can leave a `.crab-*.tmp` file; delete it.
+
+A checkout can ship a link such as `crab-results -> ~/.ssh`. CRAB therefore treats these directories as untrusted: the scanned directory, the CI workspace (`ci`), and the working directory, unless it is the filesystem root or your home directory. Below an untrusted directory, no component of an output path may be a symbolic link, junction or other reparse point, and every component must be a directory. Above them, links belong to your environment and are followed. On macOS, for example, `/var` is a link to `/private/var`. On POSIX, a link owned by a user other than you or root is refused there too. CRAB normalizes `..` before checking, so `a/link/../report.json` writes `a/report.json`. An existing destination must be a regular file. A link, directory, FIFO or device is refused. A refusal fails the command with exit 2 and a message that names the path. Choose a trusted destination outside the checkout, such as a temporary directory of the CI job, rather than the target of a link that the checkout provides.
+
+| | POSIX | Windows |
+|---|---|---|
+| New directories | Mode 0700; existing directories keep their mode | Created with mode 0700. Python 3.13 (also 3.12.4 and 3.11.10) restricts access to the owner. Older versions and existing directories inherit the parent's ACL. |
+| New and replaced files | Mode 0600 | Inherit the directory's ACL |
+| Refused links | Symbolic links | Symbolic links, junctions and other reparse points |
+| Paths refused without file system access | `//host/share` | UNC and device paths (`\\host\share`, `\\?\`, `\\.\`), alternate data streams and device names such as `NUL` or `COM1` |
+| Concurrent changes | Every step after the check is relative to an open directory descriptor, so renaming a checked directory cannot redirect the write. | No directory descriptors: CRAB checks the directory's identity again before the rename. Write to a directory that only your account can change. |
+
+`admin create-token --output-file` applies the same checks to the token's directory, creates the file exclusively and removes it if writing or saving the token fails.
+
 ## Code Quality and VEX
 
 Code Quality contains open findings with a checkout path. Severity: critical `blocker`, high `critical`, medium and unknown `major`, low `minor`, info `info`. The fingerprint is the CRAB fingerprint, and the line is 1 when unknown.

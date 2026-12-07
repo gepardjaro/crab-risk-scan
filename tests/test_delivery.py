@@ -156,7 +156,7 @@ class ActionShellTests(unittest.TestCase):
         if not self.bash:
             self.skipTest("POSIX bash not available")
 
-    def run_action(self, extra_env=None):
+    def run_action(self, extra_env=None, prepare=None):
         script = block_after(read(TEMPLATES[1]), r"^      run: \|$", 8)
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
@@ -177,6 +177,8 @@ class ActionShellTests(unittest.TestCase):
                        INPUT_NO_FAIL="false", INPUT_UPDATE_DB="false", INPUT_IMAGE="ghcr.io/jarhu/crab-risk-scan",
                        INPUT_IMAGE_TAG=__version__)
             env.update(extra_env or {})
+            if prepare:
+                prepare(tmp_path)
             result = subprocess.run([self.bash, "-c", script], env=env, capture_output=True, text=True, timeout=60)
             calls = log.read_text().split("--end--\n")[:-1] if log.exists() else []
             return result, [call.splitlines() for call in calls], shell_path(workspace), shell_path(runner_temp)
@@ -191,7 +193,9 @@ class ActionShellTests(unittest.TestCase):
         self.assertNotIn(f"{workspace}:{workspace}", mounts)
         self.assertNotIn(f"{runner_temp}:{runner_temp}", mounts)
         writable = {mount for mount in mounts if not mount.endswith(":ro")}
-        self.assertEqual(writable, {f"{runner_temp}/crab-results:{runner_temp}/crab-results",
+        out = args[args.index("--output-dir") + 1]
+        self.assertRegex(out, rf"^{re.escape(runner_temp)}/crab-results\.\w{{8}}$")
+        self.assertEqual(writable, {f"{out}:{out}",
                                     f"{runner_temp}/crab-cache:{runner_temp}/crab-cache",
                                     f"{runner_temp}/output:{runner_temp}/output",
                                     f"{runner_temp}/summary:{runner_temp}/summary"})
@@ -209,6 +213,34 @@ class ActionShellTests(unittest.TestCase):
             result, calls, _, _ = self.run_action({"INPUT_IMAGE_TAG": bad})
             self.assertEqual(result.returncode, 2, bad)
             self.assertEqual(calls, [], bad)
+
+    def test_results_folder_option_cannot_be_overridden_by_extra_args(self):
+        result, calls, _, runner_temp = self.run_action({"INPUT_ARGS": "--output-dir /elsewhere"})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(calls[0][-2], "--output-dir")
+        self.assertTrue(calls[0][-1].startswith(f"{runner_temp}/crab-results."))
+
+    def test_chosen_results_folder_must_be_new_or_empty_and_not_linked(self):
+        def occupied(tmp):
+            (tmp / "ws" / "results").mkdir()
+            (tmp / "ws" / "results" / "stale.json").write_text("{}")
+
+        def linked(tmp):
+            (tmp / "elsewhere").mkdir()
+            try:
+                os.symlink(tmp / "elsewhere", tmp / "ws" / "results", target_is_directory=True)
+            except OSError:
+                self.skipTest("cannot create symbolic links here")
+
+        for prepare in (occupied, linked):
+            with self.subTest(case=prepare.__name__):
+                result, calls, _, _ = self.run_action({"INPUT_OUTPUT_DIR": "results"}, prepare=prepare)
+                self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+                self.assertIn("Unsafe output-dir", result.stdout)
+                self.assertEqual(calls, [])
+        result, calls, workspace, _ = self.run_action({"INPUT_OUTPUT_DIR": "results"})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(calls[0][-2:], ["--output-dir", f"{workspace}/results"])
 
 
 class AzureTemplateTests(unittest.TestCase):
@@ -231,6 +263,39 @@ class AzureTemplateTests(unittest.TestCase):
             self.assertEqual(run.returncode, 2, run.stdout + run.stderr)
             self.assertIn("CRAB_SCAN_STATUS]2", run.stdout)
             self.assertTrue((root / "results/report.json").is_file())
+
+    def test_results_folder_must_not_be_a_link_and_sarif_is_never_copied_through_one(self):
+        bash = posix_bash()
+        if not bash:
+            self.skipTest("POSIX bash not available")
+        script = block_after(read(TEMPLATES[0]), r"^      script: \|$", 8)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            victim = root / "victim"
+            victim.mkdir()
+            (victim / "host.sarif").write_text("host data")
+            # A scanner that leaves a link must not make the host copy another file into the artifact.
+            write_stub(root, "docker", 'echo "{}" > "$CRAB_RESULTS/report.json"\n'
+                                       'ln -s "$VICTIM" "$CRAB_RESULTS/report.sarif" 2>/dev/null || true\n')
+            env = dict(os.environ, PATH=str(root) + os.pathsep + os.environ["PATH"], CRAB_TOKEN="",
+                       AGENT_TEMPDIRECTORY=shell_path(root), BUILD_SOURCESDIRECTORY=shell_path(root), CRAB_CACHE="",
+                       CRAB_PATH=".", CRAB_ENGINES="none", CRAB_ANNOTATIONS="0", CRAB_UPDATE_DB="False",
+                       CRAB_POLICY="", CRAB_EXCEPTIONS="", CRAB_FAIL_ON="", CRAB_SBOM="False", CRAB_SERVER_URL="",
+                       CRAB_REQUIRE_UPLOAD="False", CRAB_PROJECT="", CRAB_IMAGE="scanner",
+                       VICTIM=shell_path(victim / "host.sarif"), CRAB_RESULTS=shell_path(root / "results"))
+            run = subprocess.run([bash, "-c", script], cwd=root, env=env, capture_output=True, text=True, timeout=60)
+            self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+            if (root / "results" / "report.sarif").is_symlink():  # Git for Windows' ln may copy instead
+                self.assertEqual(list((root / "results" / "sarif").iterdir()), [])
+            self.assertEqual([p.name for p in victim.iterdir()], ["host.sarif"])
+            try:
+                os.symlink(victim, root / "linked", target_is_directory=True)
+            except OSError:
+                self.skipTest("cannot create symbolic links here")
+            env["CRAB_RESULTS"] = shell_path(root / "linked")
+            run = subprocess.run([bash, "-c", script], cwd=root, env=env, capture_output=True, text=True, timeout=60)
+            self.assertEqual(run.returncode, 2, run.stdout + run.stderr)
+            self.assertEqual([p.name for p in victim.iterdir()], ["host.sarif"])
 
 
     def test_sources_are_mounted_read_only(self):

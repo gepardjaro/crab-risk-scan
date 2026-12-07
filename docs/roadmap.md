@@ -18,6 +18,8 @@ flowchart TD
 
 Scripts that captured stdout from `admin create-token` must pass `--output-file FILE` and read the token from that new file in a private directory. See [server administration](server.md).
 
+Output paths are now checked before writing ([output files and directories](reporting.md#output-files-and-directories)). These invocations fail with exit 2: an output folder or file reached through a symbolic link or junction inside the scanned directory, the CI workspace or the working directory; an existing destination that is a link, directory or special file; and on POSIX a link owned by another user. Pass a destination outside the checkout instead. New output directories are created with mode 0700, and `sbom --output` now creates a missing parent directory instead of failing. The GitHub Action writes to a new private folder under `$RUNNER_TEMP` unless `output-dir` is set; a chosen `output-dir` must be new or empty. The Azure Pipelines template refuses a non-empty results folder. The Jenkins scan stage fails when `ci` exits 2.
+
 ## Decisions
 
 | Topic | Choice | Reason |

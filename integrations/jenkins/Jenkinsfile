@@ -70,7 +70,12 @@ pipeline {
                     if (!fileExists("${env.CRAB_RESULTS}/report.json")) {
                         error("CRAB did not produce a report (exit ${status}).")
                     }
-                    echo "CRAB scan finished with exit status ${status}. The gate stage enforces the policy."
+                    // With --no-fail a policy failure exits 0. Any other status means incomplete coverage or
+                    // an artifact CRAB refused or could not write, even if report.json exists.
+                    if (status != 0) {
+                        error("CRAB exited ${status}: the scan was incomplete or an artifact was not written. See crab-run.json.")
+                    }
+                    echo "CRAB scan finished. The gate stage enforces the policy."
                 }
             }
             post {

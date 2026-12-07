@@ -1,0 +1,244 @@
+"""Write report files without following links planted in a scanned or working directory.
+
+CRAB treats the scanned directory, the CI workspace and the current working directory as untrusted: a
+checkout can ship `crab-results -> ~/.ssh`. Below those roots no output component may be a symbolic link,
+junction or other reparse point. Above them, links belong to the operator's environment (macOS reaches
+/var through /private/var) and are followed, except a POSIX symlink owned by another user. New
+directories are created private (0700) and files owner-only (0600); existing directories keep their
+permissions. On POSIX every step after the check is relative to an open directory descriptor, so renaming
+a checked directory cannot redirect the write.
+"""
+import contextlib
+import os
+import re
+import secrets
+import stat
+from pathlib import Path, PureWindowsPath
+
+from ..evidence import network_path
+
+_RESERVED = re.compile(r"(?:con|prn|aux|nul|conin\$|conout\$|(?:com|lpt)[0-9\u00b9\u00b2\u00b3])(?:\..*)?", re.IGNORECASE)
+_CONTROL = re.compile(r"[\x00-\x1f\x7f]")
+
+
+class UnsafeOutputError(ValueError):
+    """An output path that could redirect a write outside the location the operator chose."""
+
+
+def _shown(path):
+    return _CONTROL.sub("?", str(path))[:300]
+
+
+def _identity(st):
+    return (st.st_dev, st.st_ino) if st.st_ino else None
+
+
+def _reparse(st):
+    return stat.S_ISLNK(st.st_mode) or bool(getattr(st, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT)
+
+
+class _Roots:
+    """Untrusted directories, recognized by spelling or by file identity (aliases, 8.3 names)."""
+
+    def __init__(self, paths):
+        self.spellings, self.identities = set(), set()
+        home = os.path.normcase(os.path.expanduser("~"))
+        cwd = os.getcwd()
+        for index, path in enumerate((cwd, *paths)):
+            if path is None:
+                continue
+            path = os.path.normcase(os.path.abspath(path))
+            # The working directory of a container or a login shell is the operator's, not a checkout.
+            if index == 0 and (path == os.path.normcase(Path(path).anchor) or path == home):
+                continue
+            self.spellings.add(path)
+            with contextlib.suppress(OSError, ValueError):
+                identity = _identity(os.stat(path))
+                if identity:
+                    self.identities.add(identity)
+
+    def match(self, path, st):
+        return os.path.normcase(str(path)) in self.spellings or _identity(st) in self.identities
+
+
+def _lexical(target):
+    """Refuse network, device and alternate-stream paths before the file system is touched."""
+    text = str(target)
+    if network_path(text):
+        raise UnsafeOutputError(f"{_shown(text)}: is a network or device path")
+    if os.name == "nt":
+        for part in PureWindowsPath(text).parts[1:]:
+            if ":" in part or _RESERVED.fullmatch(part.rstrip(" .")):
+                raise UnsafeOutputError(f"{_shown(text)}: names a device or an alternate data stream")
+
+
+def normalize(path):
+    """The absolute, lexically normalized path that CRAB checks and writes (`a/link/../b` is `a/b`)."""
+    target = Path(os.path.abspath(path))
+    _lexical(target)
+    if target.name in ("", ".", ".."):
+        raise UnsafeOutputError(f"{_shown(target)}: is not a file name")
+    return target
+
+
+class _Parent:
+    """A checked output directory. POSIX operations are relative to its descriptor."""
+
+    def __init__(self, path, fd=None, identity=None):
+        self.path, self.fd, self.identity = path, fd, identity
+
+    def _at(self, name):
+        return {"dir_fd": self.fd} if self.fd is not None else {}
+
+    def _name(self, name):
+        return name if self.fd is not None else str(self.path / name)
+
+    def _verify(self):
+        # Windows has no directory descriptors: re-check that the directory is still the checked one.
+        if self.fd is None and _identity(os.stat(self.path)) != self.identity:
+            raise UnsafeOutputError(f"{_shown(self.path)}: changed while it was in use")
+
+    def lstat(self, name):
+        try:
+            return os.stat(self._name(name), follow_symlinks=False, **self._at(name))
+        except FileNotFoundError:
+            return None
+
+    def create(self, name):
+        self._verify()
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
+        return os.open(self._name(name), flags | getattr(os, "O_CLOEXEC", 0), 0o600, **self._at(name))
+
+    def replace(self, source, destination):
+        self._verify()
+        if self.fd is not None:
+            os.replace(source, destination, src_dir_fd=self.fd, dst_dir_fd=self.fd)
+        else:
+            os.replace(self._name(source), self._name(destination))
+
+    def unlink(self, name):
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(self._name(name), **self._at(name))
+
+    def close(self):
+        if self.fd is not None:
+            os.close(self.fd)
+            self.fd = None
+
+
+def _posix_parent(directory, roots, create):
+    flags = os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_CLOEXEC", 0)
+    fd = os.open(directory.anchor, flags)
+    path = Path(directory.anchor)
+    inside = roots.match(path, os.fstat(fd))
+    try:
+        for name in directory.parts[1:]:
+            path = path / name
+            try:
+                st = os.stat(name, dir_fd=fd, follow_symlinks=False)
+            except FileNotFoundError:
+                if not create:
+                    raise
+                with contextlib.suppress(FileExistsError):
+                    os.mkdir(name, 0o700, dir_fd=fd)
+                st = os.stat(name, dir_fd=fd, follow_symlinks=False)
+            if stat.S_ISLNK(st.st_mode):
+                if inside:
+                    raise UnsafeOutputError(f"{_shown(path)}: is a symbolic link inside the scanned or working directory")
+                if st.st_uid not in (0, os.geteuid()):
+                    raise UnsafeOutputError(f"{_shown(path)}: is a symbolic link owned by another user")
+                child = os.open(name, flags, dir_fd=fd)
+            elif stat.S_ISDIR(st.st_mode):
+                child = os.open(name, flags | os.O_NOFOLLOW, dir_fd=fd)
+                if _identity(os.fstat(child)) != _identity(st):
+                    os.close(child)
+                    raise UnsafeOutputError(f"{_shown(path)}: changed while it was checked")
+            else:
+                raise UnsafeOutputError(f"{_shown(path)}: is not a directory")
+            os.close(fd)
+            fd = child
+            inside = inside or roots.match(path, os.fstat(fd))
+        return _Parent(directory, fd)
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+def _path_parent(directory, roots, create):
+    path = Path(directory.anchor)
+    inside = roots.match(path, os.stat(path))
+    for name in directory.parts[1:]:
+        path = path / name
+        try:
+            st = os.lstat(path)
+        except FileNotFoundError:
+            if not create:
+                raise
+            with contextlib.suppress(FileExistsError):
+                os.mkdir(path, 0o700)
+            st = os.lstat(path)
+        if _reparse(st):
+            if inside:
+                raise UnsafeOutputError(f"{_shown(path)}: is a link, junction or reparse point inside the scanned or "
+                                        "working directory")
+            st = os.stat(path)
+        if not stat.S_ISDIR(st.st_mode):
+            raise UnsafeOutputError(f"{_shown(path)}: is not a directory")
+        inside = inside or roots.match(path, st)
+    return _Parent(directory, identity=_identity(os.stat(directory)))
+
+
+@contextlib.contextmanager
+def checked_parent(target, *, untrusted=(), create=True):
+    """Yield the checked parent directory of a normalized output path."""
+    roots = _Roots(untrusted)
+    walk = _posix_parent if os.name != "nt" else _path_parent
+    parent = walk(target.parent, roots, create)
+    try:
+        yield parent
+    finally:
+        parent.close()
+
+
+def _destination(parent, name, target):
+    existing = parent.lstat(name)
+    if existing is not None and (_reparse(existing) or not stat.S_ISREG(existing.st_mode)):
+        raise UnsafeOutputError(f"{_shown(target)}: exists and is not a regular file")
+
+
+def atomic_write(path, data, *, untrusted=()):
+    """Replace path with data through a private temporary file. Returns the normalized path written.
+
+    A failure before the rename leaves any previous file untouched and removes the temporary file.
+    """
+    target = normalize(path)
+    with checked_parent(target, untrusted=untrusted) as parent:
+        _destination(parent, target.name, target)
+        temp = f".crab-{secrets.token_hex(8)}.tmp"
+        fd = parent.create(temp)
+        try:
+            with os.fdopen(fd, "wb") as stream:
+                stream.write(data)
+            parent.replace(temp, target.name)
+            temp = None
+        finally:
+            if temp:
+                parent.unlink(temp)
+    return target
+
+
+@contextlib.contextmanager
+def exclusive_file(path, *, untrusted=()):
+    """Create a new owner-only file in an existing, checked directory and yield its binary stream.
+
+    The file is removed again if the block raises, so a caller can commit work inside it.
+    """
+    target = normalize(path)
+    with checked_parent(target, untrusted=untrusted, create=False) as parent:
+        stream = os.fdopen(parent.create(target.name), "wb")
+        try:
+            with stream:
+                yield stream
+        except BaseException:
+            parent.unlink(target.name)
+            raise

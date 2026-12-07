@@ -373,12 +373,13 @@ def write_report_outputs(report, args, sboms=None):
             if explicit is None:
                 raise
             other.append(path)
-    for path in {path.parent for path in paths}:
-        path.mkdir(parents=True, exist_ok=True)
-    written = reports.write_outputs(report, known, sboms=sboms, template=template, generated_at=generated_at)
+    # The scanned directory (scan) and the working directory must not redirect an output through a link.
+    untrusted = tuple(p for p in (getattr(args, "directory", None),) if p is not None)
+    written = reports.write_outputs(report, known, sboms=sboms, template=template, generated_at=generated_at,
+                                    untrusted=untrusted)
     for path in other:
-        reports.atomic_write(path, reports.render(report, explicit, template=template, generated_at=generated_at))
-        written.append(path)
+        written.append(reports.atomic_write(path, reports.render(report, explicit, template=template,
+                                                                 generated_at=generated_at), untrusted=untrusted))
     return written
 
 
