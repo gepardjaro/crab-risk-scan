@@ -76,8 +76,11 @@ class ScanTests(unittest.TestCase):
     def test_invalid_template_is_incomplete_and_redacted(self):
         (self.root / "page.j2").write_text("{% private_canary")
         report = self.run_scan(2)
-        self.assertEqual(report["errors"], [{"path": "page.j2", "reason": "ValueError"}])
+        self.assertEqual(report["errors"], [{"path": "page.j2", "reason": "ValueError.unsupported_template_syntax"}])
+        self.assertEqual(report["parser_coverage"]["jinja"]["reasons"], ["ValueError.unsupported_template_syntax"])
         self.assertNotIn("private_canary", json.dumps(report))
+        (self.root / "page.j2").write_text("{{ private_canary }}\x00")
+        self.assertEqual(self.run_scan(2)["errors"], [{"path": "page.j2", "reason": "ValueError.invalid_template_input"}])
 
     def test_clean(self):
         (self.root / "safe.py").write_text('# ssl._create_unverified_context()\nssl.create_default_context()')
@@ -97,6 +100,7 @@ class ScanTests(unittest.TestCase):
         (self.root / "Dockerfile").write_text("FROM base\nUSER root:root")
         report = self.run_scan(2)
         self.assertEqual(len(report["findings"]), 1)
+        # A ValueError subclass never takes a detail from the literal table.
         self.assertEqual(report["errors"], [{"path": "bad.py", "reason": "UnicodeDecodeError"}])
 
     def run_without_parsers(self, status, *extra):
@@ -207,7 +211,37 @@ class ScanTests(unittest.TestCase):
         (self.root / "large.py").write_bytes(b" " * (1024 * 1024 + 1))
         (self.root / "broken.py").write_text("if (")
         report = self.run_scan(2)
-        self.assertEqual([e["reason"] for e in report["errors"]], ["SyntaxError", "size_limit"])
+        self.assertEqual([e["reason"] for e in report["errors"]], ["SyntaxError.line-1", "size_limit"])
+
+    def test_parser_error_reasons_never_carry_source_text(self):
+        import re
+
+        from crab_risk_scan.pipeline import parser_error
+
+        (self.root / "broken.py").write_text("x = 1\n\nif private_canary(:\n")
+        report = self.run_scan(2)
+        self.assertEqual(report["errors"], [{"path": "broken.py", "reason": "SyntaxError.line-3"}])
+        self.assertNotIn("private_canary", json.dumps(report))
+        syntax = SyntaxError("private_canary", ("private_canary.py", 4, 1, "private_canary", 4, 2))
+        bad_lines = [SyntaxError("private_canary", ("f", line, 1, "t")) for line in (0, -1, True, "7", None)]
+        missing = ModuleNotFoundError("private_canary", name="sqlfluff.core")
+        cases = {syntax: "SyntaxError.line-4", **dict.fromkeys(bad_lines, "SyntaxError"),
+                 ValueError("SQL parser error"): "ValueError.sql_parser_error",
+                 ValueError("SQL lexer error"): "ValueError.sql_lexer_error",
+                 ValueError("Mojo syntax unsupported"): "ValueError.mojo_syntax_unsupported",
+                 ImportError("Mojo grammar required"): "ImportError.mojo_grammar_required",
+                 missing: "ModuleNotFoundError.missing_optional_parser",
+                 ImportError("private_canary", name="jinja2"): "ImportError.missing_optional_parser",
+                 ImportError("private_canary", name="yaml"): "ImportError",
+                 ModuleNotFoundError("private_canary", name="private_canary"): "ModuleNotFoundError",
+                 ImportError("SQL parser error"): "ImportError",
+                 json.JSONDecodeError("SQL parser error", "private_canary", 0): "JSONDecodeError",
+                 ValueError("SQL parser error", "private_canary"): "ValueError",
+                 ValueError(["private_canary"]): "ValueError", ValueError("private_canary"): "ValueError",
+                 RecursionError("private_canary"): "RecursionError"}
+        for exc, reason in cases.items():
+            self.assertEqual(parser_error(exc), reason)
+            self.assertRegex(reason, re.compile(r"^[\w@.+:/~^!-]{1,256}$", re.ASCII))
 
     def test_target_name_only(self):
         report = self.run_scan(0)

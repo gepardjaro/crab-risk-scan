@@ -6,8 +6,8 @@ from urllib.parse import urlsplit, urlunsplit
 from . import __version__
 from .adapters import ADAPTERS
 from .jinja import MESSAGES as JINJA_CONTEXTS
-from .evidence import (CATEGORIES, INVALID, LEVELS, SourceLines, array, assign_fingerprints, http_uri, load_json,
-                       fingerprint, mapping, relative_path, token)
+from .evidence import (CATEGORIES, INVALID, LEVELS, SourceLines, array, assign_fingerprints, error_reason, http_uri,
+                       load_json, fingerprint, mapping, relative_path, token)
 from .policy import evaluate
 from .triage import link_inventory
 
@@ -102,7 +102,7 @@ def snapshot(revision, branch, repository, errors):
     return values
 
 
-def _checkov_coverage(entry, meta, batch=None):
+def _checkov_coverage(entry, meta, batch=None, reason=None):
     """Combine the runner's selection with evidence, never inferring evaluation from selection."""
     selected = meta.get("selected_frameworks", ())
     evidence = batch.frameworks if batch is not None else {}
@@ -111,7 +111,7 @@ def _checkov_coverage(entry, meta, batch=None):
         row = evidence[name].row(name) if name in evidence else {
             "framework": name, "status": "skipped", "reason": "not_reported"}
         if batch is None or meta.get("status") == "partial":
-            row.update(status=entry["status"], reason=entry["reason"])
+            row.update(status=entry["status"], reason=reason or entry["reason"])
         elif batch.partial and not evidence:
             row.update(status="partial", reason="parsing_errors")
         rows.append(row)
@@ -138,8 +138,8 @@ def collect(local, *, root, inputs=(), run_manifest=None, revision=None, branch=
                 raise ValueError("snapshot mismatch")
             revision = declared
             inputs.extend((name, file, dict(meta, origin="manifest")) for name, file, meta in listed)
-        except INVALID:
-            errors.append({"reason": "invalid_run_manifest"})
+        except INVALID as exc:
+            errors.append({"reason": error_reason("invalid_run_manifest", exc)})
     imports = []
     for index, (name, path, meta) in enumerate(inputs, 1):
         meta = dict(meta or {})
@@ -185,11 +185,12 @@ def collect(local, *, root, inputs=(), run_manifest=None, revision=None, branch=
             findings.extend(assign_fingerprints(batch.findings, root, sources))
             if name == "checkov":
                 _checkov_coverage(entry, meta, batch)
-        except INVALID:
-            entry.update(status="failed", reason="invalid_report")
+        except INVALID as exc:
+            # The detail names why the import failed; frameworks it never reported keep the bare reason.
+            entry.update(status="failed", reason=error_reason("invalid_report", exc))
             if name == "checkov":
-                _checkov_coverage(entry, meta)
-            errors.append({"input": index, "producer": name, "reason": "invalid_report"})
+                _checkov_coverage(entry, meta, reason="invalid_report")
+            errors.append({"input": index, "producer": name, "reason": entry["reason"]})
     findings.sort(key=lambda f: (LEVELS.index(f["severity"]), f["path"] or "", f.get("line") or 0,
                                  f["rule"], f["fingerprint"], f.get("inputs", [0])))
     unique = {}

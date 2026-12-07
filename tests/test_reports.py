@@ -1,6 +1,7 @@
 import gzip
 import json
 import os
+import re
 from datetime import date
 from pathlib import Path
 import subprocess
@@ -158,7 +159,7 @@ class ReportTests(unittest.TestCase):
             data = self.scan(2, "examples/demo", "--trivy", path)
             self.assertEqual(len(data["findings"]), 2)
             self.assertEqual((data["imports"][0]["status"], data["imports"][0]["reason"]),
-                             ("failed", "invalid_report"))
+                             ("failed", "invalid_report.parent_traversal"))
             report["Results"] = []
             path.write_text(json.dumps(report))
             self.assertEqual(self.scan(0, tmp, "--trivy", path)["imports"][0]["targets"], 0)
@@ -456,8 +457,79 @@ class FrameworkCoverageTests(unittest.TestCase):
                 report = self.report(block, origin="engine", status="complete", selected_frameworks=["arm"])
                 self.assertEqual(report["imports"][0]["frameworks"], [
                     {"framework": "arm", "status": "failed", "reason": "invalid_report"}])
-                self.assertEqual(report["errors"][0]["reason"], "invalid_report")
+                self.assertEqual(report["imports"][0]["reason"], report["errors"][0]["reason"])
+                self.assertTrue(report["errors"][0]["reason"].startswith("invalid_report."))
                 self.assertNotIn("SYNTHETIC_CANARY", json.dumps(report))
+
+
+class ImportReasonTests(unittest.TestCase):
+    """Issue #135: a rejected input names its cause with a fixed token, never with text from the input."""
+
+    def collect(self, name, doc, **kwargs):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            path = root / "input.json"
+            path.write_bytes(doc) if isinstance(doc, bytes) else save(root, "input.json", doc)
+            report = validate(collect({"files_scanned": 0, "errors": [], "findings": []}, root=root,
+                                      inputs=[(name, path, kwargs.pop("meta", {}))] if name else (),
+                                      **{k: path for k in kwargs}))
+            self.assertNotIn("SYNTHETIC_CANARY", json.dumps(report))
+            return report
+
+    def assert_import(self, report, reason):
+        self.assertEqual(report["imports"][0]["status"], "failed")
+        self.assertEqual(report["imports"][0]["reason"], reason)
+        self.assertEqual(report["errors"], [{"input": 1, "producer": report["imports"][0]["producer"],
+                                             "reason": reason}])
+
+    def test_rejected_reports_name_a_fixed_cause(self):
+        row = {"filename": "app.py", "line_number": 0, "test_id": "B501", "issue_severity": "HIGH",
+               "issue_confidence": "HIGH", "issue_text": "SYNTHETIC_CANARY"}
+        self.assert_import(self.collect("bandit", {"errors": [], "results": [row]}),
+                           "invalid_report.invalid_position")
+        self.assert_import(self.collect("bandit", b'{"results": ["SYNTHETIC_CANARY'), "invalid_report.json_syntax")
+        self.assert_import(self.collect("bandit", b'{"SYNTHETIC_CANARY": "\xff\xfe"}'), "invalid_report.json_encoding")
+        self.assert_import(self.collect("bandit", {"results": [], "SYNTHETIC_CANARY": 1}),
+                           "invalid_report.missing_field")
+        self.assert_import(self.collect("bandit", {"errors": [], "results": "SYNTHETIC_CANARY"}),
+                           "invalid_report.expected_array")
+        self.assert_import(self.collect("trivy", trivy_doc([trivy_row()]), meta={"version": "0.1.0"}),
+                           "invalid_report.version_mismatch")
+
+    def test_nan_and_nesting(self):
+        self.assert_import(self.collect("bandit", b'{"results": NaN, "SYNTHETIC_CANARY": 1}'),
+                           "invalid_report.non_standard_json_constant")
+        self.assert_import(self.collect("bandit", b"[" * 100000), "invalid_report.nesting_limit")
+
+    def test_missing_file_and_run_manifest(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            report = validate(collect({"files_scanned": 0, "errors": [], "findings": []}, root=tmp,
+                                      inputs=[("bandit", Path(tmp) / "absent.json", {})]))
+        self.assert_import(report, "invalid_report.not_found")
+        report = self.collect(None, {"version": 2, "revision": "SYNTHETIC_CANARY", "reports": []}, run_manifest=1)
+        self.assertEqual(report["errors"], [{"reason": "invalid_run_manifest.unsupported_manifest"}])
+        report = self.collect(None, b"SYNTHETIC_CANARY", run_manifest=1)
+        self.assertEqual(report["errors"], [{"reason": "invalid_run_manifest.json_syntax"}])
+
+    def test_unknown_messages_and_subclasses_keep_the_bare_reason(self):
+        for exc in (ValueError("SYNTHETIC_CANARY"), ValueError("invalid span", "SYNTHETIC_CANARY"),
+                    type("Custom", (ValueError,), {})("invalid span"), RuntimeError("invalid span")):
+            with self.subTest(exc=type(exc).__name__):
+                self.assertIsNone(evidence.error_detail(exc))
+                self.assertEqual(evidence.error_reason("invalid_report", exc), "invalid_report")
+        self.assertEqual(evidence.error_detail(json.JSONDecodeError("invalid span", "SYNTHETIC_CANARY", 0)),
+                         "json_syntax")
+        self.assertEqual(evidence.error_detail(IsADirectoryError()), "unreadable")
+        self.assertEqual(evidence.error_detail(PermissionError()), "permission_denied")
+
+    def test_vocabulary_is_closed_and_matches_the_identifier_pattern(self):
+        for token in [*evidence.VALUE_ERRORS.values(), *evidence.ERROR_CLASSES.values()]:
+            self.assertRegex("invalid_report." + token, r"^invalid_report\.[a-z][a-z0-9_]{0,63}$")
+        for module in ("adapters", "evidence", "reporting"):
+            source = (ROOT / "crab_risk_scan" / f"{module}.py").read_text(encoding="utf-8")
+            for message in re.findall(r'raise ValueError\("([^"]*)"\)', source):
+                with self.subTest(message=message):
+                    self.assertIn(message, evidence.VALUE_ERRORS)
 
 
 class NetworkPathTests(unittest.TestCase):

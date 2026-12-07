@@ -106,7 +106,9 @@ services:
 """
         hits, reasons = inspect_compose(source, "compose.override.yml")
         self.assertEqual(sorted(h.rule for h in hits), ["CRAB-COMPOSE-003", "CRAB-COMPOSE-004"])
-        self.assertEqual(reasons, ["compose_interpolation.line-7", "compose_interpolation.line-9", "compose_invalid", "compose_override"])
+        self.assertEqual(reasons, ["compose_interpolation.line-7", "compose_interpolation.line-9",
+                                   "compose_invalid.invalid_service_name.line-10", "compose_override.custom_tag.line-8",
+                                   "compose_override.include.line-2", "compose_override.override_file"])
         self.assertNotIn("PRIVATE_CANARY", repr((hits, reasons)))
 
     def test_interpolation_is_not_resolved_from_scanner_environment(self):
@@ -131,18 +133,19 @@ volumes:
             with self.subTest(mount=mount):
                 source = f"services: {{worker: {{volumes: [{mount}]}}}}" + declarations
                 self.assertEqual(inspect_compose(source, "compose.yaml"), ([], ["compose_indirect_volume"]))
-        for mount, reasons in (("cache:/api", []), ("undeclared:/api", ["compose_invalid"])):
+        for mount, reasons in (("cache:/api", []), ("undeclared:/api", ["compose_invalid.undeclared_volume.line-1"])):
             source = f"services: {{worker: {{volumes: [{mount}]}}}}" + declarations
             self.assertEqual(inspect_compose(source, "compose.yaml"), ([], reasons))
 
     def test_overrides_are_not_silently_assumed_resolved(self):
-        for field in ("extends: {file: not-read.yml, service: other}", "volumes_from: [other]",
-                      "cap_add: !override [ALL]", "<<: !reset {}"):
+        for field, reason in (("extends: {file: not-read.yml, service: other}", "extends"), ("volumes_from: [other]", "volumes_from"),
+                              ("cap_add: !override [ALL]", "custom_tag"), ("<<: !reset {}", "tagged_merge")):
             with self.subTest(field=field):
                 source = "services:\n  app:\n    " + field
-                self.assertEqual(inspect_compose(source, "compose.yaml"), ([], ["compose_override"]))
+                self.assertEqual(inspect_compose(source, "compose.yaml"), ([], [f"compose_override.{reason}.line-3"]))
         self.assertEqual(inspect_compose("services: {app: {privileged: false}}", "docker-compose.override.yml"),
-                         ([], ["compose_override"]))
+                         ([], ["compose_override.override_file"]))
+        self.assertEqual(inspect_compose("services: {}\ninclude:\n  - other.yml", "compose.yaml"), ([], ["compose_override.include.line-2"]))
 
     def test_short_syntax_bind_sources(self):
         # Compose binds a short-syntax source that starts with ".", "/" or "~" (#124).
@@ -214,7 +217,7 @@ services:
             with self.subTest(source=source):
                 text = f"x-a: &a {{privileged: true}}\nservices:\n  web: {{privileged: true}}\n  app:\n    <<: {source}\n"
                 hits, reasons = inspect_compose(text, "compose.yml")
-                self.assertEqual(([(h.resource, h.line) for h in hits], reasons), ([("web", 3)], ["compose_override"]))
+                self.assertEqual(([(h.resource, h.line) for h in hits], reasons), ([("web", 3)], ["compose_override.tagged_merge.line-5"]))
 
     def test_repeated_aliases_report_each_declaration_once(self):
         source = ("x-s: &s /var/run/docker.sock:/s\nx-c: &c SYS_ADMIN\nx-v: &v [" + ", ".join(["*s"] * 500) + "]\n"
@@ -238,11 +241,14 @@ services:
         self.assertEqual(([(h.rule, h.line) for h in hits], reasons), ([("CRAB-COMPOSE-001", 2)], []))
 
     def test_unresolvable_merges_and_alias_bombs(self):
-        for invalid in ("x-a: &a {b: *a}\nservices: {}", "x-a: &a {<<: *a}\nservices: {}",
-                        "x-a: &a {}\nservices: {app: {<<: *a, <<: *a}}", "services: {app: {<<: 1}}",
-                        "x-a: &a [x]\nservices: {app: {<<: *a}}", "services: {app: {<<: [{}, x]}}"):
+        for invalid, reason in (("x-a: &a {b: *a}\nservices: {}", "cyclic_alias.line-1"),
+                                ("x-a: &a {<<: *a}\nservices: {}", "cyclic_alias.line-1"),
+                                ("x-a: &a {}\nservices:\n  app: {<<: *a, <<: *a}", "repeated_merge_key.line-3"),
+                                ("services: {app: {<<: 1}}", "merge_not_mapping.line-1"),
+                                ("x-a: &a [x]\nservices:\n  app: {<<: *a}", "merge_not_mapping.line-1"),
+                                ("services:\n  app: {<<: [{}, x]}", "merge_not_mapping.line-2")):
             with self.subTest(invalid=invalid):
-                self.assertEqual(inspect_compose(invalid, "compose.yml"), ([], ["compose_invalid"]))
+                self.assertEqual(inspect_compose(invalid, "compose.yml"), ([], ["compose_invalid." + reason]))
         bomb = ["a0: &a0 [x, x, x, x, x, x, x, x, x, x]"]
         bomb += [f"a{i}: &a{i} [{', '.join([f'*a{i - 1}'] * 10)}]" for i in range(1, 9)]
         bomb = "x-bomb:\n" + "".join(f"  {line}\n" for line in bomb) + "services: {app: {cap_add: *a8}}"
@@ -250,15 +256,58 @@ services:
         deep = "x-0: &a0 {k: v}\n" + "".join(f"x-{i}: &a{i} {{k: *a{i - 1}}}\n" for i in range(1, 70)) + "services: {}"
         self.assertEqual(inspect_compose(deep, "compose.yml"), ([], ["compose_limit"]))
 
+    def test_one_reason_per_detail_keeps_the_first_line(self):
+        source = "services:\n  w:\n    cap_add:\n" + "".join(f"      - BOGUS{i}\n" for i in range(5000))
+        self.assertEqual(inspect_compose(source, "compose.yml"), ([], ["compose_invalid.unknown_capability.line-4"]))
+        source = "services:\n" + "".join(f"  s{i}: {{privileged: maybe}}\n" for i in range(12))
+        self.assertEqual(inspect_compose(source, "compose.yml"), ([], ["compose_invalid.invalid_boolean.line-2"]))
+
     def test_malformed_documents_and_ambiguous_values(self):
-        for invalid in ("", "services:\n  app: [", "services: []", "services: {app: *undefined}",
-                        "---\nservices: {}\n---\nservices: {}", "services: {app: {privileged: {}}}",
-                        "services: {app: {privileged: false, privileged: true}}", "services: {app: {pid: null}}",
-                        "services: {app: {cap_add: false}}", "services: {app: {cap_add: [BAD_CAP]}}",
-                        "services: {app: {privileged: definitely}}", "services: {app: {volumes: [foo:bar]}}",
-                        "services: {app: {volumes: [{type: bind, target: /run/docker.sock}]}}"):
+        for invalid, reason in (("", "empty_document"), ("# only a comment\n", "empty_document"),
+                                ("services:\n  app: [", "yaml_syntax.line-2"), ("services: []", "wrong_type.line-1"),
+                                ("x-a: 1\nservices: {app: *undefined}", "undefined_alias.line-2"),
+                                ("---\nservices: {}\n---\nservices: {}", "multiple_documents.line-3"),
+                                ("services: {app: {privileged: {}}}", "wrong_type.line-1"),
+                                ("services:\n  app:\n    privileged: false\n    privileged: true", "duplicate_key.line-4"),
+                                ("services: {app: {pid: null}}", "null_value.line-1"),
+                                ("services: {app: {pid: \"a\\x01\"}}", "control_character.line-1"),
+                                ("services: {app: {pid: \"\\x07\"}}", "control_character.line-1"),
+                                ("services: \x07", "unprintable_character"), ("version: '3'", "missing_value.line-1"),
+                                ("services: {app: {cap_add: false}}", "wrong_type.line-1"),
+                                ("services:\n  app:\n    cap_add: [BAD_CAP]", "unknown_capability.line-3"),
+                                ("services: {app: {privileged: definitely}}", "invalid_boolean.line-1"),
+                                ("services: {app: {pid: other}}", "invalid_namespace.line-1"),
+                                ("services: {'bad/name': {}}", "invalid_service_name.line-1"),
+                                ("services: {app: {volumes: [foo:bar]}}", "relative_target.line-1"),
+                                ("services: {app: {volumes: [data]}}", "relative_target.line-1"),
+                                ("services: {app: {volumes: ['/a:/b:bogus']}}", "unknown_mount_mode.line-1"),
+                                ("services: {app: {volumes: ['/a:/b:c:d']}}", "invalid_mount.line-1"),
+                                ("services: {app: {volumes: ['a b:/b']}}", "invalid_volume_name.line-1"),
+                                ("services:\n  app:\n    volumes:\n      - type: bind\n        target: /run/docker.sock", "missing_value.line-4"),
+                                ("services: {app: {volumes: [{type: bind, source: /a, target: rel}]}}", "relative_target.line-1"),
+                                ("services: {app: {volumes: [{type: tmpfs, source: x, target: /a}]}}", "tmpfs_source.line-1"),
+                                ("services: {app: {volumes: [{type: other, target: /a}]}}", "unknown_mount_type.line-1"),
+                                ("services: {app: {volumes: [{type: volume, source: 'a b', target: /a}]}}", "invalid_volume_name.line-1")):
             with self.subTest(invalid=invalid):
-                self.assertEqual(inspect_compose(invalid, "compose.yml"), ([], ["compose_invalid"]))
+                self.assertEqual(inspect_compose(invalid, "compose.yml"), ([], ["compose_invalid." + reason]))
+        self.assertEqual(inspect_compose("services:\n  app: {volumes: ['data:/b']}\nvolumes: [data]", "compose.yml"),
+                         ([], ["compose_invalid.undeclared_volume.line-2", "compose_invalid.wrong_type.line-3"]))
+
+    def test_reasons_never_echo_keys_or_values(self):
+        canary = "PRIVATE_CANARY"
+        for source in (f"services: {{app: {{{canary}: 1, {canary}: 2}}}}", f"services: {{app: {{pid: {canary}}}}}",
+                       f"services: {{app: {{cap_add: [{canary}]}}}}", f"services: {{app: {{privileged: {canary}}}}}",
+                       f"services: {{'{canary}/x': {{}}}}", f"services: {{app: {{volumes: ['{canary} x:/a']}}}}",
+                       f"services: {{app: {{volumes: [{{type: {canary}, target: /a}}]}}}}", f"services: {{app: !{canary} {{}}}}",
+                       f"services: {{app: {{volumes: [{canary}:/a]}}}}", f"services: {{app: *{canary}}}",
+                       f"services:\n  app: [{canary}", f"{canary}: \x07", f"services: {{app: {{<<: {canary}}}}}",
+                       f"services: {{app: {{volumes: ['/a:/b:{canary}']}}}}", f"services: {{app: {{pid: \"{canary}\\x01\"}}}}"):
+            with self.subTest(source=source):
+                hits, reasons = inspect_compose(source, "compose.yml")
+                self.assertTrue(reasons)
+                self.assertNotIn(canary.lower(), repr(reasons).lower())
+                for reason in reasons:
+                    self.assertRegex(reason, r"^compose_(?:invalid|override)\.[a-z_]+(?:\.line-[1-9][0-9]*)?$")
 
     def test_limits_and_unavailable_parser(self):
         nested = "services: " + "[" * 80 + "]" * 80

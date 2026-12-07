@@ -136,6 +136,8 @@ Checkov now reports producer version `3.2.495+crab.1`. Against a baseline produc
 
 Opengrep now reports pack revision `crab-opengrep-v2`. A missing finding from a v1 baseline is unverified until a comparable baseline is available. The DOM and React rules keep their IDs and now locate the assigned value. Multi-line findings can change fingerprint. A traced HTML write supersedes its structural review and may require a new exception review.
 
+Error and coverage reasons can now carry a dotted suffix that names the cause: `invalid_report.json_syntax`, `invalid_run_manifest.snapshot_mismatch`, `compose_invalid.unknown_capability.line-3`, `compose_override.extends.line-5`, `SyntaxError.line-2`, `ValueError.unsupported_template_syntax`. The base before the first `.` is unchanged, and so are the report schema, the exit statuses and the stdout of `scan` and `gate`. Consumers that compare reasons exactly with `invalid_report`, `invalid_run_manifest`, `compose_invalid`, `compose_override` or a parser exception class name should compare that base instead. Suffixes are fixed tokens, never input text; see [reason identifiers](integrations.md#reason-identifiers). A Compose file can now give several reasons where it gave one. On exit 2 from report errors, `scan` and `gate` now write an error summary to stderr; `ci` adds the same per-error lines to its summary.
+
 ## Planned Docker and OCI work
 
 GitHub milestones group upcoming work separately from the implementation phases above. See the [rule catalog](detection-rules.md) and [coverage guide](coverage.md) for current behavior.

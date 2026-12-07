@@ -43,6 +43,20 @@ class _LimitError(Exception):
     pass
 
 
+class _Invalid(Exception):
+    """A structural error with a fixed detail token and the node or event that locates it."""
+
+    def __init__(self, detail, node):
+        super().__init__(detail)
+        self.detail, self.node = detail, node
+
+
+def _flag(reasons, base, detail, node=None):
+    """Add `base.detail[.line-N]`. Details are literals here; lines come only from integer marks."""
+    line = getattr(getattr(node, "start_mark", node), "line", None)
+    reasons.add(f"{base}.{detail}.line-{line + 1}" if type(line) is int and line >= 0 else f"{base}.{detail}")
+
+
 @cache
 def _loader():
     import yaml
@@ -57,6 +71,8 @@ def _loader():
             if self.depth >= 64 or self.nodes > 25000:
                 raise _LimitError
             if self.check_event(yaml.AliasEvent):
+                if self.peek_event().anchor not in self.anchors:
+                    raise _Invalid("undefined_alias", self.peek_event())
                 node = super().compose_node(parent, index)
                 if node.id != "scalar":
                     return node
@@ -71,6 +87,12 @@ def _loader():
                 return super().compose_node(parent, index)
             finally:
                 self.depth -= 1
+
+        def compose_document(self):
+            node = super().compose_document()
+            if not self.check_event(yaml.StreamEndEvent):
+                raise _Invalid("multiple_documents", self.peek_event())
+            return node
 
     return ComposeLoader
 
@@ -103,7 +125,7 @@ def _expand(root, reasons):
         if node.id == "scalar":
             return node
         if id(node) in active:
-            raise yaml.YAMLError("cyclic alias")
+            raise _Invalid("cyclic_alias", node)
         active.add(id(node))
         try:
             if node.id == "sequence":
@@ -115,15 +137,16 @@ def _expand(root, reasons):
                     pairs.append((walk(key, depth + 1), walk(value, depth + 1)))
                     continue
                 if sources is not None:
-                    raise yaml.YAMLError("repeated merge key")
+                    raise _Invalid("repeated_merge_key", key)
                 merged = walk(value, depth + 1)
                 sources = merged.value if merged.id == "sequence" else [merged]
                 standard = {_TAG + "map", _TAG + "seq", _TAG + "str"}
                 if merged.tag not in standard or any(item.tag not in standard for item in sources):
-                    reasons.add(_OVERRIDE)  # A tagged source such as !reset is a Compose directive.
+                    # A tagged source such as !reset is a Compose directive.
+                    _flag(reasons, _OVERRIDE, "tagged_merge", merged)
                     sources = []
                 elif merged.id == "scalar" or any(item.id != "mapping" for item in sources):
-                    raise yaml.YAMLError("merge value is not a mapping")
+                    raise _Invalid("merge_not_mapping", merged)
             # Explicit keys win, then earlier merge sources over later ones. Duplicates
             # inside one mapping stay visible so the field reader can reject them.
             seen = {_key(key) for key, _ in pairs}
@@ -140,19 +163,28 @@ def _expand(root, reasons):
 _NODE_TAGS = {"mapping": _TAG + "map", "sequence": _TAG + "seq", "scalar": _TAG + "str"}
 
 
-def _typed(node, kind, reasons):
+def _typed(node, kind, reasons, parent=None):
+    """A missing required value is located at its parent mapping."""
     if node is not None and node.id == kind and node.tag == _NODE_TAGS[kind]:
         return True
-    reasons.add(_OVERRIDE if node is not None and node.tag.startswith("!") else _INVALID)
+    if node is None:
+        _flag(reasons, _INVALID, "missing_value", parent)
+    elif node.tag.startswith("!"):
+        _flag(reasons, _OVERRIDE, "custom_tag", node)
+    else:
+        _flag(reasons, _INVALID, "wrong_type", node)
     return False
 
 
-def _scalar(node, reasons):
-    if not _typed(node, "scalar", reasons):
+def _scalar(node, reasons, parent=None):
+    if not _typed(node, "scalar", reasons, parent):
         return None
     value = node.value
-    if not value or (node.style is None and value.lower() in {"null", "~"}) or re.search(r"[\x00-\x1f]", value):
-        reasons.add(_INVALID)
+    if not value or (node.style is None and value.lower() in {"null", "~"}):
+        _flag(reasons, _INVALID, "null_value", node)
+        return None
+    if re.search(r"[\x00-\x1f]", value):
+        _flag(reasons, _INVALID, "control_character", node)
         return None
     if "$" in value and re.search(r"\$(?:[A-Za-z_]|\{)", value.replace("$$", "")):
         reasons.add(f"compose_interpolation.line-{node.start_mark.line + 1}")
@@ -160,9 +192,10 @@ def _scalar(node, reasons):
     return value.replace("$$", "$") if "$$" in value else value
 
 
-def _fields(node, reasons):
+def _fields(node, reasons, parent=None, keys=None):
+    """Return key -> value node; `keys`, if given, receives key -> key node for locating a key."""
     fields = {}
-    if _typed(node, "mapping", reasons):
+    if _typed(node, "mapping", reasons, parent):
         duplicates = set()
         for key_node, value in node.value:
             key = _scalar(key_node, reasons)
@@ -170,9 +203,11 @@ def _fields(node, reasons):
                 continue
             if key in fields:
                 duplicates.add(key)
-                reasons.add(_INVALID)
+                _flag(reasons, _INVALID, "duplicate_key", key_node)
             else:
                 fields[key] = value
+                if keys is not None:
+                    keys[key] = key_node
         for key in duplicates:
             del fields[key]  # Neither value is authoritative.
     return fields
@@ -197,46 +232,49 @@ def _socket_source(mount, volumes, reasons):
             return None
         parts = _SHORT_MOUNT.fullmatch(spec)
         if not parts:
-            reasons.add(_INVALID)
+            _flag(reasons, _INVALID, "invalid_mount", mount)
             return None
         source, target, modes = parts.groups()
         if target is None:  # Anonymous volume; its single path is a target.
             if not _absolute(source):
-                reasons.add(_INVALID)
+                _flag(reasons, _INVALID, "relative_target", mount)
             return None
-        if not _absolute(target) or (modes and not set(modes.split(",")) <= _VOLUME_MODES):
-            reasons.add(_INVALID)
+        if not _absolute(target):
+            _flag(reasons, _INVALID, "relative_target", mount)
+            return None
+        if modes and not set(modes.split(",")) <= _VOLUME_MODES:
+            _flag(reasons, _INVALID, "unknown_mount_mode", mount)
             return None
         # Compose binds any source that starts with ".", "/" or "~" (".", ".env", "~").
         if _absolute(source) or source.startswith((".", "~")):
             return mount if _socket(source) else None
         if _ID.fullmatch(source):
-            volumes.add(source)
+            volumes.setdefault(source, mount)
         else:
-            reasons.add(_INVALID)
+            _flag(reasons, _INVALID, "invalid_volume_name", mount)
         return None
 
     fields = _fields(mount, reasons)
-    kind = _scalar(fields.get("type"), reasons)
-    target = _scalar(fields.get("target"), reasons)
+    kind = _scalar(fields.get("type"), reasons, mount)
+    target = _scalar(fields.get("target"), reasons, mount)
     if target is not None and not _absolute(target):
-        reasons.add(_INVALID)
+        _flag(reasons, _INVALID, "relative_target", fields["target"])
         return None
     if "read_only" in fields:
         _boolean(fields["read_only"], reasons)
     required = kind in {"bind", "npipe", "image"}
-    source = _scalar(fields.get("source"), reasons) if required or "source" in fields else None
+    source = _scalar(fields.get("source"), reasons, mount) if required or "source" in fields else None
     if kind in {"bind", "npipe"} and target and source and _socket(source):
         return fields["source"]
     if kind == "volume" and source:
         if _ID.fullmatch(source):
-            volumes.add(source)
+            volumes.setdefault(source, fields["source"])
         else:
-            reasons.add(_INVALID)
+            _flag(reasons, _INVALID, "invalid_volume_name", fields["source"])
     if kind == "tmpfs" and "source" in fields:
-        reasons.add(_INVALID)
+        _flag(reasons, _INVALID, "tmpfs_source", fields["source"])
     if kind is not None and kind not in {"bind", "npipe", "volume", "tmpfs", "image", "cluster"}:
-        reasons.add(_INVALID)
+        _flag(reasons, _INVALID, "unknown_mount_type", fields["type"])
     return None
 
 
@@ -245,7 +283,7 @@ def _boolean(node, reasons):
     if value is not None:
         if value.lower() in {"true", "false"}:
             return value.lower() == "true"
-        reasons.add(_INVALID)
+        _flag(reasons, _INVALID, "invalid_boolean", node)
     return None
 
 
@@ -260,9 +298,11 @@ def _service(name, node, hits, volumes, reasons):
         emitted.add(key)
         hits.append(ComposeHit(f"CRAB-COMPOSE-{rule}", value.start_mark.line + 1, "high", message, resource=name))
 
-    fields = _fields(node, reasons)
-    if fields.keys() & {"extends", "volumes_from"}:
-        reasons.add(_OVERRIDE)
+    keys = {}
+    fields = _fields(node, reasons, keys=keys)
+    for key in ("extends", "volumes_from"):
+        if key in fields:
+            _flag(reasons, _OVERRIDE, key, keys[key])
     for key, value in fields.items():
         if key == "privileged" and _boolean(value, reasons):
             emit("001", value, "Disable privileged mode and grant only the permissions the service needs.")
@@ -276,7 +316,7 @@ def _service(name, node, hits, volumes, reasons):
                 # Network names are open-ended, but a plain YAML boolean isn't a name.
                 if key == "network_mode" and _ID.fullmatch(mode) and (value.style or mode.lower() not in {"true", "false"}):
                     continue
-                reasons.add(_INVALID)
+                _flag(reasons, _INVALID, "invalid_namespace", value)
         elif key == "volumes" and _typed(value, "sequence", reasons):
             for mount in value.value:
                 source = _socket_source(mount, volumes, reasons)
@@ -291,16 +331,22 @@ def _service(name, node, hits, volumes, reasons):
                 if cap in _HIGH_CAPS:
                     emit("004", item, "Remove the explicitly added high-risk capability unless required.")
                 elif cap not in _OTHER_CAPS:
-                    reasons.add(_INVALID)
+                    _flag(reasons, _INVALID, "unknown_capability", item)
 
 
 def _named_volumes(document, referenced, reasons):
-    """Only referenced declarations can affect service mounts. Never consult a daemon."""
+    """Only referenced declarations can affect service mounts. Never consult a daemon.
+
+    `referenced` maps each volume name to the first mount node that uses it.
+    """
     if not referenced:
         return
-    declarations = _fields(document.get("volumes"), reasons)
-    for name in referenced:
-        node = declarations.get(name)
+    declarations = _fields(document["volumes"], reasons) if "volumes" in document else {}
+    for name, reference in referenced.items():
+        if name not in declarations:
+            _flag(reasons, _INVALID, "undeclared_volume", reference)
+            continue
+        node = declarations[name]
         # A null declaration requests an ordinary local volume with default options.
         if (node is not None and node.id == "scalar" and node.tag == _TAG + "str" and node.style is None
                 and node.value.lower() in {"", "~", "null"}):
@@ -322,6 +368,19 @@ def _named_volumes(document, referenced, reasons):
                     _scalar(value, reasons)
 
 
+_LINED = re.compile(r"(compose_(?:invalid|override)\.[a-z_]+)\.line-([1-9][0-9]*)")
+
+
+def _bounded(reasons):
+    """Keep the first line of each detail, so one malformed file gives at most one reason per detail."""
+    first = {}
+    for reason in reasons:
+        match = _LINED.fullmatch(reason)
+        if match and int(match[2]) < first.get(match[1], (float("inf"), ""))[0]:
+            first[match[1]] = (int(match[2]), reason)
+    return sorted({first[m[1]][1] if (m := _LINED.fullmatch(r)) else r for r in reasons})
+
+
 def inspect_compose(source, path):
     """Inspect one file independently. Return explicit service evidence and stable coverage reasons."""
     try:
@@ -333,18 +392,30 @@ def inspect_compose(source, path):
         root = _expand(yaml.compose(source, Loader=_loader()), reasons)
     except _LimitError:
         return [], ["compose_limit"]
+    except _Invalid as exc:
+        _flag(reasons, _INVALID, exc.detail, exc.node)
+        return [], _bounded(reasons)
+    except yaml.MarkedYAMLError as exc:  # Only the integer mark is used, never the problem text.
+        _flag(reasons, _INVALID, "yaml_syntax", exc.problem_mark)
+        return [], _bounded(reasons)
+    except yaml.reader.ReaderError:
+        return [], [f"{_INVALID}.unprintable_character"]
     except (yaml.YAMLError, ValueError, RecursionError):
         return [], [_INVALID]
+    if root is None:
+        return [], [f"{_INVALID}.empty_document"]
 
-    hits, volumes = [], set()
-    document = _fields(root, reasons)
-    if "override" in Path(path).name.lower().split(".")[1:-1] or "include" in document:
-        reasons.add(_OVERRIDE)
-    services = _fields(document.get("services"), reasons)
+    hits, volumes, keys, names = [], {}, {}, {}
+    document = _fields(root, reasons, keys=keys)
+    if "override" in Path(path).name.lower().split(".")[1:-1]:
+        reasons.add(f"{_OVERRIDE}.override_file")
+    if "include" in document:
+        _flag(reasons, _OVERRIDE, "include", keys["include"])
+    services = _fields(document.get("services"), reasons, root, names)
     for name, service in services.items():
         if len(name) <= 128 and _ID.fullmatch(name):
             _service(name, service, hits, volumes, reasons)
         else:
-            reasons.add(_INVALID)
+            _flag(reasons, _INVALID, "invalid_service_name", names[name])
     _named_volumes(document, volumes, reasons)
-    return hits, sorted(reasons)
+    return hits, _bounded(reasons)

@@ -25,7 +25,7 @@ An engine without matching files is `skipped` with reason `not_applicable` in ev
 |---|---|---|
 | `complete` | The engine finished and its report was imported | |
 | `partial` | The engine or its report flagged unparsed files. Findings are kept. The report lists a `producer_partial` error. | |
-| `failed` | No usable report. The report lists a `producer_failed` or `invalid_report` error. | `not_installed`, `invalid_engine_path`, `exit_status`, `timeout`, `launch_failed`, `missing_report`, `invalid_report`, `database_missing`, `cache_inside_target`, `work_dir_inside_target` |
+| `failed` | No usable report. The report lists a `producer_failed` or `invalid_report` error. | `not_installed`, `invalid_engine_path`, `exit_status`, `timeout`, `launch_failed`, `missing_report`, `invalid_report[.DETAIL]` ([details](#reason-identifiers)), `database_missing`, `cache_inside_target`, `work_dir_inside_target` |
 | `skipped` | The engine did not run, and no error is recorded | `not_applicable`, `not_installed` (auto), `no_packages` (OSV exit 128) |
 
 ## Engines
@@ -115,7 +115,7 @@ Paths in imported reports are checked without touching the file system. An absol
 | `--psscriptanalyzer` | JSON from the packaged exporter | `pwsh -NoProfile -File "$(dirname "$(crab-risk-scan rules)")/engines/psscriptanalyzer.ps1" "$TARGET" ps.json -ModuleManifest "$TRUSTED_PSSA_MANIFEST"` |
 | `--sarif` | SARIF 2.1.0 from any producer | Normalized into findings by rule ID, level and location |
 
-A malformed or out-of-scope report produces an `invalid_report` error for that input and keeps results from the others.
+A malformed or out-of-scope report produces an `invalid_report[.DETAIL]` error for that input and keeps results from the others. The import's `reason` is the same; see [reason identifiers](#reason-identifiers).
 
 To try a saved Opengrep 2.0.0 trace without installing the engine, import the captured two-file Python fixture:
 
@@ -130,7 +130,7 @@ If a supplied trace is malformed, refers outside the checkout, or lacks a source
 
 ## Run manifest
 
-`--run-manifest run.json` lists reports produced elsewhere (schema: [run-manifest-v1](../crab_risk_scan/schemas/run-manifest-v1.schema.json)). Files are relative to the manifest folder. Status is complete, partial or failed. A failed producer can be listed without a file. Inputs from the manifest have origin `manifest`.
+`--run-manifest run.json` lists reports produced elsewhere (schema: [run-manifest-v1](../crab_risk_scan/schemas/run-manifest-v1.schema.json)). Files are relative to the manifest folder. Status is complete, partial or failed. A failed producer can be listed without a file. Inputs from the manifest have origin `manifest`. A rejected manifest gives an `invalid_run_manifest[.DETAIL]` error.
 
 ```json
 {"version": 1, "revision": "example-commit", "reports": [
@@ -149,6 +149,30 @@ If a supplied trace is malformed, refers outside the checkout, or lacks a source
 | `--new-since` | A previous schema-3 report of the same repository URL and target | Marks new, unchanged, fixed and unverified findings. A baseline without the scan's repository URL or target leaves every finding new ([trusted baselines](ci.md#trusted-baselines)) |
 
 `--fail-on LEVEL|none` overrides only the severity threshold, not the independent gates. By default every unsuppressed finding (including `kind: review`) fails. Set `include_review` to `false` to keep review findings visible but exclude them from gates. `crab-risk-scan gate REPORT.json [--policy ...]` re-evaluates a saved report. Exit status is 2 when the report has errors, 1 when the policy fails and 0 otherwise.
+
+When `scan` or `gate` exits 2 because the report has errors, stderr gets `crab-risk-scan scan: incomplete: N errors` (or `gate:`) and one `  LOCATION: REASON` line per error, at most 20, then `  ... and K more`. LOCATION is the file path, `input N (PRODUCER)` or the producer. Control characters become `?` and each field is cut to 256 characters. Stdout is unchanged. `ci` adds the same lines to its summary.
+
+## Reason identifiers
+
+Error and coverage reasons have the form `BASE[.DETAIL][.line-N]`. BASE is the reason older releases emitted; match on the text before the first `.`, e.g. `reason == "invalid_report" or reason.startswith("invalid_report.")`. DETAIL is a fixed token from a closed list in CRAB's code, and N is a positive line number taken from the YAML or Python parser for a local file. Neither is ever copied from the input or from exception text. A cause without a mapped token keeps the bare BASE.
+
+A rejected report gives `invalid_report.DETAIL` in `imports[].reason` and `errors[].reason`; a rejected run manifest gives `invalid_run_manifest.DETAIL`. Checkov `frameworks` rows of a rejected report keep the bare `invalid_report`.
+
+| DETAIL | Cause |
+|---|---|
+| `json_syntax`, `json_encoding`, `non_standard_json_constant`, `nesting_limit` | Not JSON, not UTF-8/16/32 text, `NaN` or `Infinity`, or nested too deeply |
+| `not_found`, `permission_denied`, `unreadable`, `not_regular_file`, `size_limit` | File missing, not permitted, otherwise unreadable, not a regular file, or over the size limit |
+| `missing_field`, `unexpected_type`, `expected_array`, `expected_object` | A required key is missing or a value has the wrong shape |
+| `invalid_identifier`, `invalid_text`, `invalid_number`, `invalid_position`, `invalid_span`, `invalid_columns`, `invalid_offset` | A value is malformed or out of range; a position is a line or column that is not a positive integer |
+| `invalid_path`, `network_path`, `parent_traversal`, `path_outside_target` | A path is malformed, a UNC or device path, contains `..`, or leaves the target |
+| `invalid_trace_path`, `incomplete_data_flow`, `invalid_data_flow_location`, `unsupported_trace_step`, `invalid_trace_endpoints`, `missing_trace_sink` | Malformed trace |
+| `version_mismatch` | The declared producer version differs from the report's |
+| `invalid_checkov_summary`, `invalid_checkov_framework`, `unexpected_checkov_framework`, `unexpected_unattributed_checks`, `invalid_dockerfile_resource`, `invalid_resource_address` | Checkov report rejected; `unexpected_checkov_framework` is a framework that was not selected |
+| `unsupported_trivy_document`, `ambiguous_manifest_digest`, `expected_vulnerability_report`, `invalid_package_url`, `expected_osv_lockfile` | Trivy or OSV-Scanner report rejected |
+| `unsupported_sarif_version`, `invalid_tool_component`, `invalid_rule_index`, `invalid_artifact_index`, `sarif_result_limit` | SARIF report rejected |
+| `unsupported_manifest`, `invalid_producer_metadata`, `outside_manifest_folder`, `missing_report_file`, `snapshot_mismatch` | Run manifest version or keys unsupported, an invalid entry, a report outside the manifest folder, a missing file, or `--revision` differs |
+
+A local file that a built-in check cannot parse gives an error, and a `container_coverage` or `parser_coverage` reason, named after the exception class: `SyntaxError.line-N` (also `IndentationError`, `TabError`) for Python; `ValueError.sql_lexer_error` or `ValueError.sql_parser_error` for SQL; `ValueError.mojo_syntax_unsupported` for Mojo (a missing grammar is skipped with `grammar_not_configured`); `ValueError.invalid_template_input` (a NUL byte) or `ValueError.unsupported_template_syntax` for Jinja; and `ImportError.missing_optional_parser` or `ModuleNotFoundError.missing_optional_parser` when an installed SQLFluff, tree-sitter or Jinja2 package fails to import (an absent one is skipped; a missing PyYAML gives `compose_parser_unavailable`). Other exceptions keep the bare class name. Compose reasons are listed with the [Compose checks](detection-rules.md#docker-and-compose).
 
 ## Outputs and SBOMs
 
@@ -198,7 +222,8 @@ Check the new report's errors and imports. A saved report without producer error
 is marked `imported`. Another depth warning means analysis is still partial.
 
 A Compose reason such as `compose_interpolation.line-12` points to the YAML
-scalar on line 12 of the file in the scan error. CRAB leaves that value unresolved.
+scalar on line 12 of the file in the scan error. Other `.line-N` reasons
+([Compose](detection-rules.md#docker-and-compose), `SyntaxError.line-N`) give the line the same way. CRAB leaves that value unresolved.
 To check defaults offline, copy the file to an isolated directory as `compose.yaml`,
 substitute the declared defaults in the copy, and scan that directory with
 `crab-risk-scan scan DIRECTORY --engines none`. Record the result as default-only.

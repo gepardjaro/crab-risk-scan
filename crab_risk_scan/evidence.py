@@ -13,6 +13,51 @@ LEVELS = ("critical", "high", "medium", "low", "info", "unknown")
 INVALID = (KeyError, TypeError, AttributeError, ValueError, OSError, RecursionError, IndexError)
 CATEGORIES = {"Claws": "sast", "Sniffer": "secrets", "Burrow": "iac", "Shell": "sca", "Exoskeleton": "container"}
 SOURCE_LIMIT = 16 * 1024 * 1024
+# Fixed detail tokens for CRAB's own ValueError messages; the message is only looked up, never copied.
+VALUE_ERRORS = {
+    "invalid span": "invalid_span", "invalid columns": "invalid_columns", "invalid offset": "invalid_offset",
+    "unsupported trace step": "unsupported_trace_step", "invalid trace endpoints": "invalid_trace_endpoints",
+    "missing trace sink": "missing_trace_sink", "invalid Checkov summary": "invalid_checkov_summary",
+    "unexpected unattributed checks": "unexpected_unattributed_checks",
+    "invalid Checkov framework": "invalid_checkov_framework",
+    "invalid Dockerfile resource": "invalid_dockerfile_resource",
+    "invalid resource address": "invalid_resource_address", "unsupported Trivy document": "unsupported_trivy_document",
+    "missing or ambiguous manifest digest": "ambiguous_manifest_digest",
+    "expected vulnerability-only report": "expected_vulnerability_report",
+    "invalid package URL": "invalid_package_url", "expected OSV lockfile": "expected_osv_lockfile",
+    "invalid tool component": "invalid_tool_component", "invalid rule index": "invalid_rule_index",
+    "invalid artifact index": "invalid_artifact_index", "unsupported SARIF version": "unsupported_sarif_version",
+    "SARIF result limit": "sarif_result_limit",
+    "expected regular file": "not_regular_file", "file size limit": "size_limit",
+    "expected JSON array": "expected_array", "expected JSON object": "expected_object",
+    "invalid identifier": "invalid_identifier", "invalid text": "invalid_text", "invalid path": "invalid_path",
+    "network path": "network_path", "parent traversal": "parent_traversal",
+    "path outside the target": "path_outside_target", "invalid trace path": "invalid_trace_path",
+    "incomplete data flow": "incomplete_data_flow", "invalid data flow location": "invalid_data_flow_location",
+    "invalid position": "invalid_position", "invalid number": "invalid_number",
+    "unsupported manifest": "unsupported_manifest", "invalid producer metadata": "invalid_producer_metadata",
+    "report outside manifest folder": "outside_manifest_folder", "report file required": "missing_report_file",
+    "invalid repository URL": "invalid_repository_url", "snapshot mismatch": "snapshot_mismatch",
+    "version mismatch": "version_mismatch", "unexpected Checkov framework": "unexpected_checkov_framework"}
+VALUE_ERRORS.update({f"non-standard JSON constant {name}": "non_standard_json_constant"
+                     for name in ("NaN", "Infinity", "-Infinity")})
+ERROR_CLASSES = {json.JSONDecodeError: "json_syntax", UnicodeDecodeError: "json_encoding",
+                 RecursionError: "nesting_limit", KeyError: "missing_field", TypeError: "unexpected_type",
+                 AttributeError: "unexpected_type", IndexError: "unexpected_type", FileNotFoundError: "not_found",
+                 PermissionError: "permission_denied", OSError: "unreadable"}
+
+
+def error_detail(exc):
+    """A fixed token naming why `exc` rejected an input, or None; never text taken from the exception."""
+    if type(exc) is ValueError:
+        message = exc.args[0] if len(exc.args) == 1 else None
+        return VALUE_ERRORS.get(message) if type(message) is str else None
+    return next((ERROR_CLASSES[cls] for cls in type(exc).__mro__ if cls in ERROR_CLASSES), None)
+
+
+def error_reason(base, exc):
+    detail = error_detail(exc)
+    return f"{base}.{detail}" if detail else base
 
 
 def reject_constant(name):

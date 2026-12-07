@@ -32,6 +32,14 @@ TEMPLATES = ("technical", "executive")
 PARSERS = {"sql": (("sqlfluff",), (".sql",)), "mojo": (("tree_sitter",), (".mojo", ".🔥")),
            "jinja": (("jinja2",), (".j2", ".jinja", ".jinja2"))}
 FAMILIES = {suffix: family for family, (_, suffixes) in PARSERS.items() for suffix in suffixes}
+# Fixed messages raised by CRAB's own parser checks -> detail token. Looked up by exact type, never copied.
+PARSER_ERRORS = {(ValueError, "SQL lexer error"): "sql_lexer_error",
+                 (ValueError, "SQL parser error"): "sql_parser_error",
+                 (ImportError, "Mojo grammar required"): "mojo_grammar_required",
+                 (ValueError, "Mojo syntax unsupported"): "mojo_syntax_unsupported",
+                 (ValueError, "invalid template input"): "invalid_template_input",
+                 (ValueError, "unsupported template syntax"): "unsupported_template_syntax"}
+OPTIONAL_MODULES = frozenset(m for modules, _ in PARSERS.values() for m in modules)
 
 
 @dataclass
@@ -79,6 +87,18 @@ def _record(scope, findings, reasons, targets=1):
     if reasons:
         scope["reasons"] = sorted(set(scope["reasons"]).union(reasons))
     scope["status"] = "partial" if scope["reasons"] else "complete"
+
+
+def parser_error(exc):
+    """`<class>` or `<class>.<detail>` for a local parser failure; no text taken from the exception."""
+    base = type(exc).__name__
+    message = exc.args[0] if len(exc.args) == 1 and type(exc.args[0]) is str else None
+    detail = PARSER_ERRORS.get((type(exc), message))
+    if detail is None and isinstance(exc, ImportError) and type(exc.name) is str:
+        detail = "missing_optional_parser" if exc.name.partition(".")[0] in OPTIONAL_MODULES else None
+    if detail is None and isinstance(exc, SyntaxError) and type(exc.lineno) is int and exc.lineno > 0:
+        detail = f"line-{exc.lineno}"
+    return f"{base}.{detail}" if detail else base
 
 
 def missing_parser(family, grammar=None):
@@ -162,11 +182,12 @@ def scan(root, *, grammar=None, strict=False):
                         findings.append(dict(path=rel, **{k: v for k, v in asdict(hit).items() if v is not None}))
                     scanned += 1
                 except (SyntaxError, ValueError, RecursionError, OSError, ImportError, AttributeError) as exc:
-                    errors.append({"path": rel, "reason": type(exc).__name__})
+                    reason = parser_error(exc)
+                    errors.append({"path": rel, "reason": reason})
                     if scope:
-                        _record(coverage[scope], 0, [type(exc).__name__])
+                        _record(coverage[scope], 0, [reason])
                     if family:
-                        _record(parsers[family], 0, [type(exc).__name__])
+                        _record(parsers[family], 0, [reason])
     for family, count in skipped.items():
         if count:
             # Recorded like an engine that `auto` skips: no findings, never a clean result.
