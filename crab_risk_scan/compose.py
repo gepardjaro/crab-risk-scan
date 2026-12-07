@@ -18,6 +18,7 @@ _ID = re.compile(r"[a-zA-Z0-9._-]+")
 _TAG = "tag:yaml.org,2002:"
 _INVALID = "compose_invalid"
 _OVERRIDE = "compose_override"
+_EXPANDED = 100000
 _HIGH_CAPS = frozenset("ALL BPF CHECKPOINT_RESTORE DAC_OVERRIDE DAC_READ_SEARCH MKNOD NET_ADMIN NET_RAW "
                        "PERFMON SYS_ADMIN SYS_BOOT SYS_MODULE SYS_PTRACE SYS_RAWIO SYS_TIME SYSLOG".split())
 _OTHER_CAPS = frozenset("AUDIT_CONTROL AUDIT_READ AUDIT_WRITE BLOCK_SUSPEND CHOWN FOWNER FSETID IPC_LOCK "
@@ -47,19 +48,17 @@ def _loader():
     import yaml
 
     class ComposeLoader(yaml.BaseLoader):
-        # Compose YAML nodes only, never construct objects. An alias is an opaque
-        # token at its use site, not a second traversal of an attacker-controlled graph.
+        # Compose YAML nodes only, never construct objects. An alias returns the
+        # shared anchored node; _expand copies it under a budget before inspection.
         depth = nodes = 0
 
         def compose_node(self, parent, index):
             self.nodes += 1
             if self.depth >= 64 or self.nodes > 25000:
                 raise _LimitError
-            if self.check_event(yaml.AliasEvent):
-                event = self.get_event()
-                if event.anchor not in self.anchors:
-                    raise yaml.YAMLError
-                return yaml.ScalarNode("!alias", "", event.start_mark, event.end_mark)
+            if not self.check_event(yaml.AliasEvent):
+                # Compose lets a later anchor redefine an earlier name; PyYAML would reject it.
+                self.anchors.pop(self.peek_event().anchor, None)
             self.depth += 1
             try:
                 return super().compose_node(parent, index)
@@ -67,6 +66,66 @@ def _loader():
                 self.depth -= 1
 
     return ComposeLoader
+
+
+def _merge_key(node):
+    # Only a plain << is a merge key; a quoted one is an ordinary key.
+    return node.id == "scalar" and node.tag == _TAG + "str" and node.style is None and node.value == "<<"
+
+
+def _key(node):
+    return (node.tag, node.value) if node.id == "scalar" else id(node)
+
+
+def _expand(root, reasons):
+    """Resolve aliases and merge keys within one file into a tree of at most _EXPANDED nodes.
+
+    Copying shared nodes bounds every later traversal, so an alias bomb stops at the budget.
+    Compose rejects cyclic anchors, repeated merge keys and non-mapping merge values.
+    """
+    import yaml
+
+    budget = [_EXPANDED]
+    active = set()
+
+    def walk(node, depth):
+        budget[0] -= 1
+        if budget[0] < 0 or depth >= 64:
+            raise _LimitError
+        if node.id == "scalar":
+            return node
+        if id(node) in active:
+            raise yaml.YAMLError("cyclic alias")
+        active.add(id(node))
+        try:
+            if node.id == "sequence":
+                return yaml.SequenceNode(node.tag, [walk(item, depth + 1) for item in node.value],
+                                         node.start_mark, node.end_mark, node.flow_style)
+            pairs, sources = [], None
+            for key, value in node.value:
+                if not _merge_key(key):
+                    pairs.append((walk(key, depth + 1), walk(value, depth + 1)))
+                    continue
+                if sources is not None:
+                    raise yaml.YAMLError("repeated merge key")
+                merged = walk(value, depth + 1)
+                sources = merged.value if merged.id == "sequence" else [merged]
+                if merged.id == "scalar" or any(item.id != "mapping" for item in sources):
+                    raise yaml.YAMLError("merge value is not a mapping")
+                if merged.tag not in {_TAG + "map", _TAG + "seq"} or any(item.tag != _TAG + "map" for item in sources):
+                    reasons.add(_OVERRIDE)  # A tagged merge source is not a plain mapping.
+                    sources = []
+            # Explicit keys win, then earlier merge sources over later ones. Duplicates
+            # inside one mapping stay visible so the field reader can reject them.
+            seen = {_key(key) for key, _ in pairs}
+            for source in sources or ():
+                pairs.extend((key, value) for key, value in source.value if _key(key) not in seen)
+                seen.update(_key(key) for key, _ in source.value)
+            return yaml.MappingNode(node.tag, pairs, node.start_mark, node.end_mark, node.flow_style)
+        finally:
+            active.discard(id(node))
+
+    return walk(root, 0) if root is not None else None
 
 
 _NODE_TAGS = {"mapping": _TAG + "map", "sequence": _TAG + "seq", "scalar": _TAG + "str"}
@@ -100,9 +159,7 @@ def _fields(node, reasons):
             key = _scalar(key_node, reasons)
             if key is None:
                 continue
-            if key == "<<":
-                reasons.add(_OVERRIDE)
-            elif key in fields:
+            if key in fields:
                 duplicates.add(key)
                 reasons.add(_INVALID)
             else:
@@ -140,7 +197,8 @@ def _socket_source(mount, volumes, reasons):
         if not _absolute(target) or (modes and not set(modes.split(",")) <= _VOLUME_MODES):
             reasons.add(_INVALID)
             return None
-        if _absolute(source) or source.startswith(("./", "../", "~/")):
+        # Compose binds any source that starts with ".", "/" or "~" (".", ".env", "~").
+        if _absolute(source) or source.startswith((".", "~")):
             return mount if _socket(source) else None
         if _ID.fullmatch(source):
             volumes.add(source)
@@ -253,14 +311,15 @@ def inspect_compose(source, path):
         import yaml
     except ImportError:
         return [], ["compose_parser_unavailable"]
+    reasons = set()
     try:
-        root = yaml.compose(source, Loader=_loader())
+        root = _expand(yaml.compose(source, Loader=_loader()), reasons)
     except _LimitError:
         return [], ["compose_limit"]
     except (yaml.YAMLError, ValueError, RecursionError):
         return [], [_INVALID]
 
-    hits, volumes, reasons = [], set(), set()
+    hits, volumes = [], set()
     document = _fields(root, reasons)
     if "override" in Path(path).name.lower().split(".")[1:-1] or "include" in document:
         reasons.add(_OVERRIDE)

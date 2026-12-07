@@ -137,12 +137,80 @@ volumes:
 
     def test_overrides_are_not_silently_assumed_resolved(self):
         for field in ("extends: {file: not-read.yml, service: other}", "volumes_from: [other]",
-                      "cap_add: !override [ALL]", "privileged: *inherited"):
+                      "cap_add: !override [ALL]", "<<: !reset {}"):
             with self.subTest(field=field):
-                source = "x-privileged: &inherited true\nservices:\n  app:\n    " + field
+                source = "services:\n  app:\n    " + field
                 self.assertEqual(inspect_compose(source, "compose.yaml"), ([], ["compose_override"]))
         self.assertEqual(inspect_compose("services: {app: {privileged: false}}", "docker-compose.override.yml"),
                          ([], ["compose_override"]))
+
+    def test_short_syntax_bind_sources(self):
+        # Compose binds a short-syntax source that starts with ".", "/" or "~" (#124).
+        for mount in (".:/app", "..:/app", "~:/home", ".env:/app/.env", "./x:/app", "~/data:/data"):
+            with self.subTest(mount=mount):
+                self.assertEqual(inspect_compose(f"services: {{app: {{volumes: ['{mount}']}}}}", "compose.yml"), ([], []))
+        for mount in (".run/docker.sock:/var/run/docker.sock", "~/docker.sock:/api.sock", "..:/run/docker.sock"):
+            with self.subTest(mount=mount):
+                hits, reasons = inspect_compose(f"services: {{app: {{volumes: ['{mount}']}}}}", "compose.yml")
+                expected = [] if mount.startswith("..:") else ["CRAB-COMPOSE-002"]
+                self.assertEqual(([h.rule for h in hits], reasons), (expected, []))
+
+    def test_anchors_and_merge_keys_are_resolved_within_the_file(self):
+        source = """x-base: &base
+  privileged: true
+  pid: host
+x-caps: &caps [SYS_ADMIN]
+x-mount: &mount {type: bind, source: /var/run/docker.sock}
+x-nested: &nested
+  <<: *base
+  ipc: host
+services:
+  web:
+    <<: *base
+    cap_add: *caps
+    volumes:
+      - <<: *mount
+        target: /api
+  worker:
+    pid: private
+    <<: [*nested, {privileged: false, ipc: private}]
+"""
+        hits, reasons = inspect_compose(source, "compose.yml")
+        self.assertEqual(reasons, [])
+        # A merged value is reported where it is declared, under each service that uses it.
+        self.assertEqual(sorted((h.resource, h.rule, h.line) for h in hits), [
+            ("web", "CRAB-COMPOSE-001", 2), ("web", "CRAB-COMPOSE-002", 5), ("web", "CRAB-COMPOSE-003", 3),
+            ("web", "CRAB-COMPOSE-004", 4), ("worker", "CRAB-COMPOSE-001", 2), ("worker", "CRAB-COMPOSE-003", 8),
+        ])
+        clean = """x-base: &base {privileged: true, network_mode: host}
+x-safe: &safe {privileged: false}
+x-meta: {"<<": *base}
+services:
+  app:
+    privileged: false
+    <<: [*safe, *base]
+    network_mode: bridge
+  later: &later {image: example}
+  last:
+    <<: *later
+"""
+        self.assertEqual(inspect_compose(clean, "compose.yml"), ([], []))
+
+    def test_redefined_anchor_uses_the_latest_definition(self):
+        source = "x-a: &a {privileged: false}\nx-b: &a {privileged: true}\nservices: {app: {<<: *a}}"
+        hits, reasons = inspect_compose(source, "compose.yml")
+        self.assertEqual(([(h.rule, h.line) for h in hits], reasons), ([("CRAB-COMPOSE-001", 2)], []))
+
+    def test_unresolvable_merges_and_alias_bombs(self):
+        for invalid in ("x-a: &a {b: *a}\nservices: {}", "x-a: &a {<<: *a}\nservices: {}",
+                        "x-a: &a {}\nservices: {app: {<<: *a, <<: *a}}", "services: {app: {<<: 1}}",
+                        "x-a: &a [x]\nservices: {app: {<<: *a}}", "services: {app: {<<: [{}, x]}}"):
+            with self.subTest(invalid=invalid):
+                self.assertEqual(inspect_compose(invalid, "compose.yml"), ([], ["compose_invalid"]))
+        bomb = ["a0: &a0 [x, x, x, x, x, x, x, x, x, x]"]
+        bomb += [f"a{i}: &a{i} [{', '.join([f'*a{i - 1}'] * 10)}]" for i in range(1, 9)]
+        bomb = "x-bomb:\n" + "".join(f"  {line}\n" for line in bomb) + "services: {app: {cap_add: *a8}}"
+        self.assertEqual(inspect_compose(bomb, "compose.yml"), ([], ["compose_limit"]))
 
     def test_malformed_documents_and_ambiguous_values(self):
         for invalid in ("", "services:\n  app: [", "services: []", "services: {app: *undefined}",
