@@ -89,4 +89,13 @@ For offline container checks, install `crab-risk-scan[compose]` (included in the
 `crab-risk-scan scan ./checkout --engines none --image-archive ./image.oci.tar`.
 See the [container detection rules and limits](docs/detection-rules.md). Omit the archive for source checks only.
 
-[Roadmap](docs/roadmap.md) · [Gap analysis](docs/gap-analysis.md) · [Architecture](docs/architecture.md) · [Integrations](docs/integrations.md) · [Reporting](docs/reporting.md) · [CI](docs/ci.md) · [Server](docs/server.md) · [API](docs/api.md) · [WebUI](docs/webui.md) · [Language coverage](docs/coverage.md) · [Contributor workflows](AGENTS.md) · [Apache-2.0 license](LICENSE)
+[Roadmap](docs/roadmap.md) · [Gap analysis](docs/gap-analysis.md) · [Architecture](docs/architecture.md) · [Integrations](docs/integrations.md) · [Reporting](docs/reporting.md) · [CI](docs/ci.md) · [Server](docs/server.md) · [API](docs/api.md) · [WebUI](docs/webui.md) · [Language coverage](docs/coverage.md) · [Contributor workflows](AGENTS.md) · [Software license](LICENSE) · [Documentation license](docs/LICENSE.md)
+
+## License
+
+Copyright 2026 Jarno Hurme.
+
+- **Software:** Source code, executable examples, scripts, rules and configuration are licensed under the [Apache License 2.0](LICENSE).
+- **Architecture and documentation:** Original project documentation, architecture descriptions and diagrams are licensed under the [Creative Commons Attribution 4.0 International (CC BY 4.0)](docs/LICENSE.md) license, except where otherwise noted.
+
+Third-party material retains its applicable license and attribution notices. Previously granted license rights are unaffected.
