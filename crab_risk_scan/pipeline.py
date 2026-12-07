@@ -132,13 +132,12 @@ def scan(root, *, grammar=None, strict=False):
                     if check is None:
                         continue
                     family = FAMILIES.get(path.suffix.lower())
-                if family and missing[family]:
-                    if path.is_file() and not path.is_symlink():
-                        skipped[family] += 1
-                    continue
                 rel = path.relative_to(root).as_posix()
                 try:
                     if not stat.S_ISREG(path.lstat().st_mode):
+                        continue
+                    if family and missing[family]:
+                        skipped[family] += 1
                         continue
                     with path.open("rb") as stream:
                         raw = stream.read(LIMIT + 1)
