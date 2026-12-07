@@ -129,6 +129,8 @@ Checkov now reports producer version `3.2.495+crab.1`. Against a baseline produc
 
 Opengrep now reports pack revision `crab-opengrep-v2`. A missing finding from a v1 baseline is unverified until a comparable baseline is available. The DOM and React rules keep their IDs and now locate the assigned value. Multi-line findings can change fingerprint. A traced HTML write supersedes its structural review and may require a new exception review.
 
+On Windows, the PSScriptAnalyzer engine no longer passes `-ExecutionPolicy Bypass`. Previously that Process-scope override ran the exporter despite a stricter `CurrentUser` or `LocalMachine` policy; Group Policy always took precedence. Under such a policy the input is now `failed` with reason `execution_policy` and the scan exits 2. To keep PowerShell coverage, choose one of the [supported options](integrations.md#powershell-execution-policy) for the scanner account or job.
+
 ## Planned Docker and OCI work
 
 GitHub milestones group upcoming work separately from the implementation phases above. See the [rule catalog](detection-rules.md) and [coverage guide](coverage.md) for current behavior.

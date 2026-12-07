@@ -16,7 +16,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
-from crab_risk_scan import engines
+from crab_risk_scan import engines, pipeline, runner
 from crab_risk_scan.pipeline import ScanOptions
 from crab_risk_scan import rules
 
@@ -146,15 +146,36 @@ class CommandTests(Folder):
         self.assertTrue(all(Path(f).is_relative_to(self.target) and f.endswith(".sh") for f in files))
 
     def test_psscriptanalyzer(self):
+        # Regression (#95): the run must not override the host execution policy on any platform.
         manifest = self.base / "trusted" / "PSScriptAnalyzer.psd1"
         ctx, (command,) = self.build("psscriptanalyzer", module_manifest=manifest)
-        argv = command.argv
-        self.assertIn("-NoProfile", argv)
-        self.assertEqual(argv[argv.index("-File") + 1], str(engines.PSSA_SCRIPT))
+        self.assertEqual(command.argv, [str(ctx.executable), "-NoLogo", "-NoProfile", "-NonInteractive", "-Command",
+                                        engines.PSSA_COMMAND])
+        self.assertNotIn("executionpolicy", " ".join(command.argv).lower())
+        self.assertNotIn("bypass", " ".join(command.argv).lower())
         self.assertTrue(engines.PSSA_SCRIPT.is_file())
-        self.assertEqual(argv[-5:-3], [str(self.target), str(ctx.report)])
-        self.assertIn("PSAvoidUsingPlainTextForPassword", argv[-3].split(","))
-        self.assertEqual(argv[-2:], ["-ModuleManifest", str(manifest)])
+        with mock.patch.dict(os.environ):
+            os.environ.pop("PSExecutionPolicyPreference", None)
+            env = engines.REGISTRY["psscriptanalyzer"].env(ctx)
+        self.assertEqual(env, {"CRAB_PSSA_SCRIPT": str(engines.PSSA_SCRIPT), "CRAB_PSSA_SOURCE": str(self.target),
+                               "CRAB_PSSA_REPORT": str(ctx.report), "CRAB_PSSA_RULES": ",".join(engines.PSSA_RULES),
+                               "CRAB_PSSA_MANIFEST": str(manifest)})
+        self.assertIn("PSAvoidUsingPlainTextForPassword", env["CRAB_PSSA_RULES"].split(","))
+        self.assert_private(ctx, [env["CRAB_PSSA_REPORT"]])
+        # Target paths reach pwsh only as variable values, never as command text.
+        for name in ("CRAB_PSSA_SCRIPT", "CRAB_PSSA_SOURCE", "CRAB_PSSA_REPORT", "CRAB_PSSA_RULES",
+                     "CRAB_PSSA_MANIFEST"):
+            self.assertIn(f"$env:{name}", engines.PSSA_COMMAND)
+
+    def test_pssa_forwards_the_process_execution_policy_unchanged(self):
+        ctx, _ = self.build("psscriptanalyzer", module_manifest=self.base / "PSScriptAnalyzer.psd1")
+        for value in ("AllSigned", "Undefined", "not-a-policy"):
+            with self.subTest(value=value), mock.patch.dict(os.environ, {"PSExecutionPolicyPreference": value}):
+                # pwsh parses the value itself: an invalid or Undefined value means Restricted there too.
+                self.assertEqual(engines.REGISTRY["psscriptanalyzer"].env(ctx)["PSExecutionPolicyPreference"],
+                                 value)
+                self.assertNotIn("PSEXECUTIONPOLICYPREFERENCE",
+                                 {k.upper() for k in engines.isolated_env(self.workspace())})
 
     def test_pssa_probe_and_scan_use_only_the_installed_manifest(self):
         version = engines.load_lock()["engines"]["psscriptanalyzer"]["version"]
@@ -164,6 +185,9 @@ class CommandTests(Folder):
         for path in (trusted, shadow):
             path.parent.mkdir(parents=True)
             path.write_text("@{}")
+        # Target-provided exporter and analyzer settings must not be selected either.
+        (self.target / engines.PSSA_SCRIPT.name).write_text("exit 0\n")
+        (self.target / "PSScriptAnalyzerSettings.psd1").write_text("@{ ExcludeRules = @('*') }\n")
         with mock.patch.dict(os.environ, {"CRAB_ENGINE_DIR": str(self.base / "tools/bin"),
                                           "PSModulePath": str(self.target), "PSMODULEPATH": str(self.target)}):
             manifest = engines.pssa_manifest(self.target)
@@ -172,8 +196,14 @@ class CommandTests(Folder):
                 self.assertEqual(engines.tool_version("psscriptanalyzer", "pwsh", target=self.target,
                                                       module_manifest=manifest), version)
                 self.assertEqual(probe.call_args.kwargs["env"], {"CRAB_PSSA_MANIFEST": str(trusted)})
-            _, (command,) = self.build("psscriptanalyzer", module_manifest=manifest)
-            self.assertEqual(command.argv[-1], str(trusted))
+            ctx, (command,) = self.build("psscriptanalyzer", module_manifest=manifest)
+            env = engines.REGISTRY["psscriptanalyzer"].env(ctx)
+            self.assertEqual(env["CRAB_PSSA_MANIFEST"], str(trusted))
+            self.assertEqual(env["CRAB_PSSA_SCRIPT"], str(engines.PSSA_SCRIPT))
+            self.assertFalse(engines.PSSA_SCRIPT.is_relative_to(self.target))
+            inside = [value for value in [*command.argv, *env.values()] if Path(value).is_absolute()
+                      and Path(value).resolve().is_relative_to(self.target)]
+            self.assertEqual(inside, [str(self.target)])
             self.assertNotIn("PSMODULEPATH", {k.upper() for k in engines.isolated_env(self.workspace())})
             trusted.unlink()
             try:
@@ -599,3 +629,161 @@ class DeadlineTests(Folder):
         started = time.monotonic()
         self.assertEqual(engines.run_engine(engine, ctx, 1), ("failed", "timeout"))
         self.assertLess(time.monotonic() - started, 2.5)
+
+
+CANARY = "CRAB-PSSA-CANARY-7f3c"
+DOCUMENTS_FOLDER = engines._documents_folder
+
+
+class PowerShellPolicyBlockTests(Folder):
+    """A host execution policy that refuses the packaged exporter fails the input with a fixed reason (#95)."""
+
+    def test_policy_exit_maps_to_execution_policy(self):
+        work = self.workspace()
+        ctx = context("psscriptanalyzer", self.target, work, module_manifest=self.base / "PSScriptAnalyzer.psd1")
+        engine = engines.REGISTRY["psscriptanalyzer"]
+        for code, expected in ((engines.PSSA_POLICY_EXIT, ("failed", "execution_policy")),
+                               (1, ("failed", "exit_status")), (0, ("failed", "missing_report"))):
+            with self.subTest(code=code), mock.patch.object(engines, "run_isolated",
+                                                             return_value=engines.Outcome(code)):
+                self.assertEqual(engines.run_engine(engine, ctx, 60), expected)
+
+    def scan(self, *, policy_available=True):
+        target = self.base / "checkout"
+        target.mkdir()
+        (target / "client.py").write_text("import ssl\ncontext = ssl._create_unverified_context()\n")
+        (target / "deploy.ps1").write_text("param([string] $Password)\n")
+        marker = self.base / "child-ran"
+        # Stands in for a refused pwsh run that writes diagnostics quoting the target.
+        child = (f"import pathlib, sys; pathlib.Path({str(marker)!r}).touch(); "
+                 f"print({CANARY!r}, {str(target)!r}); print({CANARY!r}, {str(target)!r}, file=sys.stderr); "
+                 f"sys.exit({engines.PSSA_POLICY_EXIT})")
+        engine = engines.REGISTRY["psscriptanalyzer"]
+        blocked = engines.Engine(engine.name, engine.producer, engine.tool, engine.rule_pack,
+                                 lambda ctx: [engines.Command([sys.executable, "-c", child])], engine.classify,
+                                 engine.applicable, engine.env, engine.failure_reasons)
+        with mock.patch.dict(engines.REGISTRY, {"psscriptanalyzer": blocked}), \
+                mock.patch.object(engines, "discover", return_value=(Path(sys.executable), None)), \
+                mock.patch.object(engines, "tool_version", return_value="1.24.0"), \
+                mock.patch.object(engines, "pssa_manifest", return_value=self.base / "PSScriptAnalyzer.psd1"), \
+                mock.patch.object(engines, "provide_powershell_policy", return_value=policy_available):
+            result = pipeline.execute(ScanOptions(target, engines="psscriptanalyzer",
+                                                  cache_dir=self.base / "cache"))
+        return target, marker, result
+
+    def test_blocked_exporter_makes_coverage_incomplete_without_leaking_diagnostics(self):
+        target, marker, result = self.scan()
+        self.assertTrue(marker.exists())
+        report = result.report
+        entry, = report["imports"]
+        self.assertEqual((entry["producer"], entry["origin"], entry["status"], entry["reason"]),
+                         ("psscriptanalyzer", "engine", "failed", "execution_policy"))
+        self.assertIn({"input": 1, "producer": "psscriptanalyzer", "reason": "producer_failed"}, report["errors"])
+        self.assertEqual(result.exit_code, 2)
+        self.assertEqual({(f["producer"], f["path"]) for f in report["findings"]}, {("crab", "client.py")})
+        summary = "\n".join(runner.summary_lines(report, exit_code=result.exit_code))
+        self.assertIn("psscriptanalyzer failed (execution_policy)", summary)
+        for text in (json.dumps(report), summary):
+            self.assertNotIn(CANARY, text)
+            self.assertNotIn(str(target), text)
+
+    def test_unreadable_user_policy_fails_before_pwsh_runs(self):
+        _, marker, result = self.scan(policy_available=False)
+        self.assertFalse(marker.exists())
+        entry, = result.report["imports"]
+        self.assertEqual((entry["status"], entry["reason"]), ("failed", "execution_policy_unreadable"))
+        self.assertEqual(result.exit_code, 2)
+
+
+@unittest.skipIf(os.name == "nt", "covered by PowerShellUserPolicyTests")
+class PowerShellUserPolicyElsewhereTests(Folder):
+    def test_policy_is_not_mirrored_outside_windows(self):
+        work = self.workspace()
+        self.assertTrue(engines.provide_powershell_policy(work, self.target))
+        self.assertEqual(list(work.home.iterdir()), [])
+
+
+@unittest.skipUnless(os.name == "nt", "PowerShell enforces execution policies only on Windows")
+class PowerShellUserPolicyTests(Folder):
+    """The private USERPROFILE hides the CurrentUser scope; CRAB copies it so pwsh still applies it."""
+
+    def setUp(self):
+        super().setUp()
+        self.home = self.base / "operator"
+        self.config = self.home / "Documents" / "PowerShell" / "powershell.config.json"
+        self.config.parent.mkdir(parents=True)
+        self.work = self.workspace()
+        for patcher in (mock.patch.dict(os.environ, {"USERPROFILE": str(self.home)}),
+                        mock.patch.object(engines, "_documents_folder",
+                                          side_effect=lambda env: Path(env["USERPROFILE"]) / "Documents")):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def provide(self):
+        return engines.provide_powershell_policy(self.work, self.target)
+
+    def mirrored(self):
+        path = self.work.home / "Documents" / "PowerShell" / "powershell.config.json"
+        return json.loads(path.read_text(encoding="utf-8")) if path.exists() else None
+
+    def test_policy_entries_are_copied_unchanged(self):
+        script = {"ExecutionPolicy": "Restricted", "EnableScripts": True}
+        for key in ("Microsoft.PowerShell:ExecutionPolicy", "microsoft.powershell:executionpolicy"):
+            with self.subTest(key=key):
+                self.config.write_text(json.dumps({
+                    key: "AllSigned", "PowerShellPolicies": {"ScriptExecution": script, "ModuleLogging": {}},
+                    "PSModulePath": str(self.target), "ExperimentalFeatures": []}), encoding="utf-8")
+                self.assertTrue(self.provide())
+                self.assertEqual(self.mirrored(), {key: "AllSigned", "PowerShellPolicies": {"ScriptExecution": script}})
+
+    def test_configuration_without_policy_is_not_copied(self):
+        self.assertTrue(self.provide())
+        self.config.write_text('\ufeff{"PSModulePath": "C:\\\\modules"}', encoding="utf-8")
+        self.assertTrue(self.provide())
+        self.assertIsNone(self.mirrored())
+
+    def test_unusable_configuration_fails_closed(self):
+        oversize = '{"Microsoft.PowerShell:ExecutionPolicy": "Restricted"}' + " " * engines.POWERSHELL_CONFIG_LIMIT
+        for name, content in (("malformed", b"{"), ("array", b"[]"), ("encoding", b"\xff\xfe{"),
+                              ("oversize", oversize.encode())):
+            with self.subTest(name):
+                self.config.write_bytes(content)
+                self.assertFalse(self.provide())
+        self.config.unlink()
+        self.config.mkdir()
+        self.assertFalse(self.provide())
+        self.assertIsNone(self.mirrored())
+
+    def test_configuration_inside_the_target_fails_closed(self):
+        with mock.patch.dict(os.environ, {"USERPROFILE": str(self.target)}):
+            self.assertFalse(self.provide())
+        inside = self.target / "powershell.config.json"
+        inside.write_text('{"Microsoft.PowerShell:ExecutionPolicy": "Bypass"}')
+        try:
+            self.config.symlink_to(inside)
+        except OSError as exc:
+            self.skipTest(f"symlinks unavailable: {exc}")
+        self.assertFalse(self.provide())
+        self.assertIsNone(self.mirrored())
+
+    def test_absolute_documents_folder_is_left_to_pwsh(self):
+        self.config.write_text('{"Microsoft.PowerShell:ExecutionPolicy": "AllSigned"}')
+        documents = self.home / "Documents"
+        with mock.patch.object(engines, "_documents_folder", return_value=documents):
+            self.assertTrue(self.provide())
+        self.assertIsNone(self.mirrored())
+        with mock.patch.object(engines, "_documents_folder",
+                               side_effect=lambda env: documents if env is os.environ else None):
+            self.assertFalse(self.provide())
+
+    def test_documents_folder_expands_the_given_environment(self):
+        import winreg
+        cases = (("%USERPROFILE%\\Docs", winreg.REG_EXPAND_SZ, self.home / "Docs"),
+                 ("%UNDEFINED_CRAB_VAR%\\Docs", winreg.REG_EXPAND_SZ, None),
+                 (str(self.base / "Docs"), winreg.REG_SZ, self.base / "Docs"))
+        for value, kind, expected in cases:
+            with self.subTest(value=value), mock.patch("winreg.OpenKey"), \
+                    mock.patch("winreg.QueryValueEx", return_value=(value, kind)):
+                self.assertEqual(DOCUMENTS_FOLDER({"userprofile": str(self.home)}), expected)
+        with mock.patch("winreg.OpenKey", side_effect=OSError):
+            self.assertEqual(DOCUMENTS_FOLDER({"USERPROFILE": str(self.home)}), self.home / "Documents")
