@@ -222,13 +222,19 @@ class OutputTests(Folder):
         self.assertNotIn("incomplete", run.stderr)
 
     def test_error_summary_sanitises_hostile_paths(self):
-        run = cli("scan", self.broken_compose("repo/x\x1b[31m\n##[error]y"), "--engines", "none",
-                  "--output", self.base / "r.json")
-        self.assertEqual((run.returncode, run.stdout), (2, ""))
-        self.assertNotIn("\x1b", run.stderr)
-        lines = run.stderr.splitlines()
-        self.assertEqual(len(lines), 2)
-        self.assertTrue(lines[1].startswith("  x?[31m?# #[error]y/docker-compose.yml: compose_invalid"), lines)
+        # Windows file names cannot hold C0 controls such as ESC or a newline, but can hold C1 CSI.
+        names = {"x\x9b31m##[error]y": "  x?31m# #[error]y/docker-compose.yml: compose_invalid"}
+        if os.name != "nt":
+            names["x\x1b[31m\n##[error]y"] = "  x?[31m?# #[error]y/docker-compose.yml: compose_invalid"
+        for index, (name, expected) in enumerate(names.items()):
+            with self.subTest(expected=expected):
+                run = cli("scan", self.broken_compose(f"repo{index}/{name}"), "--engines", "none",
+                          "--output", self.base / f"r{index}.json")
+                self.assertEqual((run.returncode, run.stdout), (2, ""))
+                self.assertFalse({"\x1b", "\x9b"} & set(run.stderr))
+                lines = run.stderr.splitlines()
+                self.assertEqual(len(lines), 2)
+                self.assertTrue(lines[1].startswith(expected), lines)
 
     def test_error_lines_locations_and_cap(self):
         from crab_risk_scan.runner import error_lines
