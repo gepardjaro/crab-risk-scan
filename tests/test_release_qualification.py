@@ -44,3 +44,19 @@ class PublicDistributionTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp, patch.object(distribution, "urlopen", side_effect=responses), \
                 self.assertRaisesRegex(ValueError, "downloaded SHA-256 differs"):
             distribution.published("0.3.0", {name: digest}, Path(tmp), {})
+
+    def test_partial_upload_requires_matching_existing_file(self):
+        data = b"qualified wheel"
+        digest = hashlib.sha256(data).hexdigest()
+        hashes = {"wheel": digest, "sdist": "f" * 64}
+        for existing in (digest, "0" * 64):
+            entry = {"filename": "wheel", "url": "https://files.pythonhosted.org/wheel",
+                     "yanked": False, "digests": {"sha256": existing}}
+            release = {"info": {"version": "1", "name": distribution.PROJECT}, "urls": [entry]}
+            responses = [io.BytesIO(json.dumps(release).encode()), io.BytesIO(data)]
+            with tempfile.TemporaryDirectory() as tmp, patch.object(distribution, "urlopen", side_effect=responses):
+                if existing == digest:
+                    distribution.published("1", hashes, Path(tmp), {}, allow_partial=True)
+                else:
+                    with self.assertRaisesRegex(ValueError, "SHA-256 differs"):
+                        distribution.published("1", hashes, Path(tmp), {}, allow_partial=True)
