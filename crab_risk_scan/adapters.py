@@ -279,6 +279,9 @@ def checkov(doc, root):
         for row in failed:
             path = checkov_path(row, root)
             start, end = array(row["file_line_range"])
+            if start == 0 and type(start) is int and type(end) is int and end >= 0:
+                # File-level checks (e.g. a workflow without `permissions`) report [0, n]: no line.
+                start = end = None
             if framework == "secrets":
                 # Checkov names a secret finding by the SHA-1 of the secret value. That hash would let
                 # report readers verify guesses, so the resource is dropped like Gitleaks secrets.
@@ -300,8 +303,8 @@ def checkov(doc, root):
                 resource = f"/{path}.{instruction}"
                 if len(resource) > 512:  # path is already preserved separately
                     resource = f"Dockerfile.{instruction}"
-            elif not isinstance(resource, str) or not re.fullmatch(r"""[\w.:/@+\[\]"'=-]{1,512}""", resource):
-                raise ValueError("invalid resource address")
+            else:
+                resource = checkov_resource(resource)
             hit = source("checkov", "Burrow", row["check_id"], path,
                          start, end, row.get("severity") or "unknown", identity=resource)
             hit.update(resource=resource, framework=framework)
@@ -309,6 +312,14 @@ def checkov(doc, root):
                 hit["help_uri"] = row["guideline"]
             result.findings.append(hit)
     return result
+
+
+def checkov_resource(value):
+    """Resource names can come from target text, e.g. GitHub Actions `on(<workflow name>)`.
+    Keep a fixed character set and length rather than rejecting the whole report."""
+    if not isinstance(value, str) or not value:
+        raise ValueError("invalid resource address")
+    return re.sub(r"""[^\w.:/@+\[\]"'=() -]""", "_", value)[:512]
 
 
 def checkov_path(row, root):
@@ -408,8 +419,9 @@ def cvss_from_trivy(data):
 
 
 def trivy(doc, root, *, image=False):
-    expected = "container_image" if image else "filesystem"
-    if doc["SchemaVersion"] != 2 or doc["ArtifactType"] != expected:
+    # `trivy fs` labels a Git working tree "repository"; the report content is the same.
+    expected = {"container_image"} if image else {"filesystem", "repository"}
+    if doc["SchemaVersion"] != 2 or doc["ArtifactType"] not in expected:
         raise ValueError("unsupported Trivy document")
     digest = None
     if image:
