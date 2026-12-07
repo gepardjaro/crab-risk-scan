@@ -25,7 +25,36 @@
       "properties": {
         "dockerfile": {"$ref": "#/$defs/containerScope"},
         "compose": {"$ref": "#/$defs/containerScope"},
-        "image-config": {"$ref": "#/$defs/containerScope"}
+        "image-config": {"$ref": "#/$defs/containerScope"},
+        "image-packages": {"$ref": "#/$defs/containerScope"},
+        "image-secrets": {"$ref": "#/$defs/containerScope"},
+        "image-sbom": {"$ref": "#/$defs/containerScope"}
+      }
+    },
+    "image_archive": {
+      "type": "object", "additionalProperties": false,
+      "required": ["format"],
+      "properties": {
+        "format": {"enum": ["oci-layout", "oci-archive", "docker-archive"]},
+        "image_digest": {"$ref": "#/$defs/digest"},
+        "manifest_digest": {"$ref": "#/$defs/digest"},
+        "config_digest": {"$ref": "#/$defs/digest"},
+        "index_digest": {"$ref": "#/$defs/digest"},
+        "platform": {"$ref": "#/$defs/platform"},
+        "layers": {"type": "integer", "minimum": 0},
+        "candidates": {
+          "type": "array", "maxItems": 64,
+          "items": {
+            "type": "object", "additionalProperties": false,
+            "required": ["digest", "disposition"],
+            "properties": {
+              "digest": {"$ref": "#/$defs/digest"},
+              "platform": {"$ref": "#/$defs/platform"},
+              "disposition": {"enum": ["selected", "not_selected", "missing", "attestation", "unsupported"]}
+            }
+          }
+        },
+        "candidates_total": {"type": "integer", "minimum": 0}
       }
     },
     "imports": {"type": "array", "items": {"$ref": "#/$defs/import"}},
@@ -48,6 +77,8 @@
         "image_digest": {"type": "string", "pattern": "^sha256:[0-9a-f]{64}(?!\\n)$"}
       }
     },
+    "digest": {"type": "string", "pattern": "^sha256:[0-9a-f]{64}(?!\\n)$"},
+    "platform": {"type": "string", "pattern": "^[a-z0-9][a-z0-9._-]{0,31}(/[a-z0-9][a-z0-9._-]{0,31}){1,2}(?!\\n)$"},
     "level": {"enum": ["critical", "high", "medium", "low", "info", "unknown"]},
     "fingerprint": {"type": "string", "pattern": "^[0-9a-f]{64}(?!\\n)$"},
     "identifier": {"type": "string", "pattern": "^[\\w@.+:/~^!-]{1,256}(?!\\n)$"},

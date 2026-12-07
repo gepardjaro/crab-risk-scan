@@ -20,12 +20,16 @@ Use the [detection rule reference](detection-rules.md) to look up an emitted ID,
 | CloudFormation | The same engine reports `CKV_AWS_21` on an S3 bucket with suspended versioning. The [corrected template](../tests/fixtures/checkov/corrected/bucket.yaml) removes that finding. | This verifies the literal versioning property, not other bucket checks, unresolved parameters or deployed AWS state. |
 | Dockerfile | Final explicit `USER` in `Dockerfile`, `Dockerfile.*` and `*.Dockerfile`; pinned Checkov findings retain their upstream IDs. | A missing or unresolved final user is unknown, not evidence of root. |
 | Compose | Service-scoped privileged mode, socket mounts, host namespaces and explicit capability additions. | Requires the `compose` extra. Checks declarations, not the result of interpolation or merging deployment files. |
-| OCI image configuration | `--image-archive FILE` reads a local single-image OCI tar, verifies its manifest and configuration digests and checks the Linux runtime user. | No daemon, registry, layer extraction, package scan or deployment overrides. Unsupported cases are incomplete, not passes. |
+| Image archives | `--image-archive PATH` reads an OCI layout directory or tar, or a `docker save` tar (legacy or Docker 25 and later), selects one image (`--image-platform`, `--image-ref`), verifies every digest and checks the Linux runtime user (`image-config`). With Trivy installed, `image-packages` scans the OS and language packages of CRAB's verified copy; `--image-sbom` writes its Syft inventory (`image-sbom`). | No daemon, registry, running container or deployment overrides. Secrets inside layers are not scanned yet (`image-secrets` is always `skipped`, `image_secrets_unsupported`). zstd layers, compressed outer archives and foreign layers are unsupported. One platform per run. Unsupported cases are incomplete, not passes. |
 
 `container_coverage` records the native Dockerfile, Compose and image configuration scopes separately
-in JSON. `complete` with zero findings means evaluated; `skipped` means no applicable file or no archive
-supplied; `partial` records why the scope could not be fully evaluated and sets exit 2 even when another
-scope found a risk. Counts precede policy filtering. Checkov and Trivy keep their separate `imports` entries.
+in JSON, plus the `image-packages`, `image-secrets` and `image-sbom` capabilities when an archive is given.
+`complete` with zero findings means evaluated; `skipped` means no applicable file, no archive supplied, a
+capability that was not requested or selected, or one CRAB cannot provide yet; `partial` records why the scope
+could not be fully evaluated. A partial scope comes with a report error and sets exit 2 even when another scope
+found a risk. Only `not_applicable`, `no_image_archive` and `not_requested` skips leave the posture's coverage
+complete. Counts precede policy filtering. Checkov and Trivy keep their separate `imports` entries; the
+`image-packages` scope follows the archive's `trivy-image` input.
 See the [rule catalog](detection-rules.md), [mixed scan/CI fixture](../tests/test_container_scan.py),
 [live Checkov regression](../tests/test_live_infrastructure.py) and [network-isolated harness](../tests/deployment/smoke.py).
 

@@ -197,6 +197,24 @@ class Annotations(unittest.TestCase):
         [azure] = runner.azure_annotations(report, 1)
         self.assertTrue(azure.startswith("##vso[task.logissue type=warning;code=trivy-image/CVE-2099-1;]"))
 
+    def test_image_paths_are_not_annotated_as_checkout_files(self):
+        report = {"findings": [finding(path="usr/lib/libz.so.1", line=None, severity="high", producer="trivy-image",
+                                       rule="CVE-2099-2", image_digest="sha256:" + "e" * 64)]}
+        [line] = runner.github_annotations(report, 1)
+        self.assertNotIn("file=", line)
+        [azure] = runner.azure_annotations(report, 1)
+        self.assertNotIn("sourcepath=", azure)
+
+    def test_summary_names_the_analyzed_image(self):
+        report = copy.deepcopy(FIXTURE)
+        report["image_archive"] = {"format": "oci-archive", "image_digest": "sha256:" + "a" * 64,
+                                   "platform": "linux/arm64/v8", "candidates_total": 3, "candidates": [
+                                       {"digest": "sha256:" + "a" * 64, "disposition": "selected"},
+                                       {"digest": "sha256:" + "b" * 64, "disposition": "not_selected"},
+                                       {"digest": "sha256:" + "c" * 64, "disposition": "attestation"}]}
+        self.assertIn(f"Image archive: oci-archive, linux/arm64/v8, sha256:{'a' * 64}; "
+                      "2 other candidates not analyzed", runner.summary_lines(report, exit_code=0))
+
     def test_azure_annotations_from_fixture(self):
         lines = runner.azure_annotations(FIXTURE, 3)
         self.assertEqual(len(lines), 3)

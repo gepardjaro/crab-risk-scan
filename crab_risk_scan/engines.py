@@ -26,6 +26,7 @@ from pathlib import Path, PurePosixPath, PureWindowsPath
 
 from . import checkov_wheel
 from .evidence import token
+from .image_archive import ArchiveError
 from .rules import is_dockerfile
 
 PACKAGE = Path(__file__).resolve().parent
@@ -128,9 +129,19 @@ def executable_name(tool):
     return name + ".exe" if os.name == "nt" else name
 
 
+def _roots(target):
+    """Resolved untrusted roots: the checkout, plus an image layout directory for image archive jobs."""
+    if target is None:
+        return ()
+    return tuple(Path(item).resolve() for item in (target if isinstance(target, tuple) else (target,)))
+
+
 def _inside(path, target):
+    """Whether `path` lies inside the resolved `target`, or inside any root of a tuple of resolved roots."""
     if target is None:
         return False
+    if isinstance(target, tuple):
+        return any(_inside(path, root) for root in target)
     with contextlib.suppress(OSError):
         if Path(path).resolve().is_relative_to(target):
             return True
@@ -159,7 +170,7 @@ def engine_dirs():
 
 def discover(tool, explicit=None, target=None):
     """Return (path, None) or (None, reason). Executables inside the target are always rejected."""
-    target = Path(target).resolve() if target is not None else None
+    target = _roots(target)
     if explicit is not None:
         return (Path(explicit), None) if _usable(explicit, target) else (None, "invalid_engine_path")
     name = executable_name(tool)
@@ -230,7 +241,7 @@ def private_workspace(target=None, parent=None):
     """A private directory tree outside the target for one engine run."""
     root = Path(tempfile.mkdtemp(prefix="crab-engine-", dir=parent))
     try:
-        if target is not None and _inside(root, Path(target).resolve()):
+        if target is not None and _inside(root, _roots(target)):
             raise EngineError("the temporary directory is inside the scanned directory")
         work = Workspace(root)
         for folder in (work.home, work.tmp, work.cwd, work.output):
@@ -253,7 +264,7 @@ def isolated_env(work, *, target=None, online=False, extra=None):
         if key.upper() in allowed:
             env[key] = value
     for key in [k for k in env if k.upper() == "PATH"]:
-        target_root = Path(target).resolve() if target is not None else None
+        target_root = _roots(target)
         env[key] = os.pathsep.join(p for p in env[key].split(os.pathsep)
                                    if p and Path(p).is_absolute() and not _inside(p, target_root))
     home, tmp = str(work.home), str(work.tmp)
@@ -535,6 +546,14 @@ def build_trivy_image(ctx):
     return [Command(argv + ["--", ctx.image])]
 
 
+def build_trivy_archive(ctx):
+    """Scan CRAB's verified copy of an image archive, never the archive itself. `ctx.image` is the layout path
+    relative to the private cwd (Trivy misreads absolute Windows paths). The memory cache keeps layer results
+    out of the shared cache."""
+    return [Command([str(ctx.executable), "image", *_trivy_common(ctx), "--pkg-types", "os,library",
+                     "--cache-backend", "memory", "--input", ctx.image])]
+
+
 def build_osv(ctx):
     config = ctx.work.cwd / "osv-scanner.toml"
     config.write_text("", encoding="utf-8")
@@ -615,6 +634,10 @@ REGISTRY = {
                           lambda files, options: bool(ecosystems(files)), env_osv),
 }
 
+# The trivy-image job for an image archive: one per archive, applicable whenever an archive was identified.
+ARCHIVE_ENGINE = Engine("trivy-image", "trivy-image", "trivy", "trivy-db", build_trivy_archive, exit_zero,
+                        lambda files, options: True)
+
 
 def parse_selection(value, *, image=None):
     """Validate --engines. Returns auto, all, none or a normalized comma-separated list."""
@@ -626,7 +649,7 @@ def parse_selection(value, *, image=None):
     if not names or unknown:
         raise ValueError(f"unknown engine {', '.join(unknown) or value!r}; choose from {', '.join(ENGINES)}")
     if "trivy-image" in names and not image:
-        raise ValueError("the trivy-image engine requires --image")
+        raise ValueError("the trivy-image engine requires --image or --image-archive")
     return ",".join(dict.fromkeys(names))
 
 
@@ -746,8 +769,73 @@ def _prepare(engine, options, target, files, cache_dir, module_manifest=None):
     return meta, executable
 
 
-def run_engines(options, work_root):
-    """Run the selected engines for a scan. Returns collect() inputs with origin "engine"."""
+def _run_one(name, options, work_root, target, files, cache_dir, unsafe):
+    engine = REGISTRY[name]
+    truncated = files.truncated and name != "trivy-image"
+    manifest = pssa_manifest(target) if engine.tool == "psscriptanalyzer" else None
+    meta, executable = _prepare(engine, options, target, files, cache_dir, manifest)
+    if executable is not None and unsafe:
+        meta, executable = dict(meta, status="failed", reason="work_dir_inside_target"), None
+    if executable is None:
+        if truncated:
+            meta.update(status="failed", reason="inventory_truncated")
+        return engine.producer, None, meta
+    work = Workspace(Path(tempfile.mkdtemp(prefix=name + "-", dir=work_root)))
+    for sub in (work.home, work.tmp, work.cwd, work.output):
+        sub.mkdir(mode=0o700)
+    ctx = Context(name, executable, target, work, work.root / "report.json", files, cache_dir,
+                  options.offline, options.image, meta["version"], manifest, meta.get("selected_frameworks"))
+    status, reason = run_engine(engine, ctx, options.engine_timeout)
+    if truncated and status in {"complete", "partial", "skipped"}:
+        status, reason = ("partial" if ctx.report.is_file() else "failed"), "inventory_truncated"
+    meta["status"] = status
+    if reason:
+        meta["reason"] = reason
+    return engine.producer, ctx.report if status in ("complete", "partial") else None, meta
+
+
+def _run_archive(options, work_root, archive, roots, files, cache_dir):
+    """trivy-image against the verified copy of an image archive. Always offline, whatever --online says:
+    the archive needs no registry and the database must be the local one."""
+    engine = ARCHIVE_ENGINE
+    identity = archive.identity
+    meta = {"origin": "engine", "version": None, "rule_pack": engine.rule_pack,
+            "image_identity": {"image_digest": identity.image_digest, "manifest_digest": identity.manifest_digest,
+                               "config_digest": identity.config_digest}}
+    executable, reason = discover(engine.tool, options.engine_paths.get(engine.tool), roots)
+    version = tool_version(engine.tool, executable, target=roots) if executable else None
+    if version is None:
+        status = "skipped" if options.engines == "auto" else "failed"
+        return engine.producer, None, dict(meta, status=status, reason=reason or "not_installed")
+    meta["version"] = version
+    if _inside(cache_dir, roots):
+        return engine.producer, None, dict(meta, status="failed", reason="cache_inside_target")
+    if not trivy_database_present(cache_dir):
+        return engine.producer, None, dict(meta, status="failed", reason="database_missing")
+    meta["rule_pack"] = trivy_rule_pack(executable, cache_dir, roots)
+    if _inside(work_root, roots):
+        return engine.producer, None, dict(meta, status="failed", reason="work_dir_inside_target")
+    try:
+        layout = archive.verified(Path(work_root) / "image", deadline=time.monotonic() + options.engine_timeout)
+    except ArchiveError as exc:
+        return engine.producer, None, dict(meta, status="failed", reason=exc.reason)
+    work = Workspace(Path(tempfile.mkdtemp(prefix="trivy-image-", dir=work_root)))
+    for sub in (work.home, work.tmp, work.cwd, work.output):
+        sub.mkdir(mode=0o700)
+    ctx = Context("trivy-image", executable, roots, work, work.root / "report.json", files, cache_dir, True,
+                  os.path.relpath(layout.path, work.cwd), version)
+    status, reason = run_engine(engine, ctx, options.engine_timeout)
+    meta["status"] = status
+    if reason:
+        meta["reason"] = reason
+    return engine.producer, ctx.report if status in ("complete", "partial") else None, meta
+
+
+def run_engines(options, work_root, *, archive=None, untrusted=()):
+    """Run the selected engines for a scan. Returns collect() inputs with origin "engine".
+
+    With an opened image `archive`, trivy-image also scans its verified copy; `untrusted` names further
+    directories (an OCI layout) whose executables and PATH entries are rejected like the checkout's."""
     names = selected(options.engines)
     if not names:
         return []
@@ -757,29 +845,11 @@ def run_engines(options, work_root):
     unsafe = _inside(work_root, target)
     results = []
     for name in names:
-        engine = REGISTRY[name]
-        truncated = files.truncated and name != "trivy-image"
-        manifest = pssa_manifest(target) if engine.tool == "psscriptanalyzer" else None
-        meta, executable = _prepare(engine, options, target, files, cache_dir, manifest)
-        if executable is not None and unsafe:
-            meta, executable = dict(meta, status="failed", reason="work_dir_inside_target"), None
-        if executable is None:
-            if truncated:
-                meta.update(status="failed", reason="inventory_truncated")
-            results.append((engine.producer, None, meta))
-            continue
-        work = Workspace(Path(tempfile.mkdtemp(prefix=name + "-", dir=work_root)))
-        for sub in (work.home, work.tmp, work.cwd, work.output):
-            sub.mkdir(mode=0o700)
-        ctx = Context(name, executable, target, work, work.root / "report.json", files, cache_dir,
-                      options.offline, options.image, meta["version"], manifest, meta.get("selected_frameworks"))
-        status, reason = run_engine(engine, ctx, options.engine_timeout)
-        if truncated and status in {"complete", "partial", "skipped"}:
-            status, reason = ("partial" if ctx.report.is_file() else "failed"), "inventory_truncated"
-        meta["status"] = status
-        if reason:
-            meta["reason"] = reason
-        results.append((engine.producer, ctx.report if status in ("complete", "partial") else None, meta))
+        if name != "trivy-image" or archive is None or options.image:
+            results.append(_run_one(name, options, work_root, target, files, cache_dir, unsafe))
+        if name == "trivy-image" and archive is not None:
+            results.append(_run_archive(options, work_root, archive, _roots((target, *untrusted)), files,
+                                        cache_dir))
     return results
 
 

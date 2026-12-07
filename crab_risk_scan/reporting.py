@@ -165,7 +165,10 @@ def collect(local, *, root, inputs=(), run_manifest=None, revision=None, branch=
                 _checkov_coverage(entry, meta)
             continue
         try:
-            batch = ADAPTERS[name](load_json(path), root)
+            # An archive's trivy-image run is checked against the image CRAB verified and exported.
+            options = ({"identity": meta["image_identity"]}
+                       if name == "trivy-image" and "image_identity" in meta else {})
+            batch = ADAPTERS[name](load_json(path), root, **options)
             if batch.version and version and batch.version != version:
                 raise ValueError("version mismatch")
             if (name == "checkov" and "selected_frameworks" in meta
@@ -212,6 +215,8 @@ def collect(local, *, root, inputs=(), run_manifest=None, revision=None, branch=
               "groups": [], "errors": errors}
     if "container_coverage" in local:
         report["container_coverage"] = local["container_coverage"]
+    if "image_archive" in local:
+        report["image_archive"] = local["image_archive"]
     if inventory is not None:
         try:
             doc = inventory if isinstance(inventory, dict) else load_json(Path(inventory), INVENTORY_LIMIT)

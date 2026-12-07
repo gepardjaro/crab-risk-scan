@@ -162,3 +162,38 @@ class LiveEngineTests(unittest.TestCase):
             self.assertEqual(statuses["shellcheck"], ("skipped", "not_applicable"))
             self.assertEqual(statuses["trivy-image"], ("skipped", "not_applicable"))
             self.assertTrue(all(i["origin"] == "engine" for i in report["imports"]))
+
+    def test_image_archive_packages_and_inventory(self):
+        from image_fixtures import Image, docker_legacy, layer_tar, oci_layout, write_dir, write_tar
+
+        # An Alpine 3.18.0 package database entry for an OpenSSL release with published advisories.
+        installed = (b"C:Q1AAAAAAAAAAAAAAAAAAAAAAAAAAA=\nP:libcrypto3\nV:3.1.0-r4\nA:x86_64\nS:1\nI:1\n"
+                     b"T:Crypto library from openssl\nU:https://www.openssl.org/\nL:Apache-2.0\no:openssl\n\n")
+        layer = layer_tar([("etc/", None), ("etc/alpine-release", b"3.18.0\n"),
+                           ("etc/os-release", b'NAME="Alpine Linux"\nID=alpine\nVERSION_ID=3.18.0\n'),
+                           ("lib/", None), ("lib/apk/", None), ("lib/apk/db/", None),
+                           ("lib/apk/db/installed", installed)])
+        image = Image("1000", layers=[layer])
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "repo"
+            root.mkdir()
+            exports = {"oci-layout": write_dir(Path(tmp) / "layout", oci_layout(image)),
+                       "docker-archive": write_tar(Path(tmp) / "legacy.tar", docker_legacy((image, ["app:1"])))}
+            for name, path in exports.items():
+                with self.subTest(export=name):
+                    sbom = Path(tmp) / f"{name}.cdx.json"
+                    run = cli("scan", root, "--engines", "trivy-image", "--image-archive", path, "--image-sbom", sbom)
+                    self.assertIn(run.returncode, (0, 1), run.stderr + run.stdout[:3000])
+                    report = json.loads(run.stdout)
+                    self.assertEqual(report["image_archive"]["format"], name)
+                    scopes = report["container_coverage"]
+                    self.assertEqual((scopes["image-packages"]["status"], scopes["image-sbom"]["status"]),
+                                     ("complete", "complete"))
+                    entry, = report["imports"]
+                    self.assertEqual((entry["producer"], entry["status"]), ("trivy-image", "complete"))
+                    hits = [f for f in report["findings"] if f["producer"] == "trivy"]
+                    self.assertIn("libcrypto3", {f["package"]["name"] for f in hits})
+                    self.assertEqual({f["image_digest"] for f in hits}, {report["image_archive"]["image_digest"]})
+                    self.assertEqual(scopes["image-packages"]["findings"], len(hits))
+                    components = json.loads(sbom.read_text(encoding="utf-8"))["components"]
+                    self.assertIn("libcrypto3", {component.get("name") for component in components})

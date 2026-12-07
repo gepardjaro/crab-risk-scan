@@ -297,10 +297,25 @@ def coverage(report):
             "findings": by_input.get(entry["input"], 0),
         })
     for name, scope in report.get("container_coverage", {}).items():
-        rows.append({"input": "—", "producer": f"crab/{name}", "origin": "built-in", "status": scope["status"],
-                     "reason": ", ".join(scope["reasons"]), "version": report["tool"]["version"],
-                     "rule_pack": "pinch-v1", "targets": scope["targets"], "findings": scope["findings"]})
+        producer = SCOPE_PRODUCERS.get(name)
+        rows.append({"input": "—", "producer": producer or f"crab/{name}", "origin": "engine" if producer else
+                     "built-in", "status": scope["status"], "reason": ", ".join(scope["reasons"]),
+                     "version": "" if producer else report["tool"]["version"],
+                     "rule_pack": "" if producer else "pinch-v1", "targets": scope["targets"],
+                     "findings": scope["findings"]})
     return rows
+
+
+# Image capabilities that an engine provides; the other container scopes are CRAB's own checks.
+SCOPE_PRODUCERS = {"image-packages": "trivy-image", "image-sbom": "syft"}
+# Skip reasons that mean "nothing to analyze": every other skipped or partial container scope is a gap.
+NOTHING_TO_ANALYZE = frozenset({"not_applicable", "no_image_archive", "not_requested"})
+
+
+def container_gap(scope):
+    if scope["status"] == "skipped":
+        return not set(scope["reasons"]) <= NOTHING_TO_ANALYZE
+    return scope["status"] == "partial"
 
 
 FRAMEWORK_HEADERS = ("Input", "Producer", "Framework", "Status", "Findings", "Reason")
@@ -332,7 +347,8 @@ def complete_inputs(imports):
 
 
 def coverage_complete(report):
-    return not report.get("errors") and not any(coverage_gap(entry) for entry in report["imports"])
+    return (not report.get("errors") and not any(coverage_gap(entry) for entry in report["imports"])
+            and not any(container_gap(scope) for scope in report.get("container_coverage", {}).values()))
 
 
 def posture(report):

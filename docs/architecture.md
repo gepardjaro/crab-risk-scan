@@ -40,9 +40,38 @@ Workers run the `scan` command in a subprocess, so every mode produces the same 
 
 Built-in checks read regular UTF-8 files of up to 1 MiB and skip symlinks and common generated directories. Missing optional parsers and unparseable files count as coverage errors.
 
-`--engines auto` runs each installed engine whose file types are present and records the others as skipped. `--engines all` treats a missing engine as a failure. Engines are found through `--engine-path`, then `CRAB_ENGINE_DIR`, then absolute `PATH` entries. An executable inside the scanned directory is always rejected. Each engine runs with a restricted environment, a private working directory and home, closed standard input, a timeout and, on POSIX, resource limits. Engines write their reports to a private directory outside the target. Offline flags are the default. `crab-risk-scan db update` is the only command that fetches vulnerability databases. Containers add network isolation.
+`--engines auto` runs each installed engine whose file types are present and records the others as skipped. `--engines all` treats a missing engine as a failure. Engines are found through `--engine-path`, then `CRAB_ENGINE_DIR`, then absolute `PATH` entries. An executable inside the scanned directory, or inside an OCI layout directory given to `--image-archive`, is always rejected. Each engine runs with a restricted environment, a private working directory and home, closed standard input, a timeout and, on POSIX, resource limits. Engines write their reports to a private directory outside the target. Offline flags are the default. `crab-risk-scan db update` is the only command that fetches vulnerability databases. Containers add network isolation.
 
 `crab-risk-scan engines install` downloads the versions pinned in `crab_risk_scan/engines.lock.json` and verifies each SHA-256 digest before use. Saved reports enter through the same adapters as engine output. They are bounded at 16 MiB each, and inventories at 32 MiB.
+
+## Image archives
+
+[`image_archive.py`](../crab_risk_scan/image_archive.py) reads image exports without a daemon, registry or container runtime, using only the standard library:
+
+| Input | Typical producer |
+|---|---|
+| OCI layout directory | `docker buildx build --output type=oci,tar=false`, `skopeo copy … oci:DIR` |
+| OCI layout tar | `docker buildx build --output type=oci`, `skopeo copy … oci-archive:FILE` |
+| `docker save` tar of Docker 25 and later | An OCI layout plus `manifest.json` |
+| Legacy `docker save` or `podman save` tar | `manifest.json`, `<id>.json` configurations and `<id>/layer.tar` layers |
+
+A root filesystem export (`docker export`) has no configuration or layers and is not an image archive. Compressed outer archives, registry URLs and foreign layers are unsupported.
+
+`open_archive(path, platform=, ref=)` reads metadata only, in this order: the path itself (UNC and device paths are rejected before any file access; links and reparse points are not followed), every outer tar header (names, member types, PAX and GNU extensions, duplicates, the end marker and its zero padding), then `oci-layout`, the index and nested indexes, and finally the selected manifest and configuration, each checked against its descriptor's digest and size. In a directory only `oci-layout`, `index.json` and `blobs/sha256/<hex>` are opened, without following links. The OCI index is authoritative. A `manifest.json` written next to it may only repeat it: an entry that names other layers for the selected configuration makes the archive invalid. Siblings that a pulled multi-platform image lists without blobs are recorded as `missing`, attestation manifests as `attestation`; neither is an error unless selected.
+
+Selection: one image is analyzed per run. `--image-platform OS/ARCH[/VARIANT]` and `--image-ref NAME|sha256:DIGEST` narrow the candidates (names come from `RepoTags` and index annotations, digests are manifest, index or legacy configuration digests). Several remaining candidates give `image_selection_ambiguous`, none `image_selection_unmatched`; the report lists up to 64 candidates with their digest, platform and disposition, never their names. The image digest is the manifest digest, or the configuration digest for legacy exports that have no manifest; the same image exported as an OCI directory, OCI tar or Docker 25 archive therefore keeps one identity and its exceptions.
+
+Layers are read only by `ImageArchive.export(DIR)`, which writes a single-image OCI layout to a private directory: each layer is copied once while its stored digest is computed, then decompressed (gzip, multi-member allowed; zstd is unsupported and gives `image_layer_unsupported`) and parsed with the same validated tar reader, and its DiffID is compared with the configuration. Layer member names must be relative without `..`, unique and below directories; hard links must name an earlier file; symbolic links, devices and whiteouts are kept as inert data. A failed export removes the copy, so Trivy and Syft only ever read a verified image. Later layer consumers iterate `VerifiedImage.layer_entries(i)` over that copy and get bounded `read(limit)` access to each member.
+
+| Limit (`Limits`) | Default | Reason when exceeded |
+|---|---|---|
+| Outer members, JSON document size, all JSON documents | 8192, 1 MiB, 64 MiB | `image_archive_limit` |
+| Descriptors, index nesting, PAX or GNU extension size | 1024, 4, 64 KiB | `image_archive_limit` |
+| Layers, stored layer bytes, uncompressed bytes per layer and in total, layer entries | 256, 64 GiB, 32 GiB, 64 GiB, 1,000,000 | `image_archive_limit` |
+| Export time | `--engine-timeout` | `image_archive_limit` |
+| Member name length | 4096 | `image_archive_invalid` |
+
+Other reasons: `image_archive_unreadable`, `image_archive_invalid`, `image_archive_unsupported`, `image_digest_mismatch`, `image_selection_ambiguous`, `image_selection_unmatched`, `image_layer_unsupported`, `image_export_failed`.
 
 ## Observations, groups and inventory
 

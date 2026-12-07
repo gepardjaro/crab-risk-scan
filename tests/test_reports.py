@@ -557,3 +557,38 @@ class StrictInputTests(unittest.TestCase):
                 path.write_text('{"cvss": {"score": %s}}' % constant, encoding="utf-8")
                 with self.subTest(constant=constant), self.assertRaises(ValueError):
                     evidence.load_json(path)
+
+
+class TrivyImageIdentityTests(unittest.TestCase):
+    """An archive's Trivy report must describe the image CRAB verified; its paths name image content."""
+    CONFIG, MANIFEST = "sha256:" + "a" * 64, "sha256:" + "b" * 64
+    IDENTITY = {"image_digest": MANIFEST, "manifest_digest": MANIFEST, "config_digest": CONFIG}
+
+    def doc(self, target="/app/package-lock.json", **metadata):
+        return {"SchemaVersion": 2, "ArtifactType": "container_image", "Trivy": {"Version": "0.76.2"},
+                "Metadata": {"ImageID": self.CONFIG, **metadata}, "Results": [
+                    {"Class": "lang-pkgs", "Type": "npm", "Target": target,
+                     "Vulnerabilities": [trivy_row(PkgPath="/app/node_modules/widget/package.json")]},
+                    {"Class": "os-pkgs", "Type": "alpine", "Target": "image (alpine 3.18.0)",
+                     "Vulnerabilities": [trivy_row(VulnerabilityID="CVE-2099-0003")]}]}
+
+    def test_reports_must_describe_the_verified_image(self):
+        for metadata in ({}, {"RepoDigests": []}, {"RepoDigests": ["app@" + self.MANIFEST]}):
+            with self.subTest(metadata=metadata):
+                result = adapters.trivy(self.doc(**metadata), ROOT, image=True, identity=self.IDENTITY)
+                self.assertEqual({hit["image_digest"] for hit in result.findings}, {self.MANIFEST})
+        for metadata in ({"ImageID": "sha256:" + "c" * 64}, {"RepoDigests": ["app@sha256:" + "d" * 64]}):
+            with self.subTest(metadata=metadata), self.assertRaises(ValueError):
+                adapters.trivy(self.doc(**metadata), ROOT, image=True, identity=self.IDENTITY)
+        # Legacy exports have no manifest: any repository digest contradicts the identity.
+        legacy = dict(self.IDENTITY, image_digest=self.CONFIG, manifest_digest=None)
+        with self.assertRaises(ValueError):
+            adapters.trivy(self.doc(RepoDigests=["app@" + self.MANIFEST]), ROOT, image=True, identity=legacy)
+
+    def test_image_paths_stay_in_the_image_namespace(self):
+        result = adapters.trivy(self.doc(), ROOT, image=True, identity=self.IDENTITY)
+        self.assertEqual(sorted((hit["manifest"] or "", hit["path"] or "") for hit in result.findings),
+                         [("", ""), ("app/package-lock.json", "app/node_modules/widget/package.json")])
+        for target in ("../etc/passwd", "app/../../x", "a\\b", "/"):
+            with self.subTest(target=target), self.assertRaises(ValueError):
+                adapters.trivy(self.doc(target), ROOT, image=True, identity=self.IDENTITY)

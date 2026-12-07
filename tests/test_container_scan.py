@@ -8,7 +8,14 @@ import sys
 import tempfile
 import unittest
 
+from image_fixtures import Image, docker_dual, docker_legacy, layer_tar, oci_layout, write_dir, write_tar
 from test_image_config import write_image_archive
+
+NATIVE = ("dockerfile", "compose", "image-config")
+# Without an engine selection the image capabilities are skipped, never reported as clean.
+NOT_RUN = {"image-packages": ("skipped", ["engine_not_selected"]),
+           "image-secrets": ("skipped", ["image_secrets_unsupported"]),
+           "image-sbom": ("skipped", ["not_requested"])}
 
 try:
     from jsonschema import Draft202012Validator
@@ -76,16 +83,18 @@ class ContainerScanTests(unittest.TestCase):
             self.assertEqual(len(report["groups"]), len(expected))
             self.assertFalse(report["policy"]["passed"])
             self.assertEqual(report["container_coverage"]["image-config"]["image_digest"], digest)
-            self.assertEqual({(r["status"], r["findings"]) for r in report["container_coverage"].values()},
-                             {("complete", 1)})
+            native = [row for name, row in report["container_coverage"].items() if name in NATIVE]
+            self.assertEqual({(r["status"], r["findings"]) for r in native}, {("complete", 1)})
+            self.assertEqual({name: (row["status"], row["reasons"]) for name, row in
+                              report["container_coverage"].items() if name not in NATIVE}, NOT_RUN)
         self.dockerfile.write_text(dockerfile.format("1000"))
         self.compose.write_text("services:\n  web:\n    privileged: false\n")
         write_image_archive(self.archive, "1000:0")
         for report in self.commands(0, "--image-archive", self.archive, engines=engines):
             self.assertTrue(report["policy"]["passed"])
             self.assertEqual(report["findings"], [])
-            self.assertEqual({(r["status"], r["targets"], r["findings"]) for r in report["container_coverage"].values()},
-                             {("complete", 1, 0)})
+            native = [row for name, row in report["container_coverage"].items() if name in NATIVE]
+            self.assertEqual({(r["status"], r["targets"], r["findings"]) for r in native}, {("complete", 1, 0)})
         for report in self.commands(0, "--trivy-image", package):
             self.assertEqual(report["container_coverage"]["image-config"]["status"], "skipped")
 
@@ -94,7 +103,71 @@ class ContainerScanTests(unittest.TestCase):
         self.compose.write_text("services:\n  api:\n    pid: host\n    privileged: ${PRIV}\n")
         for report in self.commands(2, "--image-archive", self.archive):
             self.assertEqual([f["rule"] for f in report["findings"]], ["CRAB-COMPOSE-003"])
-            self.assertEqual(set(report["container_coverage"]), {"dockerfile", "compose", "image-config"})
-            for row in report["container_coverage"].values():
-                self.assertEqual(row["status"], "partial")
-                self.assertTrue(row["reasons"])
+            self.assertEqual(set(report["container_coverage"]), {*NATIVE, *NOT_RUN})
+            for name in NATIVE:
+                self.assertEqual(report["container_coverage"][name]["status"], "partial")
+                self.assertTrue(report["container_coverage"][name]["reasons"])
+            self.assertNotIn("image_archive", report)   # nothing was recognized
+
+    def test_docker_and_oci_exports_and_platform_selection(self):
+        amd64, arm64 = Image("1000"), Image("0", arch="arm64", variant="v8")
+        exports = {"legacy": write_tar(self.work / "legacy.tar", docker_legacy((amd64, ["app:1"]))),
+                   "layout": write_dir(self.work / "layout", oci_layout(amd64))}
+        for name, path in exports.items():
+            with self.subTest(export=name):
+                for report in self.commands(0, "--image-archive", path):
+                    archive = report["image_archive"]
+                    self.assertEqual(archive["config_digest"], amd64.config_digest)
+                    self.assertEqual(archive["platform"], "linux/amd64")
+                    self.assertEqual(report["container_coverage"]["image-config"]["image_digest"],
+                                     archive["image_digest"])
+        multi = write_tar(self.work / "multi.tar", oci_layout(amd64, arm64))
+        for report in self.commands(2, "--image-archive", multi):
+            self.assertEqual(report["errors"], [{"producer": "crab", "reason": "image_selection_ambiguous"}])
+            self.assertEqual({(c["platform"], c["disposition"]) for c in report["image_archive"]["candidates"]},
+                             {("linux/amd64", "not_selected"), ("linux/arm64/v8", "not_selected")})
+        for report in self.commands(1, "--image-archive", multi, "--image-platform", "linux/arm64"):
+            self.assertEqual(report["image_archive"]["manifest_digest"], arm64.manifest_digest)
+            self.assertEqual([f["rule"] for f in report["findings"]], ["CRAB-IMG-001"])
+            self.assertEqual(report["image_archive"]["candidates_total"], 2)
+
+    def test_image_names_labels_and_files_stay_out_of_outputs(self):
+        canary = "SYNTHETIC_CANARY_IMAGE"
+        image = Image("0", labels={"note": canary}, layers=[layer_tar([(canary + ".txt", canary.encode())])])
+        files = docker_dual(image, tags=(f"registry.example/{canary.lower()}:1",))
+        archive = write_tar(self.work / "named.tar", files)
+        for command in ("scan", "ci"):
+            with self.subTest(command=command):
+                out = self.work / command
+                run = subprocess.run([sys.executable, "-m", "crab_risk_scan", command, str(self.repo), "--engines",
+                                      "none", "--image-archive", str(archive), "--output-dir", str(out)],
+                                     capture_output=True, text=True)
+                self.assertEqual(run.returncode, 1, run.stderr)
+                texts = [run.stdout, run.stderr] + [path.read_text(encoding="utf-8", errors="replace")
+                                                    for path in out.iterdir() if path.is_file()]
+                for text in texts:
+                    self.assertNotIn(canary, text)
+                    self.assertNotIn(canary.lower(), text)
+
+    def test_image_flags_are_validated(self):
+        write_image_archive(self.archive, "1000")
+        for args in (["--image-platform", "linux/amd64"], ["--image-sbom", "x.cdx.json"],
+                     ["--image-archive", self.archive, "--image-platform", "linux"],
+                     ["--image-archive", self.archive, "--image-sbom", "image.json"],
+                     ["--image-archive", self.archive, "--image-sbom", self.work / "out" / "sbom.cdx.json",
+                      "--output-dir", self.work / "out", "--sbom"],
+                     ["--image-archive", self.archive, "--image-sbom", "a.cdx.json", "--image-sbom", "a.cdx.json"]):
+            for command in ("scan", "ci"):
+                with self.subTest(args=args, command=command):
+                    run = subprocess.run([sys.executable, "-m", "crab_risk_scan", command, str(self.repo),
+                                          "--engines", "none", *map(str, args)], capture_output=True, text=True,
+                                         cwd=self.work)
+                    self.assertEqual(run.returncode, 2, run.stderr)
+                    self.assertIn("error:", run.stderr)
+        # The artifact folder's own files are reserved too, whether or not this run writes them.
+        run = subprocess.run([sys.executable, "-m", "crab_risk_scan", "ci", str(self.repo), "--engines", "none",
+                              "--image-archive", str(self.archive), "--image-sbom",
+                              str(self.work / "crab-results" / "sbom.cdx.json")], capture_output=True, text=True,
+                             cwd=self.work)
+        self.assertEqual(run.returncode, 2, run.stderr)
+        self.assertIn("already written by another output", run.stderr)

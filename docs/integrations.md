@@ -8,6 +8,7 @@ export CRAB_ENGINE_DIR=/opt/crab/engines/bin
 crab-risk-scan db update                                      # connected staging, after installing Trivy
 crab-risk-scan scan "$TARGET" --sbom --output-dir results --policy policy.json --exceptions exceptions.json
 crab-risk-scan scan "$TARGET" --engines none --bandit bandit.json --sarif codeql.sarif   # imports only
+crab-risk-scan scan "$TARGET" --image-archive app.tar --image-sbom results/image.cdx.json --output-dir results
 ```
 
 ## Engine selection
@@ -17,7 +18,7 @@ crab-risk-scan scan "$TARGET" --engines none --bandit bandit.json --sarif codeql
 | `auto` (default) | Runs installed engines whose file types are present. A missing engine is recorded as `skipped` with reason `not_installed`. |
 | `all` | Same selection. A missing engine is recorded as `failed`, which makes the exit status 2. |
 | `none` | Built-in rules and saved-report imports only. |
-| `NAME[,NAME]` | Runs only the named engines. A missing engine is `failed`. `trivy-image` requires `--image`. |
+| `NAME[,NAME]` | Runs only the named engines. A missing engine is `failed`. `trivy-image` requires `--image` or `--image-archive`. |
 
 An engine without matching files is `skipped` with reason `not_applicable` in every mode.
 
@@ -39,11 +40,13 @@ An engine without matching files is `skipped` with reason `not_applicable` in ev
 | shellcheck | shellcheck | 0.11.0 | `.sh`, `.bash`, `.ksh`, `.bats` | `--norc`, explicit file list in batches of 200, no `-x` | 0 or 1 complete, 2 partial, other failed |
 | psscriptanalyzer | psscriptanalyzer | 1.24.0 (module) | `.ps1`, `.psm1`, `.psd1` | `pwsh -NoProfile -NonInteractive` runs the packaged [`engines/psscriptanalyzer.ps1`](../crab_risk_scan/engines/psscriptanalyzer.ps1) with explicit settings (ignores the target `PSScriptAnalyzerSettings.psd1`) | 0 complete, other failed |
 | trivy | trivy | 0.76.2 | A lockfile or manifest | `filesystem --scanners vuln --pkg-types library --skip-db-update --skip-java-db-update --offline-scan --skip-version-check --disable-telemetry --cache-dir CACHE/trivy`, empty private `--config` and `--ignorefile` | 0 complete, other failed |
-| trivy-image | trivy-image | 0.76.2 | `--image REF` | `image --pkg-types os,library` with the same offline flags plus `--image-src docker,containerd,podman` (no registry pulls) | 0 complete, other failed |
+| trivy-image | trivy-image | 0.76.2 | `--image REF`, or an identified `--image-archive` | `--image REF`: `image --pkg-types os,library` with the same offline flags plus `--image-src docker,containerd,podman` (no registry pulls). Archive: `image --input` on CRAB's verified copy of the selected image (path relative to the private cwd), `--cache-backend memory`, always the offline flags and the local database, even with `--online` | 0 complete, other failed |
 | osv-scanner | osv | 2.7.1 | A lockfile or manifest | `scan source --recursive --offline-vulnerabilities --no-resolve`, empty private `--config` (ignores the target `osv-scanner.toml`), `OSV_SCANNER_LOCAL_DB_CACHE_DIRECTORY=CACHE/osv` | 0 to 126 complete, 128 skipped (no packages), other failed |
-| syft | (inventory) | 1.32.0 | `--sbom`, or a `.cdx.json` or `.spdx.json` output | `--source-name` set to the folder name, `SYFT_CHECK_FOR_APP_UPDATE=false` | 0 complete, other failed |
+| syft | (inventory) | 1.32.0 | `--sbom`, or a `.cdx.json` or `.spdx.json` output; `--image-sbom` for an image archive | `--source-name` set to the folder name, `SYFT_CHECK_FOR_APP_UPDATE=false`. Image SBOMs: `--from oci-dir` on the verified copy, `--source-name image`, `--source-version` set to the image digest | 0 complete, other failed |
 
 `--online` drops the Trivy offline flags, drops the OSV `--offline-vulnerabilities --no-resolve` flags and passes proxy variables through. Rule packs are recorded per engine. Trivy records the database date as `trivy-db@YYYY-MM-DD`.
+
+An image archive adds one `trivy-image` input that is separate from an `--image REF` run of the same report. It runs under `auto` and `all` like other engines, so an installed Trivy without its database fails with `database_missing`; leave `trivy-image` out of an `--engines` list to skip it. The input is bound to the verified image: Trivy must report the configuration digest as `ImageID` and no repository digest other than the manifest digest, or the input is `invalid_report`.
 
 Every engine run uses these controls:
 
@@ -108,7 +111,7 @@ Paths in imported reports are checked without touching the file system. An absol
 | `--opengrep` | Opengrep native JSON with version, results and errors | Use the packaged pack (`crab-risk-scan rules`) or a trusted external pack |
 | `--osv` | OSV-Scanner JSON with lockfile sources | Keeps advisory IDs and aliases |
 | `--trivy` | Trivy schema 2 filesystem JSON with language-package results | Use `--scanners vuln --pkg-types library` |
-| `--trivy-image` | Trivy schema 2 `container_image` JSON | Requires one manifest digest in `Metadata.RepoDigests` |
+| `--trivy-image` | Trivy schema 2 `container_image` JSON | Requires one manifest digest in `Metadata.RepoDigests`. Image paths are kept as paths inside the image, never resolved against the checkout |
 | `--gitleaks` | Gitleaks v8 JSON array | Secret values, matches and commit metadata are discarded |
 | `--checkov` | Checkov JSON block or array of framework blocks | Imports failed checks and [coverage by framework](coverage.md#checkov-framework-coverage); parsing errors mark the input partial |
 | `--shellcheck` | ShellCheck JSON array | Imports a security-relevant subset |
@@ -154,6 +157,8 @@ If a supplied trace is malformed, refers outside the checkout, or lacks a source
 
 `--output FILE` is repeatable, and the format follows the file name. `--output-dir DIR` writes `report.json`, `report.sarif`, `report.md`, `report.html` and `report.csv`, plus `sbom.cdx.json` with `--sbom`. Without either flag, `--format` (default json) goes to stdout. A `.cdx.json` or `.spdx.json` output triggers Syft. One Syft run emits every requested format, and the CycloneDX document becomes the report inventory. `crab-risk-scan report REPORT.json --output FILE` re-renders a saved report. `crab-risk-scan sbom DIRECTORY [--format cyclonedx-json|spdx-json]` writes one inventory.
 
+`--image-sbom FILE` (repeatable, `.cdx.json` or `.spdx.json`) writes the inventory of the image selected from `--image-archive`, from one Syft run over CRAB's verified copy. It is a separate file: the report inventory stays the repository's, and the server receives only the repository SBOM. Syft copies image labels into CycloneDX metadata; CRAB removes those `syft:image:labels:*` properties because they are free text from the image. A file that another output of the run writes is a usage error. When Syft is missing or fails, the `image-sbom` scope is `partial`, the error is recorded (exit 2) and every other output is still written.
+
 ## Pinch parsers
 
 Install `python -m pip install '.[pinch]'` from the trusted scanner checkout. PostgreSQL parsing uses SQLFluff 4.2.0. For Mojo, pass the absolute path to a compiled trusted grammar with `--mojo-grammar`. CI builds commit `99fe918e69f087f910ef3b11eba31eb0d7e54edf` of HerringtonDarkholme/tree-sitter-mojo and uses py-tree-sitter 0.25.2. Keep the library outside the scanned snapshot. A missing parser, a missing grammar or unsupported syntax gives exit 2 for eligible files.
@@ -173,7 +178,8 @@ c++ -shared parser.o scanner.o -o mojo.so
 | Directory-scoped configuration | Checkov 3.2.495 adds `DIR/.checkov.yaml` to its config search only when `--directory` appears as a separate argument. CRAB passes `--directory=DIR` instead. This relies on Checkov internals. Review this, and any new configuration discovery in other engines, before updating the lock file. |
 | Engine parsers | Engines parse untrusted files. Process isolation limits configuration, environment and time. It does not sandbox file system or network access. Use the container image with `--network none` for strong isolation. |
 | Pip engine supply chain | bandit and checkov install only the hash-locked wheels in their requirement files. Checkov's own wheel is rebuilt from the hash-checked upstream wheel and must still match its locked hash. A compromised release cannot change them, but the locked set must be reviewed when it is regenerated. |
-| Images | `trivy-image` reads local images when offline. Pulling from a registry needs `--online`. |
+| Images | `trivy-image` reads local images when offline. Pulling from a registry needs `--online`. Image archives are never pulled or run, and Trivy and Syft only read CRAB's verified copy of them. |
+| Image archive cost | The verified copy takes about the image's stored size in the run's temporary directory, and every layer is read, hashed and decompressed once. The limits in [image archives](architecture.md#image-archives) bound the work. |
 | Windows process trees | Timeouts use `taskkill /T`. POSIX resource limits do not apply on Windows. |
 
 [Bandit JSON](https://bandit.readthedocs.io/en/latest/formatters/json.html) · [Opengrep](https://github.com/opengrep/opengrep) · [OSV-Scanner offline mode](https://google.github.io/osv-scanner/usage/offline-mode/) · [Trivy air-gapped use](https://trivy.dev/docs/latest/advanced/air-gap/) · [Gitleaks](https://github.com/gitleaks/gitleaks) · [Architecture](architecture.md) · [Reporting](reporting.md) · [CI](ci.md) · [Language coverage](coverage.md)

@@ -12,8 +12,8 @@ CRAB renders one schema-3 report into every export format. The `scan`, `report` 
 | docx | `*.docx` | Word document; needs the `docx` extra | technical, executive, custom `.docx` |
 | codequality | `*.codequality.json`, `gl-code-quality-report.json` | GitLab Code Quality JSON | none |
 | vex | `*.vex.json` | CycloneDX 1.6 VEX for dependency and container vulnerabilities | none |
-| CycloneDX SBOM | `*.cdx.json` | Inventory generated with `--sbom` | none |
-| SPDX SBOM | `*.spdx.json` | Inventory generated with `--sbom` | none |
+| CycloneDX SBOM | `*.cdx.json` | Inventory generated with `--sbom`, or the selected image's inventory with `--image-sbom` | none |
+| SPDX SBOM | `*.spdx.json` | Inventory generated with `--sbom`, or the selected image's inventory with `--image-sbom` | none |
 
 Machine formats are deterministic. Markdown, HTML, DOCX and VEX print a generation time only when the caller passes one. DOCX core properties and archive entry times use that time, or 1980-01-01 when none is given.
 
@@ -25,7 +25,7 @@ Every human-readable format uses the same summary model.
 |---|---|
 | Counts | Open (unsuppressed) findings by severity, category and kind |
 | Policy status | `incomplete` when the report has errors, else `passed` or `failed` |
-| Coverage | One row per import with the findings that cite it; Checkov also lists [framework status and observed counts](coverage.md#checkov-framework-coverage) |
+| Coverage | One row per import with the findings that cite it; Checkov also lists [framework status and observed counts](coverage.md#checkov-framework-coverage). Container scopes follow, named `crab/<scope>`, except the image capabilities that an engine provides (`trivy-image` for `image-packages`, `syft` for `image-sbom`) |
 | Prioritization | KEV and malicious findings first, then severity, EPSS score and CVSS score |
 | Titles | `<advisory> in <package> <version>`, `Malicious package ...`, `Denied license ...`, or `producer/rule` |
 | Recommendations | Written by CRAB per category and signal; producer descriptions are never used |
@@ -40,7 +40,7 @@ Posture rating, first match wins:
 | Low | Open findings are low or informational only |
 | Minimal | No open findings |
 
-When a scanner or framework was skipped for a reason other than `not_applicable`, failed or ran partially, or the report has errors, the rating is a lower bound and the report says so. A scanner skipped as `not_applicable` had nothing to scan and leaves coverage complete.
+When a scanner or framework was skipped for a reason other than `not_applicable`, failed or ran partially, when a container scope is partial or skipped for a reason other than `not_applicable`, `no_image_archive` or `not_requested` (for example, layer secrets of an image archive are not scanned yet), or when the report has errors, the rating is a lower bound and the report says so. A scanner skipped as `not_applicable` had nothing to scan and leaves coverage complete.
 
 ## Templates
 

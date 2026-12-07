@@ -60,7 +60,7 @@ Scripts that captured stdout from `admin create-token` must pass `--output-file 
 | Reports | JSON, SARIF with rule metadata, Markdown, standalone HTML, CSV, DOCX, GitLab Code Quality and CycloneDX VEX |
 | SBOM | CycloneDX and SPDX inventories from one Syft run, license policy findings |
 | Offline databases | A prepared cache supports Trivy and OSV-Scanner under `--network none`; the [release rehearsal](release-0.3.0.md#evidence) is not proof of a published image. |
-| Container configuration | Final Dockerfile `USER`, Compose privileged mode, socket mounts, host namespaces and added capabilities, and a local OCI image archive's runtime user, reported per scope in `container_coverage`. A partially evaluated scope gives exit 2. |
+| Container configuration | Final Dockerfile `USER`, Compose privileged mode, socket mounts, host namespaces and added capabilities, and the runtime user, packages and inventory of an image from a `docker save` or OCI export, reported per scope in `container_coverage`. A partially evaluated scope gives exit 2. |
 | Checkov framework coverage | Each selected Checkov framework reports its own evaluation status. A missing Checkov finding is fixed only after a completed evaluation of the same framework. |
 | Interfile taint | Opengrep's `crab-python-request-sql` follows Flask request input to SQL text in another file. JSON `data_flow` and SARIF `codeFlows` keep the ordered trace. |
 
@@ -128,6 +128,8 @@ A `--new-since` baseline now needs the same repository URL and target as the sca
 Checkov now reports producer version `3.2.495+crab.1`. Against a baseline produced with `3.2.495`, missing Checkov findings are `unverified` instead of `fixed` until the baseline is regenerated.
 
 Opengrep now reports pack revision `crab-opengrep-v2`. A missing finding from a v1 baseline is unverified until a comparable baseline is available. The DOM and React rules keep their IDs and now locate the assigned value. Multi-line findings can change fingerprint. A traced HTML write supersedes its structural review and may require a new exception review.
+
+`--image-archive` now accepts OCI layout directories, `docker save` tars (legacy and Docker 25 and later) and multi-platform indexes, and an installed Trivy scans the selected image under `--engines auto` and `all`. An installed Trivy without its offline database therefore makes such a scan exit 2 (`database_missing`); list engines without `trivy-image` to keep the configuration check only. A multi-platform archive now needs `--image-platform` or `--image-ref` (`image_selection_ambiguous` otherwise) instead of being unsupported. Digest mismatches are reported as `image_digest_mismatch` instead of `image_archive_invalid`, and `docker save` links between layers that stay inside the archive are accepted. Reports can carry the optional `image_archive` object and `image-packages`, `image-secrets` and `image-sbom` scopes in `container_coverage`; they stay schema 3. Upgrade the receiving CRAB server and strict validators first. An image's identity is still its manifest digest, so exceptions on CRAB-IMG-001 carry over; legacy `docker save` tars, which have no manifest, use the configuration digest.
 
 ## Planned Docker and OCI work
 
