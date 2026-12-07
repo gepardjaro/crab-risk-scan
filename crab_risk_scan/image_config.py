@@ -368,7 +368,7 @@ def _inspect(reader, selector, output, verify):
         platform += "/" + config["variant"]
     image = Image(digest, "manifest" if oci else "config", _hash(raw), platform, tags, root, reason, output)
     if output:
-        with tarfile.open(output, "w", format=tarfile.USTAR_FORMAT) as archive:
+        with tarfile.open(output, "x", format=tarfile.USTAR_FORMAT) as archive:
             config_name = image.config_digest[7:] + ".json"
             _add(archive, config_name, io.BytesIO(raw), len(raw))
             names = []

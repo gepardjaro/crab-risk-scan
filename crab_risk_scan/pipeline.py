@@ -296,8 +296,6 @@ def _sbom_formats(args):
 def options_from_args(args):
     """Convert parsed scan arguments. Raises ValueError for inconsistent options."""
     directory = args.directory
-    if args.image_archive and args.image:
-        raise ValueError("choose --image or --image-archive")
     if args.image_archive and len(args.image_archive) > 16:
         raise ValueError("at most 16 image archives are supported")
     if (args.image_select or args.image_sbom) and len(args.image_archive or []) != 1:
@@ -330,6 +328,10 @@ def _archives(options, work, local, images, inputs):
         paths = [paths]
     packages = "trivy-image" in engines.selected(options.engines)
     unique = {}
+    if paths and work.resolve().is_relative_to(options.directory.resolve()):
+        _record(scope, 0, ["work_dir_inside_target"], targets=len(paths))
+        local["errors"].append({"producer": "crab", "reason": "work_dir_inside_target"})
+        paths = []
     for ordinal, path in enumerate(paths, 1):
         output = work / f"image-{ordinal}.tar" if packages or options.image_sbom else None
         image, error = prepare_image(path, selector=options.image_select, output=output)
@@ -359,7 +361,7 @@ def _archives(options, work, local, images, inputs):
                 "rule": "CRAB-IMG-001", "severity": "medium", "image_digest": image.digest, "path": None, "line": None,
                 "message": "The Linux image configuration selects root. Configure a non-root runtime USER.",
             })
-        if packages and image.platform != "unsupported":
+        if packages and image.reason != "image_platform_unsupported":
             # Never inherit --online or route an archive to a registry or daemon.
             selection = replace(options, engines="trivy-image", image=image.digest, offline=True)
             (producer, report, meta), = engines.run_engines(selection, work, archive=image.archive)
@@ -393,7 +395,7 @@ def execute(options):
         work = Path(work)
         inputs = []
         if not local["errors"] or local["errors"][0]["reason"] != "expected_directory":
-            inputs.extend(engines.run_engines(options, work, omit_image=bool(options.image_archive)))
+            inputs.extend(engines.run_engines(options, work, omit_image=bool(options.image_archive and not options.image)))
             archive = _archives(options, work, local, images, inputs)
             if options.sbom_formats and (not options.image_sbom or archive is not None):
                 try:
