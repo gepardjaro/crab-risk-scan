@@ -470,6 +470,8 @@ def finding_view(finding, risk_rank):
         details.append(text)
     if finding.get("image_digest"):
         details.append("Image digest: " + finding["image_digest"])
+        from ..image_provenance import labels
+        details.extend(labels(finding))
     if finding.get("original_severity") and finding["original_severity"] != finding["severity"]:
         details.append("Producer severity: " + finding["original_severity"])
     exception = finding.get("exception")

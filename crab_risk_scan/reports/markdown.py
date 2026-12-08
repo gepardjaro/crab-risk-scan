@@ -162,7 +162,8 @@ def priority_lines(model):
 
 
 def detail_cells(finding):
-    parts = []
+    from ..image_provenance import labels
+    parts = labels(finding)
     if finding.get("cwe"):
         parts.append(", ".join(finding["cwe"]))
     if finding.get("package"):

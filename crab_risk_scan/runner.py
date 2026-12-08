@@ -386,6 +386,14 @@ def summary_lines(report, *, exit_code, output_dir=None, upload=None):
         if "image_digest" in image:
             lines.append(f"Image {plain(image['image_digest'])}: " + ", ".join(
                 f"{key} {plain(image[key])}" for key in ("configuration", "packages", "secrets", "sbom")))
+            if base := image.get("base"):
+                lines.append(f"Base image {plain(base['expected_digest'])}: {plain(base['status'])}"
+                             + (f" ({plain(base['reason'])})" if base.get("reason") else f"; {base['prefix_layers']} inherited layers"))
+    image_hits = [f for f in report.get("findings", []) if f.get("image_layer")]
+    if image_hits:
+        from .image_provenance import ORIGINS
+        lines.append("Image vulnerability origin: " + ", ".join(
+            f"{origin} {sum(f.get('image_origin', {}).get('status', 'unknown') == origin for f in image_hits)}" for origin in ORIGINS))
     for ordinal, producer, framework, status, findings, reason in summary.framework_rows(imports):
         lines.append(f"Framework (input {plain(ordinal)}): {plain(producer)}/{plain(framework)} {plain(status)}"
                      + (f" ({plain(reason)})" if reason else "")

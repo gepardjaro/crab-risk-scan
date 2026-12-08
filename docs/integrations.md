@@ -353,3 +353,12 @@ with the operator's normal `docker compose config` invocation. Save the rendered
 output as `compose.yaml` in a separate private directory and scan that directory.
 Rendered files may contain secrets. Keep them out of source control and reports.
 Each result describes only the configuration scanned.
+
+
+### Image vulnerability layer and base evidence
+
+For local verified archives, CRAB retains the ordered original stored layer SHA-256 digests and uncompressed DiffIDs. It matches Trivy's package layer metadata to a unique layer in the private uncompressed export. A missing, conflicting or ambiguous identifier remains unknown; saved Trivy reports without a verified archive cannot establish layer origin. OCI history indices are zero-based, excluding metadata-only entries when associating layers, and only a consistent history-to-layer count is mapped. Build commands, raw history, arbitrary paths and secret values are never copied. A layer association is producer-reported package metadata provenance, not proof of the specific installation command or the Dockerfile source line. Squashed or absent history does not prove a build step.
+
+For a single candidate archive, pass `--base-image BASE.tar --base-image-digest sha256:EXPECTED` with `scan` or `ci`. Supply the trusted expected digest from your protected build records; CRAB verifies the archive, selects that digest and checks the same Linux platform and the complete ordered DiffID prefix. It never fetches a base. A nonprefix (including multi-stage copies and squashing), incompatible platform or missing evidence produces `image_base_unverified` / exit 2, and attribution stays unknown. A layer in a verified prefix suggests the base-image maintainer; an OS package reported in a later layer suggests the image maintainer, and a language package in a later layer suggests the application maintainer. These are suggested roles, not actual CODEOWNERS identities or proof that a package was never changed by a later layer. Existing ownership, fingerprints and exceptions are unchanged.
+
+An optional policy v1 gate can add separate severity thresholds: `{"version":1,"fail_on":"none","gates":{"image_origin":{"inherited":"critical","build_changed":"high","application":"medium","unknown":"high"}}}`. These gates never automatically suppress an inherited finding, and they respect the existing reviewed exception and new-only behavior. Unknown origins remain visible in JSON, CI and technical reports. No layer or base attribution is inferred from a tag alone.
