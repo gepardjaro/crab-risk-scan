@@ -528,6 +528,15 @@ def finish(result, *, directory, output_dir, platform, extra_formats=(), extra_o
     generated_at = _now()
     exit_code = 0 if result.exit_code == 1 and no_fail else result.exit_code
 
+    from . import pipeline
+
+    try:
+        pipeline.guard_output_dir(getattr(result, "raw_folder", None), output_dir)
+    except (OSError, ValueError) as exc:
+        # Nothing goes into the folder CI uploads; the raw folder stays private.
+        reason = str(exc) if type(exc) is ValueError else type(exc).__name__
+        print(f"error: writing artifacts failed: {plain(reason)}", file=stderr)
+        return 2
     paths = artifact_paths(output_dir, sbom="cyclonedx-json" in (result.sboms or {}),
                            extra_formats=extra_formats, extra_outputs=extra_outputs)
     written, artifact_error = write_artifacts(result, paths, template=template, generated_at=generated_at)
@@ -749,7 +758,8 @@ def run_ci(args):
         raw_error = getattr(exc, "raw_error", None)
         if raw_error:
             print(f"error: keeping raw reports failed: {plain(raw_error)}", file=sys.stderr)
-        _write_failed_run(args.output_dir, platform, started_at, reason, raw_error=raw_error)
+        _write_failed_run(args.output_dir, platform, started_at, reason, raw_error=raw_error,
+                          raw_folder=options.keep_raw)
         return 2
     token = (args.token or os.environ.get("CRAB_TOKEN") or "").strip() or None
     return finish(result, directory=args.directory, output_dir=args.output_dir, platform=platform,
@@ -759,9 +769,17 @@ def run_ci(args):
                   started_at=started_at, network_policy=options.network_policy)
 
 
-def _write_failed_run(output_dir, platform, started_at, reason, raw_error=None):
+def _write_failed_run(output_dir, platform, started_at, reason, raw_error=None, raw_folder=None):
     """Record a scan that produced no report, so CI troubleshooting finds the reason."""
+    from . import pipeline
     from .reports import atomic_write
+
+    try:
+        pipeline.guard_output_dir(raw_folder, output_dir)
+    except (OSError, ValueError) as exc:
+        detail = str(exc) if type(exc) is ValueError else type(exc).__name__
+        print(f"error: writing {RUN_FILE} failed: {plain(detail)}", file=sys.stderr)
+        return
 
     run = {"version": 1, "tool": {"name": "crab-risk-scan", "version": __version__},
            "platform": {key: value for key, value in asdict(platform).items() if key != "workspace"},

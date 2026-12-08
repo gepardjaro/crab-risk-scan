@@ -21,10 +21,16 @@ _READ = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0
 _WRITE = (os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0))
 
 
+# Characters HFS+ ignores in names (Apple TN1150), plus the byte order mark.
+_IGNORED = dict.fromkeys([*range(0x200C, 0x2010), *range(0x202A, 0x202F), *range(0x206A, 0x2070), 0xFEFF])
+
+
 def _name(part):
-    """Fold spellings that a file system can treat as one name: letter case, Unicode normalisation and, on
-    Windows, trailing dots and spaces. Used only for names that do not exist yet, so it can only over-refuse."""
-    part = unicodedata.normalize("NFC", part).casefold()
+    """Fold spellings that a file system can treat as one name: letter case, Unicode normalisation, ignored
+    characters and, on Windows, trailing dots and spaces. Used only for names that do not exist yet, so it
+    can only over-refuse. Aliases it cannot know (8.3 short names, NTFS stream syntax) are caught once
+    the folders exist, by `overlapping`."""
+    part = unicodedata.normalize("NFC", unicodedata.normalize("NFD", part.translate(_IGNORED)).casefold())
     return part.rstrip(" .") if os.name == "nt" else part
 
 
@@ -59,6 +65,26 @@ def _overlaps(path, base):
         return False
     except OSError:
         return True  # Undecidable: refuse rather than risk writing into an uploaded or scanned folder.
+
+
+def overlapping(folder, other):
+    """Identity check between two existing folders: True when one is, or lies inside, the other.
+
+    The output folder is checked again with this once both exist, because a name check before either
+    exists cannot see every alias a file system allows."""
+    try:
+        if not (os.path.isdir(folder) and os.path.isdir(other)):
+            return False
+        first, second = Path(os.path.realpath(folder)), Path(os.path.realpath(other))
+        for inner, outer in ((first, second), (second, first)):
+            identity = os.stat(outer)
+            for ancestor in (inner, *inner.parents):
+                with contextlib.suppress(OSError):
+                    if os.path.samestat(os.stat(ancestor), identity):
+                        return True
+        return False
+    except OSError:
+        return True
 
 
 def validate(path, directory, *, output_dir=None, cache_dir=None, engines="auto"):

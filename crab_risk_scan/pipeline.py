@@ -82,6 +82,7 @@ class ScanResult:
     sboms: dict[str, dict]
     exit_code: int
     raw_error: str | None = None
+    raw_folder: Path | None = None
 
 
 def _scope(reason="not_applicable"):
@@ -539,7 +540,8 @@ def execute(options):
             raise
         if options.keep_raw:
             raw_error = _keep(options, inputs, report["revision"])
-    return ScanResult(report=report, sboms=sboms, exit_code=exit_status(report), raw_error=raw_error)
+    return ScanResult(report=report, sboms=sboms, exit_code=exit_status(report), raw_error=raw_error,
+                      raw_folder=options.keep_raw)
 
 
 def _keep(options, inputs, revision):
@@ -617,4 +619,14 @@ def write_report_outputs(report, args, sboms=None):
 
 def write_scan_outputs(result, args):
     """Honour --output, --output-dir, --format/stdout and --template for a scan result."""
+    guard_output_dir(getattr(result, "raw_folder", None), getattr(args, "output_dir", None))
     return write_report_outputs(result.report, args, result.sboms)
+
+
+def guard_output_dir(raw_folder, output_dir):
+    """Refuse an output folder that is, or overlaps, the --keep-raw folder: it would publish raw reports."""
+    if raw_folder is None or output_dir is None:
+        return
+    Path(output_dir).mkdir(parents=True, exist_ok=True)
+    if rawreports.overlapping(raw_folder, output_dir):
+        raise ValueError("--output-dir overlaps the --keep-raw folder")

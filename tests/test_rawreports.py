@@ -89,7 +89,11 @@ class ValidationTests(Folder):
                  (self.target / "raw", (), "scanned directory"),
                  (self.base / "out" / "raw", ("--output-dir", self.base / "out"), "--output-dir"),
                  (self.base / "new", ("--output-dir", self.base / "new" / "nested"), "--output-dir"),
-                 (self.cache / "raw", (), "engine cache"), (self.raw, ("--engines", "none"), "at least one engine")]
+                 (self.cache / "raw", (), "engine cache"), (self.raw, ("--engines", "none"), "at least one engine"),
+                 (self.target / "sub" / "deeper" / "raw", (), "scanned directory"),
+                 (self.base / "out" / "x" / "raw", ("--output-dir", self.base / "out"), "--output-dir")]
+        (self.target / "sub" / "deeper").mkdir(parents=True)
+        (self.base / "out" / "x").mkdir()
         if POSIX:
             (self.base / "dangling").symlink_to(self.base / "nowhere")
             cases.append((self.base / "dangling", (), "new directory"))
@@ -111,8 +115,11 @@ class ValidationTests(Folder):
     def test_names_not_created_yet_are_compared_by_folded_spelling(self):
         # --output-dir is usually created after the raw folder: a spelling the volume may treat as the
         # same name (case, NFC/NFD) is refused before either exists.
-        for keep, output in (("results", "Results"), ("re\u0301sultats", "r\u00e9sultats"),
-                             ("RESULTS", "results/upload"), ("results", "results")):
+        cases = [("results", "Results"), ("re\u0301sultats", "r\u00e9sultats"), ("RESULTS", "results/upload"),
+                 ("results", "results"), ("results", "re\u200csults"), ("abc\u0390", "ABC\u03aa\u0301")]
+        if os.name == "nt":
+            cases += [("results", "results."), ("results", "results ")]
+        for keep, output in cases:
             with self.subTest(keep=keep, output=output), self.assertRaisesRegex(ValueError, "--output-dir"):
                 rawreports.validate(self.base / keep, self.target, output_dir=self.base / output)
         self.assertEqual(rawreports.validate(self.raw, self.target, output_dir=self.base / "results"), self.raw)
@@ -128,6 +135,11 @@ class ValidationTests(Folder):
                          self.base / "project" / "raw")
         with self.assertRaisesRegex(ValueError, "scanned directory"):
             rawreports.validate(self.base / "Project" / "raw", self.base / "Project")
+
+    def test_undecidable_overlap_refuses(self):
+        with mock.patch.object(rawreports, "_anchor", side_effect=OSError(5, "I/O error")), \
+                self.assertRaisesRegex(ValueError, "scanned directory"):
+            rawreports.validate(self.raw, self.target)
 
     def test_unsearchable_parent_is_a_usage_error(self):
         with mock.patch.object(os.path, "isdir", return_value=False), \
@@ -411,6 +423,44 @@ class CommandTests(Folder):
             result = pipeline.execute(self.options(keep_raw=race))
         self.assertEqual(result.raw_error, "exists")
 
+
+
+@unittest.skipUnless(POSIX, "uses a symlink alias for the output folder")
+class OutputGuardTests(Folder):
+    """Once both folders exist, identity decides: aliases a name check cannot see (8.3 short names,
+    NTFS stream syntax) are refused before anything is written into the output folder."""
+
+    def setUp(self):
+        super().setUp()
+        self.raw.mkdir()
+        (self.raw / "01-bandit.json").write_text(CANARY)
+        self.alias = self.base / "alias"
+        self.alias.symlink_to(self.raw)
+        self.result = pipeline.ScanResult(report={}, sboms={}, exit_code=0, raw_folder=self.raw)
+
+    def test_scan_refuses_an_output_dir_that_is_the_raw_folder(self):
+        import argparse
+
+        for output in (self.alias, self.alias / "nested", self.base):
+            with self.subTest(output=output), self.assertRaisesRegex(ValueError, "overlaps the --keep-raw folder"):
+                pipeline.write_scan_outputs(self.result, argparse.Namespace(output_dir=output, output=[]))
+        self.assertEqual(sorted(p.name for p in self.raw.iterdir()), ["01-bandit.json", "nested"])
+        self.assertEqual(list((self.raw / "nested").iterdir()), [])
+        pipeline.guard_output_dir(self.raw, self.base / "elsewhere")
+
+    def test_ci_writes_nothing_into_an_overlapping_output_dir(self):
+        from crab_risk_scan import runner
+
+        stderr = io.StringIO()
+        code = runner.finish(self.result, directory=self.target, output_dir=self.alias,
+                             platform=runner.Platform("local"), stdout=io.StringIO(), stderr=stderr)
+        self.assertEqual(code, 2)
+        self.assertIn("overlaps the --keep-raw folder", stderr.getvalue())
+        self.assertEqual([p.name for p in self.raw.iterdir()], ["01-bandit.json"])
+        with mock.patch("sys.stderr", io.StringIO()) as failed:
+            runner._write_failed_run(self.alias, runner.Platform("local"), "t", "OSError", raw_folder=self.raw)
+        self.assertIn("overlaps the --keep-raw folder", failed.getvalue())
+        self.assertEqual([p.name for p in self.raw.iterdir()], ["01-bandit.json"])
 
 
 class FailedCiRunTests(Folder):
