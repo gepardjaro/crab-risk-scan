@@ -32,9 +32,9 @@ jobs:
         with:
           python-version: ${{ matrix.python }}
       - name: Keep the base interpreter out of other users' reach for the strict-mode pip test
-        # The Ubuntu runner image makes the tool cache writable by everyone.
+        # The Ubuntu runner image makes the tool cache and /opt above it writable by everyone.
         if: runner.os == 'Linux'
-        run: sudo chmod -R go-w "$RUNNER_TOOL_CACHE"
+        run: sudo chmod -R go-w "$RUNNER_TOOL_CACHE" && sudo chmod go-w "$(dirname "$RUNNER_TOOL_CACHE")"
       - run: python -m pip install '.[docx,server,dev]'
       - run: python -m unittest discover -s tests -v
 
@@ -88,8 +88,9 @@ jobs:
           rm -rf .ci
           echo "CRAB_MOJO_GRAMMAR=$RUNNER_TEMP/mojo.so" >> "$GITHUB_ENV"
       - name: Keep the base interpreter of the pip engines out of other users' reach
-        # The runner image makes the tool cache writable by everyone; strict mode refuses such an interpreter.
-        run: sudo chmod -R go-w "$RUNNER_TOOL_CACHE"
+        # The runner image makes the tool cache and /opt above it writable by everyone; strict mode refuses
+        # such an interpreter.
+        run: sudo chmod -R go-w "$RUNNER_TOOL_CACHE" && sudo chmod go-w "$(dirname "$RUNNER_TOOL_CACHE")"
       - name: Install the pinned engines with checksum verification
         run: |
           crab-risk-scan engines install --dest "$RUNNER_TEMP/engines" --manifest "$RUNNER_TEMP/engines-manifest.json"
