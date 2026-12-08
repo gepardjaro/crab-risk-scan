@@ -7,6 +7,7 @@ from pathlib import Path
 
 from crab_risk_scan import image_comparison
 from crab_risk_scan.policy import evaluate, exit_status
+from test_reports import validate
 
 
 def digest(value):
@@ -43,7 +44,7 @@ def image_report(value="a", *, name="docker.io/example/app", platform="linux/amd
 
 class ImageComparisonTests(unittest.TestCase):
     def compare(self, base, head, new_only=True):
-        return evaluate(head, new_since=evaluate(base), policy={"version": 1, "new_only": new_only})
+        return validate(evaluate(head, new_since=evaluate(base), policy={"version": 1, "new_only": new_only}))
 
     def test_rebuild_keeps_fingerprints_and_marks_existing_risks_unchanged(self):
         base, head = image_report(), image_report("b")
@@ -98,6 +99,14 @@ class ImageComparisonTests(unittest.TestCase):
         report = self.compare(base, head, new_only=False)
         self.assertEqual(report["comparison"]["new"], 1)
         self.assertEqual(report["comparison"]["unchanged"], 1)
+        self.assertEqual(len(report["comparison"]["unverified"]), 1)
+
+    def test_ambiguous_package_coverage_does_not_verify_absence(self):
+        base, head = image_report(), image_report("b")
+        head["findings"][-1]["inputs"] = [1, 2]
+        report = self.compare(base, head)
+        self.assertEqual(exit_status(report), 2)
+        self.assertEqual(report["comparison"]["images"]["packages"], "unverified")
         self.assertEqual(len(report["comparison"]["unverified"]), 1)
 
     def test_name_normalization(self):

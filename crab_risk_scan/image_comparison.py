@@ -6,6 +6,7 @@ import stat
 from collections import Counter
 from pathlib import Path
 
+from .evidence import network_path
 from .image_targets import reference, _tag_key
 
 _DIGEST = re.compile(r"sha256:[0-9a-f]{64}")
@@ -28,6 +29,8 @@ def database_identity(cache, target):
     """Hash the offline Trivy advisory and optional Java DB. Never read a checkout cache.
     Operator-controlled cache, bounded regular-file reads; missing/changed evidence stays unknown."""
     try:
+        if network_path(os.fspath(cache)):
+            return None
         root = Path(cache).resolve()
         target = Path(target).resolve()
         if root.is_relative_to(target):
@@ -153,6 +156,13 @@ def compare(base, head, kept, identified):
     db = old.get("advisory_db")
     packages = bool(a and b and isinstance(db, str) and _DIGEST.fullmatch(db)
                     and db == new.get("advisory_db") and a["producer_version"] == b["producer_version"])
+    # A missing/ambiguous per-finding key cannot demonstrate that an old package vanished.
+    # Reject the whole package comparison rather than let one unkeyed result masquerade as absence.
+    def complete_keys(findings, row):
+        keys = [_key(hit, row, False, True) for hit in findings
+                if hit.get("image_digest") == row["image_digest"] and hit.get("producer") == "trivy"]
+        return None not in keys and len(keys) == len(set(keys))
+    packages = packages and complete_keys(base["findings"], old) and complete_keys(kept, new)
     if config:
         result["configuration"] = "comparable"
     if packages:
