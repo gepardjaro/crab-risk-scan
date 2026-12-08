@@ -136,9 +136,11 @@ class ImageComparisonTests(unittest.TestCase):
         self.assertEqual(report["errors"], [error])
 
     def test_gate_error_on_baseline_is_not_scan_failure(self):
-        unrelated = image_report(name="docker.io/other/app")
-        base = self.compare(unrelated, image_report())
+        # Different tags/names alone do not make an identical immutable image unrelated.
+        unrelated = image_report("c", name="docker.io/other/app")
+        base = self.compare(unrelated, image_report("a"))
         self.assertEqual(exit_status(base), 2)
+        self.assertEqual(base["errors"], [{"reason": "image_baseline_unverified"}])
         report = validate(evaluate(image_report("b", package=None, root=False), new_since=base,
                                    policy={"version": 1, "new_only": True}))
         self.assertEqual(exit_status(report), 0)
