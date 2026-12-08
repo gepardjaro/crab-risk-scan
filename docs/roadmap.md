@@ -24,6 +24,10 @@ Output paths are now checked before writing ([output files and directories](repo
 
 ShellCheck now also receives files without a shell extension whose first line is a `sh`, `bash`, `dash` or `ksh` shebang, such as Git hooks or `deploy.prod` ([issue #163](https://github.com/jarhu/crab-risk-scan/issues/163)). Common extensions that name another language, data, documents, media or archives are not probed. A target whose only shell scripts lack a shell extension previously recorded ShellCheck as `skipped/not_applicable`. Such a scan can now report new SC2046, SC2068, SC2086 or SC2294 findings or a `partial` row. Without ShellCheck installed, `auto` records `skipped/not_installed` and keeps the exit status, while `--engines all` or `--engines shellcheck` records `failed/not_installed` and exits 2. Engine runs now report pack revision `crab-shellcheck-v2` instead of `shellcheck-default`. A ShellCheck finding missing against a `shellcheck-default` baseline stays unverified until a comparable baseline is available. Against such a baseline, existing findings in unchanged scripts without a shell extension can appear as new and count towards new-only gates.
 
+### Image baseline report compatibility (#83)
+
+Schema 3 remains the report format, but local archive scans now add `image_archives[].repository_names` even without `--new-since`, and may add `advisory_db`. Image comparisons add `comparison.images` and may report `image_baseline_unverified`. Older schema-3 validators reject these optional additions (including the receiving CRAB server, which returns HTTP 422). **Upgrade all receiving server instances and external report validators before upgrading scanners, workers or CI images.** Historical reports remain readable by the new consumers, but regenerate image baselines with the new scanner and comparable offline database evidence before using new-only image gates. Keep matching scanner and consumer versions during rollout; roll back the producers before rolling back consumers. Do not remove coverage fields to bypass validation.
+
 ## Decisions
 
 | Topic | Choice | Reason |
