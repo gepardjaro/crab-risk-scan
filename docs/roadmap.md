@@ -34,6 +34,10 @@ Successful local archive scans now record `image_archives[].layers`, including v
 
 Reports using `--compose-rendered` add optional schema-3 `rendered_compose` deployment metadata, `container_coverage.compose-rendered`, finding-level `rendered_compose` evidence and comparison coverage. Older strict schema validators and receiving CRAB servers reject these additions (HTTP 422). Upgrade all receiving server instances and external validators before enabling rendered Compose in upgraded scanners, workers or CI images. Historical reports remain readable; regenerate rendered baselines with matching deployment, profiles and check settings before enabling new-only gates. SARIF uses synthetic deployment/service URIs and preserves the rendered line in result properties, not as a checkout location.
 
+### Saved Docker Bench report compatibility (#85)
+
+Reports using `--docker-bench` add optional schema-3 `runtime_assessments`, `container_coverage.runtime-bench`, finding-level `runtime_assessment` and `comparison.runtime_bench`. Older strict validators and receiving CRAB servers reject these additions (HTTP 422). Upgrade receiving servers and external report validators before enabling Docker Bench imports in scanners, workers or CI. Historical reports remain readable but lack runtime evidence; collect a fresh assessment with explicit expected checks before using runtime new-only gates. Roll back producers before consumers.
+
 ## Decisions
 
 | Topic | Choice | Reason |

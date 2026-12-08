@@ -7,7 +7,7 @@ from datetime import date
 from pathlib import Path
 
 from . import __version__, enrich, image_comparison, ownership as owners
-from . import rendered_compose
+from . import rendered_compose, runtime_bench
 from .compose import unevaluated_rules
 from .image_provenance import ORIGINS
 from .evidence import CATEGORIES, INVALID, LEVELS, exception_eligible, fingerprint, load_json, purl_key, text, token
@@ -448,9 +448,10 @@ def evaluate(report, *, policy=None, exceptions=None, fail_on=None, new_since=No
     `ownership` is an ownership.Settings. Without it, a report that already has ownership keeps the
     per-finding values and only its summary is recomputed; a report without ownership stays without it."""
     errors = report["errors"]
-    # Comparison gate errors are not scan evidence. Recompute both below.
+    # Comparison gate errors are not scan evidence. Recompute them below.
     errors[:] = [error for error in errors if error not in (
-        {"reason": "image_baseline_unverified"}, {"reason": "rendered_compose_baseline_unverified"})]
+        {"reason": "image_baseline_unverified"}, {"reason": "rendered_compose_baseline_unverified"},
+        {"reason": "runtime_bench_baseline_unverified"})]
     today = today or date.today()
     previous = report.get("policy") or {}
     rules = Policy()
@@ -564,6 +565,11 @@ def evaluate(report, *, policy=None, exceptions=None, fail_on=None, new_since=No
         if rendered_requested and not rendered_ok:
             old_same -= {f["fingerprint"] for f in base_report["findings"] if f.get("framework") == "compose-rendered"}
             new_same -= {f["fingerprint"] for f in kept if f.get("framework") == "compose-rendered"}
+        runtime_requested = "runtime_assessments" in base_report or "runtime_assessments" in report
+        runtime_ok = identified and runtime_requested and runtime_bench.comparable(base_report, report)
+        if runtime_requested and not runtime_ok:
+            old_same -= {f["fingerprint"] for f in base_report["findings"] if f.get("producer") == runtime_bench.PRODUCER}
+            new_same -= {f["fingerprint"] for f in kept if f.get("producer") == runtime_bench.PRODUCER}
         for hit in kept:
             hit["new"] = hit["fingerprint"] not in new_same
         missing = sorted((e for k, e in base.items() if k not in old_same), key=sort_key)
@@ -572,7 +578,9 @@ def evaluate(report, *, policy=None, exceptions=None, fail_on=None, new_since=No
         skipped = disabled_rules | unevaluated_rules(base_report, report)
         for entry in missing:
             image = entry["fingerprint"] in image_fixed and f"{entry['producer']}/{entry['rule']}" not in skipped
-            if entry.get("framework") == "compose-rendered":
+            if entry["producer"] == runtime_bench.PRODUCER:
+                verified = False
+            elif entry.get("framework") == "compose-rendered":
                 verified = rendered_ok and f"{entry['producer']}/{entry['rule']}" not in disabled_rules
             else:
                 verified = image or verified_absence(entry, covered, stable, skipped)
@@ -584,6 +592,8 @@ def evaluate(report, *, policy=None, exceptions=None, fail_on=None, new_since=No
             report["comparison"]["images"] = comparison_images
         if rendered_requested:
             report["comparison"]["rendered_compose"] = "comparable" if rendered_ok else "unverified"
+        if runtime_requested:
+            report["comparison"]["runtime_bench"] = "comparable" if runtime_ok else "unverified"
     elif "comparison" in report:
         report["comparison"]["new"] = sum(bool(f.get("new")) for f in kept)
         report["comparison"]["unchanged"] = sum(not f.get("new") for f in kept)
@@ -597,6 +607,9 @@ def evaluate(report, *, policy=None, exceptions=None, fail_on=None, new_since=No
 
     if rules.new_only and report.get("comparison", {}).get("rendered_compose") == "unverified":
         errors.append({"reason": "rendered_compose_baseline_unverified"})
+
+    if rules.new_only and report.get("comparison", {}).get("runtime_bench") == "unverified":
+        errors.append({"reason": "runtime_bench_baseline_unverified"})
 
     # 5. Gates.
     considered = [f for f in kept if not f["suppressed"]

@@ -427,6 +427,13 @@ class Ownership:
                 "owners": [], "counts": dict.fromkeys(COUNT_KEYS, 0)}
 
     def assign(self, finding):
+        runtime = finding.get("runtime_assessment")
+        if isinstance(runtime, dict):
+            label = runtime["target"].split(":", 1)[1]
+            if label in self.owners:
+                return {"service": "matched", "services": [label], "owners": list(self.owners[label]),
+                        "owner_source": "service_map"}
+            return no_path()
         if finding.get("rendered_compose"):
             name = finding.get("resource")
             if name in self.owners:
