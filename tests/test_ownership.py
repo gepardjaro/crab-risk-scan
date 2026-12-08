@@ -7,6 +7,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 import jsonschema
 
@@ -230,6 +231,45 @@ class Assignment(unittest.TestCase):
             self.skipTest("file symbolic links are not available")
         with self.assertRaises(OwnershipError):
             ownership.load_codeowners("auto", self.root)
+
+    def test_parent_swapped_during_read_is_refused(self):
+        outside = tempfile.TemporaryDirectory()
+        self.addCleanup(outside.cleanup)
+        (Path(outside.name) / "CODEOWNERS").write_text("* @outsider\n", encoding="utf-8")
+        github = self.root / ".github"
+        swapped = []
+
+        def swap():
+            # Replace the inspected parent by a link to an outside directory, as a concurrent process could.
+            os.rename(github, self.root / ".github-real")
+            try:
+                os.symlink(outside.name, github, target_is_directory=True)
+            except (OSError, NotImplementedError):
+                if os.name != "nt":
+                    raise
+                import _winapi
+                _winapi.CreateJunction(outside.name, str(github))
+            swapped.append(True)
+
+        def hooked(original):
+            def call(path, *args, **kwargs):
+                if not swapped and os.fspath(path).replace("\\", "/").endswith("CODEOWNERS"):
+                    swap()
+                return original(path, *args, **kwargs)
+            return call
+
+        try:
+            with mock.patch("os.stat", hooked(os.stat)), mock.patch("os.lstat", hooked(os.lstat)):
+                try:
+                    raw = ownership._safe_read(self.root, ".github/CODEOWNERS")
+                except OwnershipError as caught:
+                    raw = caught.reason
+        finally:
+            if github.is_symlink() or github.is_junction():
+                os.unlink(github) if os.name != "nt" else os.rmdir(github)
+        self.assertTrue(swapped)
+        self.assertNotIn(b"@outsider", raw if isinstance(raw, bytes) else raw.encode())
+        self.assertIn(raw, ((self.root / ".github-real/CODEOWNERS").read_bytes(), "invalid_codeowners"))
 
     def test_markdown_and_runner_summary(self):
         report = reevaluate(FIXTURE, ownership=self.settings)

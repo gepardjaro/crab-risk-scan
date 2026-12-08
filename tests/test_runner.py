@@ -427,6 +427,16 @@ class Upload(Publishing):
         values = parse_outputs((self.root / "output.txt").read_text(encoding="utf-8"))
         self.assertEqual((values["upload-status"], values["scan-url"]), ("uploaded", "https://crab.example.com/scans/7"))
 
+    def test_scan_root_with_repeated_spaces_is_sent(self):
+        # Regression: roots with consecutive spaces lost the header and merged into the root-less stream.
+        sent = {}
+        for root in ("team  one/app/", "team  two/app/", "équipe/app/", "a:b/"):
+            with StubServer(201, {"id": 1}) as stub:
+                runner.upload(stub.url, "demo-service", TOKEN, FIXTURE, scan_root=root)
+            sent[root] = stub.requests[0]["headers"].get("X-Crab-Scan-Root")
+        self.assertEqual(sent, {"team  one/app/": "team  one/app/", "team  two/app/": "team  two/app/",
+                                "équipe/app/": None, "a:b/": None})
+
     def test_scan_metadata_headers(self):
         environ = GITHUB | {"GITHUB_OUTPUT": str(self.root / "output.txt"), "GITHUB_WORKSPACE": str(self.root.parent)}
         with StubServer(201, {"id": 9}) as stub:

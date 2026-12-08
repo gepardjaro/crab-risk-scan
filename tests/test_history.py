@@ -177,13 +177,43 @@ class OrderingTests(HistoryCase):
         self.assertIn((B323, "open", 1, (("detected", "r1"), ("resolved", "r2"), ("reopened", "r3"))), expected)
 
     def test_rerun_of_an_old_revision_does_not_reopen(self):
-        self.send(report("r1"), at=moment(1))
+        first = self.send(report("r1"), at=moment(1))["id"]
         self.send(report("r2", drop={"B323"}), at=moment(2))
-        rerun = self.send(report("r1"), at=moment(3))["id"]
+        self.send(report("r1"), at=moment(3))
         entry = self.entry(B323)
         self.assertEqual((entry["status"], entry["reopened"]), ("resolved", 0))
         self.assertEqual([e["event"] for e in entry["events"]], ["detected", "resolved"])
-        self.assertEqual(entry["last_seen"]["scan_id"], rerun)
+        self.assertEqual(entry["last_seen"]["scan_id"], first)
+
+    def test_rerun_of_an_old_revision_with_a_new_engine_keeps_the_resolution(self):
+        # Regression: the re-run became the baseline, so the newer revision's scan no longer verified the fix.
+        self.send(report("r1"), at=moment(1))
+        resolving = self.send(report("r2", drop={"B323"}), at=moment(2))["id"]
+        upgraded = report("r1")
+        next(i for i in upgraded["imports"] if i["producer"] == "bandit")["producer_version"] = "99.0.0"
+        self.send(upgraded, at=moment(3))
+        entry = self.entry(B323)
+        self.assertEqual((entry["status"], entry["resolved"]["scan_id"]), ("resolved", resolving))
+        self.assertEqual([e["event"] for e in entry["events"]], ["detected", "resolved"])
+        ingested = self.rows()
+        with self.app.state.sessions() as db:
+            history.rebuild(db, db.scalar(select(HistoryStream)))
+            db.commit()
+        self.assertEqual(self.rows(), ingested)
+
+    def test_rerun_before_a_late_newer_revision_equals_a_rebuild(self):
+        # The newer revision ran before the re-run but arrives after it: the re-run must not drive the state.
+        self.send(report("r1"), at=moment(1))
+        upgraded = report("r1", drop={"B323"})
+        next(i for i in upgraded["imports"] if i["producer"] == "bandit")["producer_version"] = "99.0.0"
+        self.send(upgraded, at=moment(3))
+        self.send(report("r2"), at=moment(2))
+        ingested = self.rows()
+        with self.app.state.sessions() as db:
+            history.rebuild(db, db.scalar(select(HistoryStream)))
+            db.commit()
+        self.assertEqual(self.rows(), ingested)
+        self.assertEqual(self.entry(B323)["status"], "open")
 
     def test_incremental_steps_equal_a_full_rebuild(self):
         for minute, (revision, drop, errors) in enumerate(self.SEQUENCE):

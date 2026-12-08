@@ -263,34 +263,91 @@ def _unsafe(info):
 
 def _safe_read(root, relative):
     """Bytes of `root/relative`, or None when absent. No link or junction is followed at any level."""
-    unusable = OwnershipError("invalid_codeowners", "the CODEOWNERS file is a link or not a regular file")
-    path = Path(root)
     parts = relative.split("/")
-    for index, part in enumerate(parts):
-        path = path / part
-        try:
-            info = path.lstat()
-        except (FileNotFoundError, NotADirectoryError):
-            return None
-        except OSError:
-            raise OwnershipError("invalid_codeowners", "the CODEOWNERS file could not be read") from None
-        if _unsafe(info):
-            raise unusable
-        if index < len(parts) - 1 and not stat.S_ISDIR(info.st_mode):
-            return None
-    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
-        raise unusable
-    flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
     try:
-        with open(path, "rb", buffering=0, opener=lambda p, f: os.open(p, flags)) as stream:
-            opened = os.fstat(stream.fileno())
-            if (not stat.S_ISREG(opened.st_mode)
-                    or (opened.st_dev, opened.st_ino) != (info.st_dev, info.st_ino)):
-                raise unusable
-            raw = stream.read(CODEOWNERS_LIMIT + 1)
+        if _PINNED:
+            return _read_pinned(root, parts)
+        return _read_verified(Path(root), parts)
     except OSError:
         raise OwnershipError("invalid_codeowners", "the CODEOWNERS file could not be read") from None
-    return raw
+
+
+_UNUSABLE = "the CODEOWNERS file is a link or not a regular file"
+_PINNED = os.open in os.supports_dir_fd and os.stat in os.supports_dir_fd and hasattr(os, "O_NOFOLLOW")
+
+
+def _inspect(part, dir_fd, last):
+    """lstat of one walk component: None when absent or not a directory on the way; raises on links."""
+    try:
+        info = os.stat(part, dir_fd=dir_fd, follow_symlinks=False)
+    except (FileNotFoundError, NotADirectoryError):
+        return None
+    if _unsafe(info):
+        raise OwnershipError("invalid_codeowners", _UNUSABLE)
+    if not last and not stat.S_ISDIR(info.st_mode):
+        return None
+    return info
+
+
+def _same(a, b):
+    return (a.st_dev, a.st_ino) == (b.st_dev, b.st_ino)
+
+
+def _read_pinned(root, parts):
+    # POSIX: each parent stays open, so a component swapped for a link after inspection cannot redirect the walk.
+    descriptors = []
+    try:
+        parent = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
+        descriptors.append(parent)
+        for index, part in enumerate(parts):
+            last = index == len(parts) - 1
+            info = _inspect(part, parent, last)
+            if info is None:
+                return None
+            if last:
+                if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                    raise OwnershipError("invalid_codeowners", _UNUSABLE)
+                flags = os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_NONBLOCK", 0)
+            else:
+                flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+            try:
+                fd = os.open(part, flags, dir_fd=parent)
+            except OSError:   # replaced after inspection
+                raise OwnershipError("invalid_codeowners", _UNUSABLE) from None
+            descriptors.append(fd)
+            opened = os.fstat(fd)
+            if not _same(opened, info) or (last and not stat.S_ISREG(opened.st_mode)):
+                raise OwnershipError("invalid_codeowners", _UNUSABLE)
+            parent = fd
+        with os.fdopen(descriptors.pop(), "rb", buffering=0) as stream:
+            return stream.read(CODEOWNERS_LIMIT + 1)
+    finally:
+        for fd in descriptors:
+            os.close(fd)
+
+
+def _read_verified(root, parts):
+    # Without dir_fd (Windows) every component is checked before the open and again after it; a component
+    # replaced by a junction or link in between changes its identity or attributes and refuses the read.
+    path, infos = root, []
+    for index, part in enumerate(parts):
+        path = path / part
+        info = _inspect(path, None, index == len(parts) - 1)
+        if info is None:
+            return None
+        infos.append((path, info))
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+        raise OwnershipError("invalid_codeowners", _UNUSABLE)
+    flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    with open(path, "rb", buffering=0, opener=lambda p, f: os.open(p, flags)) as stream:
+        opened = os.fstat(stream.fileno())
+        if not stat.S_ISREG(opened.st_mode) or opened.st_nlink != 1 or not _same(opened, info):
+            raise OwnershipError("invalid_codeowners", _UNUSABLE)
+        for component, before in infos:
+            after = os.lstat(component)
+            if _unsafe(after) or not _same(after, before):
+                raise OwnershipError("invalid_codeowners", _UNUSABLE)
+        return stream.read(CODEOWNERS_LIMIT + 1)
 
 
 def load_codeowners(value, root):

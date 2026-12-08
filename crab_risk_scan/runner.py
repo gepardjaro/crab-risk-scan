@@ -43,7 +43,7 @@ ERROR_LIMIT = 20  # error lines in console summaries
 IDENTIFIER = re.compile(r"[\w@.+:/~^!-]{1,256}", re.ASCII)
 SUMMARY_TOP = 10  # services and owners named in the console summary
 UPLOAD_ID = re.compile(r"[A-Za-z0-9._-]{1,64}", re.ASCII)
-SCAN_ROOT = re.compile(r"[\x21-\x7e]+(?: [\x21-\x7e]+)*/|", re.ASCII)
+SCAN_ROOT = re.compile(r"[\x20-\x7e]{0,1024}", re.ASCII)  # header values urllib sends unchanged
 FIELD_LIMIT = 256  # characters per error field in console summaries
 
 
@@ -162,6 +162,17 @@ def path_prefix(directory, workspace):
     except (ValueError, OSError):
         return ""
     return "" if relative == Path(".") else relative.as_posix() + "/"
+
+
+def sendable_scan_root(value):
+    """Whether X-Crab-Scan-Root can carry `value`: printable ASCII (inner spaces included, repeated too) that the
+    server accepts as a relative POSIX prefix. A leading or trailing space would be trimmed in transit and land the
+    scan in another directory's history, so such roots, like anything else unsendable, leave the header out."""
+    if (not SCAN_ROOT.fullmatch(value) or value != value.strip(" ") or value.startswith("/") or "\\" in value
+            or ":" in value):
+        return False
+    parts = (value[:-1] if value.endswith("/") else value).split("/")
+    return value == "" or all(part not in ("", ".", "..") for part in parts)
 
 
 def plain(value):
@@ -421,7 +432,7 @@ def upload(server, project, token, report, sbom=None, *, platform=None, timeout=
 
     The network policy is checked before any connection. Text that came from the server never
     carries the token back into logs or the run record. Scan metadata travels in X-Crab-* headers, which
-    servers without stream support ignore; a scan root that is not printable ASCII is left out."""
+    servers without stream support ignore; a scan root the header cannot carry is left out."""
     result = {"server": safe_url(server or ""), "project": project, "status": "failed",
               "http_status": None, "scan_id": None, "url": None, "reason": None}
     base = result["server"]
@@ -464,7 +475,7 @@ def upload(server, project, token, report, sbom=None, *, platform=None, timeout=
         headers["X-Crab-Scanned-At"] = scanned_at
     if upload_id is not None and UPLOAD_ID.fullmatch(upload_id):
         headers["X-Crab-Upload-Id"] = upload_id
-    if scan_root is not None and len(scan_root) <= 1024 and SCAN_ROOT.fullmatch(scan_root):
+    if scan_root is not None and sendable_scan_root(scan_root):
         headers["X-Crab-Scan-Root"] = scan_root
     request = urllib.request.Request(endpoint, data=data, method="POST", headers=headers)
     try:

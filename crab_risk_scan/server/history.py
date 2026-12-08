@@ -80,6 +80,19 @@ def ordering_key(scan_id, scanned_at, epoch):
     return [iso(epoch), iso(scanned_at), scan_id]
 
 
+def superseded(scans, keys):
+    """Ids of scans that ran after a scan sorting later than them: re-runs of a revision that a newer revision
+    had already replaced. They keep their place in the stream but never change its lifecycle state."""
+    result, newest = set(), None
+    for scan in sorted(scans, key=lambda item: (item.scanned_at, item.id)):
+        key = keys[scan.id]
+        if newest is not None and newest > key:
+            result.add(scan.id)
+        else:
+            newest = key
+    return result
+
+
 def stream_key(target, repository, branch, scan_root):
     text = json.dumps([target, repository, branch, scan_root], ensure_ascii=False, separators=(",", ":"))
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
@@ -210,7 +223,7 @@ class Replay:
 
 def attach(db, scan):
     """Put a stored scan into its stream. Apply it incrementally when it is the newest state of a
-    healthy stream; otherwise mark the stream stale for a rebuild."""
+    healthy stream, both by ordering key and by run time; otherwise mark the stream stale for a rebuild."""
     stream = stream_for(db, scan.project_id, scan)
     scan.stream_id = stream.id
     db.flush()
@@ -221,7 +234,10 @@ def attach(db, scan):
         if first is not None and first < epoch:
             epoch = first
     key = ordering_key(scan.id, scan.scanned_at, epoch)
-    if not stream.stale and (stream.latest_key is None or key > stream.latest_key):
+    later = db.scalar(select(Scan.id).where(
+        Scan.stream_id == stream.id, Scan.id != scan.id,
+        or_(Scan.scanned_at > scan.scanned_at, and_(Scan.scanned_at == scan.scanned_at, Scan.id > scan.id))).limit(1))
+    if not stream.stale and later is None and (stream.latest_key is None or key > stream.latest_key):
         advance(db, stream, Head(scan.id, scan.scanned_at, scan.coverage), key)
     else:
         stream.stale = True
@@ -285,10 +301,12 @@ def rebuild(db, stream):
     scans = db.execute(select(Scan.id, Scan.revision, Scan.scanned_at, Scan.coverage)
                        .where(Scan.stream_id == stream.id)).all()
     keys = ordering_keys(scans)
+    skipped = superseded(scans, keys)
     coverage = {scan.id: scan.coverage for scan in scans}
     replay = Replay({}, coverage.get, stream.id, stream.project_id)
     for scan in sorted(scans, key=lambda item: keys[item.id]):
-        replay.apply(Head(scan.id, scan.scanned_at, scan.coverage), present_findings(db, scan.id))
+        if scan.id not in skipped:
+            replay.apply(Head(scan.id, scan.scanned_at, scan.coverage), present_findings(db, scan.id))
     db.execute(delete(FindingHistory).where(FindingHistory.stream_id == stream.id)
                .execution_options(synchronize_session=False))
     write(db, list(replay.rows.values()))
