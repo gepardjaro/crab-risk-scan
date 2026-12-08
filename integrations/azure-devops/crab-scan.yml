@@ -66,6 +66,9 @@ parameters:
   - name: resultsArtifact
     type: string
     default: crab-results
+  - name: networkPolicy
+    type: string
+    default: ''
 
 steps:
   - task: Bash@3
@@ -85,6 +88,7 @@ steps:
       CRAB_PROJECT: ${{ parameters.project }}
       CRAB_REQUIRE_UPLOAD: ${{ parameters.requireUpload }}
       CRAB_TOKEN: $(${{ parameters.tokenVariable }})
+      CRAB_NETWORK_POLICY_FILE: ${{ parameters.networkPolicy }}
       CRAB_RESULTS: $(Agent.TempDirectory)/crab-results
     inputs:
       targetType: inline
@@ -110,6 +114,15 @@ steps:
                     BUILD_REPOSITORY_URI SYSTEM_COLLECTIONURI SYSTEM_TEAMPROJECT BUILD_BUILDID BUILD_SOURCESDIRECTORY; do
           docker_args+=(-e "$name")
         done
+        if [ -n "${CRAB_NETWORK_POLICY_FILE:-}" ]; then
+          # The operator's network policy becomes the scanner's system policy in every container below.
+          policy="$(realpath -- "$CRAB_NETWORK_POLICY_FILE" 2>/dev/null)" && [ -f "$policy" ] || {
+            echo "##vso[task.logissue type=error]networkPolicy must name an existing file"; exit 2; }
+          case "$policy/" in "$(realpath -- "$BUILD_SOURCESDIRECTORY")"/*)
+            echo "##vso[task.logissue type=error]networkPolicy must be outside the sources directory"; exit 2 ;;
+          esac
+          docker_args+=(-v "$policy:/etc/crab-risk-scan/network-policy.json:ro")
+        fi
         scan_args=(ci "$CRAB_PATH" --output-dir "$CRAB_RESULTS" --engines "$CRAB_ENGINES"
           --annotations "$CRAB_ANNOTATIONS" --no-fail --cache-dir "$cache")
         if [ "$CRAB_UPDATE_DB" = "True" ]; then
