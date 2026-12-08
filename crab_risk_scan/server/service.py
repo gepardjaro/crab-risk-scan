@@ -573,6 +573,18 @@ def validate_source(source, settings, *, scan_path=None, confined=False):
     raise ApiError(422, "source.type must be path or git")
 
 
+def same_source(new, stored):
+    """Whether a submitted source equals the stored one, ignoring an empty `ref` that
+    `validate_source` would drop. Pure: no filesystem access and never raises."""
+    if not isinstance(new, dict) or not isinstance(stored, dict):
+        return False
+
+    def bare(source):
+        return {key: value for key, value in source.items() if not (key == "ref" and not value)}
+
+    return bare(new) == bare(stored)
+
+
 def check_queue_capacity(db, project_id):
     queued = db.scalar(select(func.count()).select_from(Job).where(Job.project_id == project_id,
                                                                    Job.status == "queued"))

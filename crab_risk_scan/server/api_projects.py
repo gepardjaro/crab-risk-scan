@@ -492,7 +492,9 @@ def update_schedule(schedule_id: int, body: SchedulePatch, request: Request, db=
     if "cron" in fields and body.cron is not None:
         schedule.cron = service.parse_cron(body.cron).text
         reschedule = True
-    if "source" in fields and body.source is not None:
+    # An echoed source keeps its owner's scope; only a real change is validated under the
+    # caller's role, and the caller then owns it.
+    if "source" in fields and body.source is not None and not service.same_source(body.source, schedule.source):
         schedule.source = service.validate_source(body.source, settings, scan_path=project.scan_path,
                                                   confined=not principal.is_admin)
         schedule.admin_source = principal.is_admin
