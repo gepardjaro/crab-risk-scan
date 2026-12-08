@@ -56,7 +56,7 @@ def manifest(path):
 def builtin(local, root, sources):
     findings = []
     for hit in local:
-        if "image_digest" in hit:
+        if "image_digest" in hit or "runtime_assessment" in hit:
             module = "Exoskeleton"
         elif hit["rule"] == "CRAB-CTR-001" or hit["rule"].startswith("CRAB-COMPOSE-"):
             module = "Burrow"
@@ -69,9 +69,17 @@ def builtin(local, root, sources):
         for key in ("end_line", "byte_offset", "end_byte_offset"):
             if hit.get(key) is not None:
                 entry[key] = hit[key]
-        if "image_digest" in hit:
+        if "runtime_assessment" in hit:
+            meta = hit["runtime_assessment"]
+            entry.update(producer="docker-bench-security", producer_version=meta["version"],
+                         rule_pack="docker-bench-security@" + meta["version"],
+                         runtime_assessment=meta, resource=meta["target"], fingerprint=hit["fingerprint"])
+        elif "image_digest" in hit:
             entry["image_digest"] = hit["image_digest"]
             entry["fingerprint"] = fingerprint(["crab", hit["rule"], hit["image_digest"]])
+        elif "rendered_compose" in hit:
+            entry.update(framework="compose-rendered", resource=hit["resource"], rendered_compose=hit["rendered_compose"],
+                         fingerprint=hit["fingerprint"])
         elif "resource" in hit:
             entry.update(framework="compose", resource=hit["resource"], _identity=hit["resource"])
         if hit["rule"] in BUILTIN_CWE:
@@ -225,7 +233,7 @@ def collect(local, *, root, inputs=(), run_manifest=None, revision=None, branch=
     for key in ("container_coverage", "parser_coverage"):
         if key in local:
             report[key] = local[key]
-    for key in ("image_targets", "image_archives"):
+    for key in ("image_targets", "image_archives", "rendered_compose", "runtime_assessments"):
         if key in local:
             report[key] = local[key]
     for row in report.get("image_archives", []):
