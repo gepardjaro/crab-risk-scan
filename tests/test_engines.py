@@ -564,6 +564,33 @@ class SbomPathTests(unittest.TestCase):
             self.assertNotIn(json.dumps(native)[1:-1], json.dumps(cleaned))
 
 
+class ImageSbomTests(Folder):
+    def test_image_labels_stay_out_of_the_image_sbom(self):
+        from crab_risk_scan import sbom
+        archive = SimpleNamespace(archive=self.base / "image-1.tar", digest="sha256:" + "a" * 64)
+        commands = []
+
+        def fake_syft(command, work, **_):
+            commands.append(command)
+            properties = [{"name": "syft:image:labels:maintainer", "value": "SYNTHETIC_CANARY"},
+                          {"name": "syft:image:id", "value": archive.digest}]
+            for item in command:
+                fmt, _, path = item.partition("=")
+                if fmt == "cyclonedx-json":
+                    Path(path).write_text(json.dumps({"bomFormat": "CycloneDX", "specVersion": "1.6", "components": [],
+                                                      "metadata": {"properties": properties}}), encoding="utf-8")
+            return engines.Outcome(0)
+
+        with mock.patch.object(engines, "discover", return_value=(self.base / "syft", None)), \
+                mock.patch.object(engines, "run_isolated", side_effect=fake_syft):
+            documents = sbom.generate(self.target, archive=archive)
+        [command] = commands
+        self.assertEqual(command[2], "docker-archive:" + str(archive.archive))
+        self.assertNotIn("SYNTHETIC_CANARY", json.dumps(documents))
+        self.assertEqual(documents["cyclonedx-json"]["metadata"]["properties"],
+                         [{"name": "syft:image:id", "value": archive.digest}])
+
+
 class PipInstallTests(Folder):
     def test_pip_engines_install_hash_locked_wheels_in_isolated_mode(self):
         # Regression (security review F14, F19): pip engines installed unhashed packages, and

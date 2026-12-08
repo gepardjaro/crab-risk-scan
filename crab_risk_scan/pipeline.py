@@ -10,7 +10,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from . import engines, reports
+from . import engines, netpolicy, reports
 from .compose import (DEFAULT_ADMIN_PORTS, ComposeSettings, inspect_compose, is_compose, parse_admin_ports,
                       parse_hardening)
 from .evidence import LEVELS, token
@@ -34,6 +34,12 @@ TEMPLATES = ("technical", "executive")
 PARSERS = {"sql": (("sqlfluff",), (".sql",)), "mojo": (("tree_sitter",), (".mojo", ".🔥")),
            "jinja": (("jinja2",), (".j2", ".jinja", ".jinja2"))}
 FAMILIES = {suffix: family for family, (_, suffixes) in PARSERS.items() for suffix in suffixes}
+# Fixed messages raised by CRAB's own parser checks -> detail token. Looked up by exact type, never copied.
+PARSER_ERRORS = {(ImportError, "Mojo grammar required"): "mojo_grammar_required",
+                 (ValueError, "Mojo syntax unsupported"): "mojo_syntax_unsupported",
+                 (ValueError, "invalid template input"): "invalid_template_input",
+                 (ValueError, "unsupported template syntax"): "unsupported_template_syntax"}
+OPTIONAL_MODULES = frozenset(m for modules, _ in PARSERS.values() for m in modules)
 # The `compose` extra; without it Compose files are skipped like a missing parser family.
 COMPOSE_PARSER = ("yaml",)
 
@@ -65,6 +71,7 @@ class ScanOptions:
     image_select: str | None = None
     discover_images: bool = False
     image_sbom: bool = False
+    network_policy: netpolicy.NetworkPolicy | None = None
     compose: ComposeSettings = field(default_factory=ComposeSettings)
 
 
@@ -87,6 +94,18 @@ def _record(scope, findings, reasons, targets=1):
     if reasons:
         scope["reasons"] = sorted(set(scope["reasons"]).union(reasons))
     scope["status"] = "partial" if scope["reasons"] else "complete"
+
+
+def parser_error(exc):
+    """`<class>` or `<class>.<detail>` for a local parser failure; no text taken from the exception."""
+    base = type(exc).__name__
+    message = exc.args[0] if len(exc.args) == 1 and type(exc.args[0]) is str else None
+    detail = PARSER_ERRORS.get((type(exc), message))
+    if detail is None and isinstance(exc, ImportError) and type(exc.name) is str:
+        detail = "missing_optional_parser" if exc.name.partition(".")[0] in OPTIONAL_MODULES else None
+    if detail is None and isinstance(exc, SyntaxError) and type(exc.lineno) is int and exc.lineno > 0:
+        detail = f"line-{exc.lineno}"
+    return f"{base}.{detail}" if detail else base
 
 
 def _not_installed(modules):
@@ -177,6 +196,14 @@ def scan(root, *, grammar=None, strict=False, compose=None, images=None, discove
                             hits, reasons = inspect_compose(source, rel, compose, inventory=images)
                         _record(coverage[scope], len(hits), reasons)
                         errors.extend({"path": rel, "reason": reason} for reason in reasons)
+                    elif check is postgres:
+                        # Another dialect is partial coverage, like a missing parser: an error only when strict.
+                        hits, problem = postgres(source)
+                        reason = None if problem is None else f"ValueError.{problem[0]}"
+                        _record(parsers[family], len(hits), [reason] if reason else [])
+                        if problem and strict:
+                            line = f".line-{problem[1]}" if problem[1] else ""
+                            errors.append({"path": rel, "reason": reason + line})
                     else:
                         hits = list(check(source))
                         if family:
@@ -185,11 +212,12 @@ def scan(root, *, grammar=None, strict=False, compose=None, images=None, discove
                         findings.append(dict(path=rel, **{k: v for k, v in asdict(hit).items() if v is not None}))
                     scanned += 1
                 except (SyntaxError, ValueError, RecursionError, OSError, ImportError, AttributeError) as exc:
-                    errors.append({"path": rel, "reason": type(exc).__name__})
+                    reason = parser_error(exc)
+                    errors.append({"path": rel, "reason": reason})
                     if scope:
-                        _record(coverage[scope], 0, [type(exc).__name__])
+                        _record(coverage[scope], 0, [reason])
                     if family:
-                        _record(parsers[family], 0, [type(exc).__name__])
+                        _record(parsers[family], 0, [reason])
     for family, count in skipped.items():
         if count:
             # Recorded like an engine that `auto` skips: no findings, never a clean result.
@@ -339,6 +367,9 @@ def add_scan_arguments(parser):
                          help="run engines with offline flags and local databases (default)")
     network.add_argument("--online", dest="offline", action="store_false",
                          help="let engines update their databases during the scan")
+    run.add_argument("--network-policy", type=Path, action="append", default=[], metavar="FILE",
+                     help="network policy that restricts CRAB's outbound transfers (repeatable); it adds to the "
+                          "system policy and CRAB_NETWORK_POLICY and can never widen them")
     run.add_argument("--cache-dir", type=Path, metavar="DIR",
                      help="engine database cache (default: CRAB_CACHE_DIR or the user cache dir)")
     run.add_argument("--engine-path", type=engine_path, action="append", default=[], metavar="NAME=/abs/path",
@@ -395,6 +426,9 @@ def options_from_args(args):
         raise ValueError("--engine-path lists an engine more than once")
     if args.cache_dir and args.cache_dir.resolve().is_relative_to(directory.resolve()):
         raise ValueError("--cache-dir must be outside the scanned directory")
+    policy = netpolicy.load(args.network_policy)
+    if not args.offline:
+        policy.require_engine_network("--online")
     return ScanOptions(
         directory=directory, engines=selection, imports=list(args.imports), run_manifest=args.run_manifest,
         revision=args.revision, branch=args.branch, repository=args.repository, image=args.image,
@@ -403,7 +437,7 @@ def options_from_args(args):
         inventory=args.inventory, sbom_formats=_sbom_formats(args), policy=args.policy,
         exceptions=args.exceptions, fail_on=args.fail_on, new_since=args.new_since, epss=args.epss,
         kev=args.kev, offline=args.offline, cache_dir=args.cache_dir, engine_paths=paths,
-        engine_timeout=args.engine_timeout, mojo_grammar=grammar,
+        engine_timeout=args.engine_timeout, mojo_grammar=grammar, network_policy=policy,
         compose=ComposeSettings(args.compose_hardening, args.compose_admin_ports))
 
 
@@ -471,7 +505,12 @@ def _archives(options, work, local, images, inputs):
 
 
 def execute(options):
-    """Run built-in checks, engines and imports for one snapshot and evaluate the policy."""
+    """Run built-in checks, engines and imports for one snapshot and evaluate the policy.
+
+    Raises netpolicy.PolicyError or PolicyDenied (both ValueError) before any engine starts when
+    the network policy is invalid or refuses an online scan."""
+    if not options.offline:
+        (options.network_policy or netpolicy.load()).require_engine_network("--online")
     root = options.directory
     images = Inventory()
     local = scan(root, grammar=options.mojo_grammar, strict=options.engines == "all",

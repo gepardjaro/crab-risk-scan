@@ -26,19 +26,27 @@ def html(source):
 
 
 def postgres(source):
+    """Return (hits, problem). Statements PostgreSQL can parse are checked even when others cannot;
+    problem is (detail, line) for the first lexer or parser failure, else None. No text is kept."""
     from sqlfluff.core import FluffConfig, Lexer, Parser
 
     # Call the lexer and parser directly. No project config, templating or inline overrides.
     config = FluffConfig(overrides={"dialect": "postgres", "templater": "raw"},
                          ignore_local_config=True)
     tokens, errors = Lexer(config=config).lex(source)
-    if errors:
-        raise ValueError("SQL lexer error")
+    problems = [("sql_lexer_error", error.line_no) for error in errors]
     tree = Parser(config=config).parse(tokens)
+    if tree is not None:
+        problems += [("sql_parser_error", segment.pos_marker.source_position()[0])
+                     for segment in tree.recursive_crawl("unparsable")]
+    lines = [line if type(line) is int and line > 0 else None for _, line in problems]
+    first = min(range(len(problems)), key=lambda i: (lines[i] is None, lines[i] or 0), default=None)
+    return list(_grants(tree)), None if first is None else (problems[first][0], lines[first])
+
+
+def _grants(tree):
     if tree is None:
         return
-    if any(tree.recursive_crawl("unparsable")):
-        raise ValueError("SQL parser error")
     for statement in tree.recursive_crawl("access_statement"):
         words = [token.raw.upper() for token in statement.raw_segments if token.is_code]
         if not words or words[0] != "GRANT" or "ON" not in words or "TO" not in words:
