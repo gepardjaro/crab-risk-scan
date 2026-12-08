@@ -559,8 +559,19 @@ def _first_version(text):
 # Target inventory and applicability
 
 
-# ShellCheck input selection. Extensionless files are probed for a shell shebang (issue #163).
+# ShellCheck input selection. Files without a shell suffix are probed for a shell shebang (issue #163),
+# except for extensions that name another language, data, documents, media or archives.
 SHELL_SUFFIXES = (".sh", ".bash", ".ksh", ".bats")
+NOT_SHELL_SUFFIXES = frozenset({
+    ".py", ".pyw", ".pyi", ".rb", ".pl", ".pm", ".php", ".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx", ".lua",
+    ".java", ".kt", ".scala", ".go", ".rs", ".c", ".h", ".cc", ".cpp", ".hpp", ".cs", ".swift", ".r",
+    ".ps1", ".psm1", ".psd1", ".bat", ".cmd", ".zsh", ".fish", ".csh", ".tcsh",
+    ".json", ".yaml", ".yml", ".toml", ".xml", ".ini", ".cfg", ".conf", ".lock", ".csv", ".tsv", ".sql",
+    ".md", ".rst", ".txt", ".adoc", ".html", ".htm", ".css", ".scss", ".svg", ".pdf", ".doc", ".docx",
+    ".png", ".jpg", ".jpeg", ".gif", ".ico", ".bmp", ".webp", ".mp3", ".mp4", ".woff", ".woff2", ".ttf",
+    ".zip", ".gz", ".tgz", ".bz2", ".xz", ".zst", ".tar", ".jar", ".whl", ".so", ".dll", ".exe", ".bin",
+    ".o", ".a", ".class", ".pyc", ".map",
+})
 SHELL_INTERPRETERS = frozenset({"sh", "bash", "dash", "ksh"})
 SHEBANG_LIMIT = 256  # CRAB policy: a first line longer than this is not treated as a shebang
 _HEAD_READ = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)
@@ -761,13 +772,14 @@ def _shell_shebang(path):
 
 
 def _shellcheck_files(files):
-    """ShellCheck inputs in inventory order: shell suffixes plus extensionless shell-shebang files.
+    """ShellCheck inputs in inventory order: shell suffixes plus shell-shebang files without a shell suffix.
 
     The probe runs lazily, once per inventory, so scans that never evaluate ShellCheck read no content."""
     if files._shell is None:
         files._shell = [p for p in files.paths
                         if (suffix := PurePosixPath(p).suffix.lower()) in SHELL_SUFFIXES
-                        or (suffix == "" and files.root is not None and _shell_shebang(files.root / p))]
+                        or (suffix not in NOT_SHELL_SUFFIXES and files.root is not None
+                            and _shell_shebang(files.root / p))]
     return files._shell
 
 
@@ -934,7 +946,7 @@ REGISTRY = {
                        lambda files, options: bool(files.paths)),
     "checkov": Engine("checkov", "checkov", "checkov", "checkov-default", build_checkov, exit_zero,
                       lambda files, options: checkov_frameworks(files, online=not options.offline)),
-    "shellcheck": Engine("shellcheck", "shellcheck", "shellcheck", "shellcheck-default", build_shellcheck,
+    "shellcheck": Engine("shellcheck", "shellcheck", "shellcheck", "crab-shellcheck-v2", build_shellcheck,
                          exit_shellcheck, lambda files, options: bool(_shellcheck_files(files))),
     "psscriptanalyzer": Engine("psscriptanalyzer", "psscriptanalyzer", "psscriptanalyzer", "crab-pssa-v1",
                                build_psscriptanalyzer, exit_zero,

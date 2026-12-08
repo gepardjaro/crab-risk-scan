@@ -188,12 +188,16 @@ class CommandTests(Folder):
             "envu": b"#!/usr/bin/env -u X bash\n", "envv": b"#!/usr/bin/env A=1 bash\n",
             "nonascii": "#!/bin/bash # \u00e9\n".encode(), "crlf": b"#!/bin/sh\r\necho\r\n",
             ".hook": b"#!/bin/sh\n", "a.sh": b"echo\n", "b.bats": b"x\n",
+            # Dotted names without a shell suffix are probed too.
+            "hooks/pre-commit.legacy": b"#!/bin/bash\n", "deploy.prod": b"#!/bin/sh\n", "install-1.2": b"#!/bin/sh\n",
         }
         rejected = {
             "py": b"#!/usr/bin/env python3\n", "z": b"#!/bin/zsh\n", "bb": b"#!/bin/busybox sh\n",
             "plain": b"echo $HOME\n", "empty": b"", "late": b"\n#!/bin/sh\n", "bom": b"\xef\xbb\xbf#!/bin/sh\n",
             "lead": b" #!/bin/sh\n", "long": b"#!/bin/sh" + b" " * engines.SHEBANG_LIMIT + b"\n",
             "notes.txt": b"#!/bin/sh\n", "bare": b"#!\n", "envonly": b"#!/usr/bin/env\n",
+            "tool.py": b"#!/bin/sh\n", "data.json": b"#!/bin/sh\n", "legacy.zsh": b"#!/bin/bash\n",
+            "config.prod": b"key=value\n",
         }
         for name, data in {**selected, **rejected}.items():
             (self.target / name).parent.mkdir(parents=True, exist_ok=True)
