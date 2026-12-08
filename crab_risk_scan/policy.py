@@ -442,6 +442,8 @@ def evaluate(report, *, policy=None, exceptions=None, fail_on=None, new_since=No
     `ownership` is an ownership.Settings. Without it, a report that already has ownership keeps the
     per-finding values and only its summary is recomputed; a report without ownership stays without it."""
     errors = report["errors"]
+    # Re-evaluate the gate-derived error rather than persist it as scan evidence.
+    errors[:] = [error for error in errors if error != {"reason": "rendered_compose_baseline_unverified"}]
     today = today or date.today()
     previous = report.get("policy") or {}
     rules = Policy()

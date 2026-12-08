@@ -28,7 +28,7 @@ class RenderedComposeTests(unittest.TestCase):
             {"name": "web", "paths": ["web/"], "owners": ["@team/web"]}]}))
 
     def scan(self, command, expected, *args):
-        folder = self.root / (command + "-out")
+        folder = Path(tempfile.mkdtemp(prefix=command + "-out-", dir=self.root))
         run = cli(command, self.repo, "--engines", "none", "--offline", "--repository", "https://git.example/team/app",
                   "--output-dir", folder, "--compose-rendered", self.rendered, "--compose-deployment", "prod",
                   "--compose-profile", "production", "--compose-provenance", "build-123", "--service-map", self.mapping,
@@ -72,6 +72,51 @@ class RenderedComposeTests(unittest.TestCase):
         fixed, = report["comparison"]["fixed"]
         self.assertEqual(fixed["framework"], "compose-rendered")
         self.assertEqual(report["comparison"]["unchanged"], 2)
+
+    def test_sarif_distinguishes_rendered_services(self):
+        self.rendered.write_text("services:\n  web: {privileged: true}\n  debug: {privileged: true}\n")
+        report, folder = self.scan("scan", 1)
+        sarif = json.loads((folder / "report.sarif").read_bytes())
+        expected = {f["fingerprint"]: f for f in report["findings"] if f.get("rendered_compose")}
+        rows = [r for r in sarif["runs"][0]["results"] if r["partialFingerprints"]["crab/v2"] in expected]
+        self.assertEqual(len(rows), 2)
+        uris = set()
+        for row in rows:
+            hit = expected[row["partialFingerprints"]["crab/v2"]]
+            service = hit["resource"]
+            location, = row["locations"]
+            physical = location["physicalLocation"]
+            uri = physical["artifactLocation"]["uri"]
+            uris.add(uri)
+            self.assertEqual(uri, "crab-compose-rendered/prod/" + service)
+            self.assertEqual(physical["region"]["startLine"], 1)
+            self.assertEqual(location["logicalLocations"][0]["fullyQualifiedName"], "prod/" + service)
+            self.assertTrue(row["properties"]["syntheticLocation"])
+            self.assertEqual(row["properties"]["renderedDeployment"], "prod")
+            self.assertEqual(row["properties"]["renderedService"], service)
+            self.assertEqual(row["properties"]["renderedLine"], hit["rendered_compose"]["line"])
+            self.assertIn("service " + service, row["message"]["text"])
+        self.assertEqual(len(uris), 2)
+
+    def test_malformed_rendered_baseline_fails_closed(self):
+        import copy
+        self.rendered.write_text("services: {web: {privileged: true}}")
+        report, _ = self.scan("scan", 1)
+        self.rendered.write_text("services: {web: {privileged: false}}")
+        policy = self.root / "policy.json"
+        policy.write_text(json.dumps({"version": 1, "new_only": True}))
+        baseline = self.root / "base.json"
+        for value in (None, [], "bad", {"status": "complete"}, {"status": "complete", "targets": True,
+                                                               "findings": 0, "reasons": []}):
+            with self.subTest(value=value):
+                malformed = copy.deepcopy(report)
+                malformed["container_coverage"]["compose-rendered"] = value
+                baseline.write_text(json.dumps(malformed))
+                candidate, _ = self.scan("ci", 2, "--new-since", baseline, "--policy", policy)
+                self.assertEqual(candidate["comparison"]["rendered_compose"], "unverified")
+                self.assertIn({"reason": "rendered_compose_baseline_unverified"}, candidate["errors"])
+                self.assertEqual(candidate["comparison"]["fixed"], [])
+                self.assertTrue(candidate["comparison"]["unverified"])
 
     def test_inside_checkout_input_refused(self):
         self.rendered = self.repo / "rendered.yaml"

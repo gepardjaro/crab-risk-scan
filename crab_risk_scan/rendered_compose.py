@@ -90,13 +90,33 @@ def comparable(base, head):
     a, b = base.get("rendered_compose"), head.get("rendered_compose")
     if not isinstance(a, dict) or not isinstance(b, dict):
         return False
-    if not a.get("deployment") or a.get("deployment") != b.get("deployment") or a.get("profiles") != b.get("profiles"):
+    def valid_metadata(value):
+        deployment, profiles = value.get("deployment"), value.get("profiles")
+        return (isinstance(deployment, str) and _LABEL.fullmatch(deployment)
+                and (profiles is None or (isinstance(profiles, list) and len(profiles) <= 64
+                     and all(isinstance(p, str) and _LABEL.fullmatch(p) for p in profiles))))
+
+    if not valid_metadata(a) or not valid_metadata(b) or a["deployment"] != b["deployment"] or a.get("profiles") != b.get("profiles"):
         return False
-    x = base.get("container_coverage", {}).get("compose-rendered", {})
-    y = head.get("container_coverage", {}).get("compose-rendered", {})
-    return (x.get("status") == y.get("status") == "complete" and x.get("settings") == y.get("settings")
-            and not base.get("errors") and not head.get("errors") and base.get("tool") == head.get("tool")
-            and not base.get("policy", {}).get("disabled_findings"))
+    def scope(report):
+        coverage = report.get("container_coverage")
+        if not isinstance(coverage, dict):
+            return None
+        value = coverage.get("compose-rendered")
+        if not isinstance(value, dict) or value.get("status") != "complete" or value.get("reasons") != []:
+            return None
+        if type(value.get("targets")) is not int or value["targets"] != 1:
+            return None
+        if type(value.get("findings")) is not int or value["findings"] < 0:
+            return None
+        return value
+
+    x, y = scope(base), scope(head)
+    policy = base.get("policy", {})
+    return (x is not None and y is not None and x.get("settings") == y.get("settings")
+            and not any(error != {"reason": "rendered_compose_baseline_unverified"} for error in base.get("errors", []))
+            and not head.get("errors") and base.get("tool") == head.get("tool")
+            and isinstance(policy, dict) and not policy.get("disabled_findings"))
 
 
 def description(metadata):
