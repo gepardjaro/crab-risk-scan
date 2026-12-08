@@ -627,7 +627,7 @@ def _deploy_limits(fields, reasons):
     return node
 
 
-def _service(name, key_line, node, context, hits, volumes, reasons):
+def _service(name, key_line, node, context, hits, volumes, reasons, inventory, path):
     settings, document, inherits = context
 
     def emit(rule, evidence, message):
@@ -635,6 +635,11 @@ def _service(name, key_line, node, context, hits, volumes, reasons):
         hits.append(ComposeHit(f"CRAB-COMPOSE-{rule}", line, _SEVERITY[rule], message, resource=name))
 
     fields = _fields(node, reasons)
+    if inventory is not None and "image" in fields:
+        if fields["image"] is None or ("platform" in fields and fields["platform"] is None):
+            inventory.add(None, path, key_line, service=name)
+        elif not inventory.compose(path, name, fields["image"], fields.get("platform")):
+            reasons.add(_INVALID)
     if fields.keys() & {"extends", "volumes_from"}:
         reasons.add(_OVERRIDE)
     # Absence is evidence only for a literal service mapping that inherits nothing.
@@ -778,7 +783,7 @@ def _named_volumes(document, referenced, reasons):
                     _scalar(value, reasons)
 
 
-def inspect_compose(source, path, settings=None):
+def inspect_compose(source, path, settings=None, *, inventory=None):
     """Inspect one file independently. Return explicit service evidence and stable coverage reasons."""
     try:
         import yaml
@@ -803,7 +808,7 @@ def inspect_compose(source, path, settings=None):
         lines = {key.value: key.start_mark.line + 1 for key, _ in services.value if key.id == "scalar"}
     for name, service in _fields(services, reasons).items():
         if len(name) <= 128 and _ID.fullmatch(name):
-            _service(name, lines[name], service, context, hits, volumes, reasons)
+            _service(name, lines[name], service, context, hits, volumes, reasons, inventory, path)
         else:
             reasons.add(_INVALID)
     _named_volumes(document, volumes, reasons)

@@ -20,7 +20,8 @@ Use the [detection rule reference](detection-rules.md) to look up an emitted ID,
 | CloudFormation | The same engine reports `CKV_AWS_21` on an S3 bucket with suspended versioning. The [corrected template](../tests/fixtures/checkov/corrected/bucket.yaml) removes that finding. | This verifies the literal versioning property, not other bucket checks, unresolved parameters or deployed AWS state. |
 | Dockerfile | Final explicit `USER` in `Dockerfile`, `Dockerfile.*` and `*.Dockerfile`; pinned Checkov findings retain their upstream IDs. | A missing or unresolved final user is unknown, not evidence of root. |
 | Compose | Service-scoped privileged mode, Docker and runtime socket mounts, writable sensitive host paths, device passthrough and broad device cgroup rules, disabled seccomp, AppArmor or SELinux confinement, explicit root, host namespaces, explicit capability additions and administrative ports published on all interfaces. Opt-in `--compose-hardening` checks report missing `no-new-privileges`, read-only root filesystems and CPU or memory limits. | Requires the `compose` extra; without it, Compose files are skipped (see below). Checks declarations, not the result of interpolation or merging deployment files. Relative host paths are not resolved against the project directory. |
-| OCI image configuration | `--image-archive FILE` reads a local single-image OCI tar, verifies its manifest and configuration digests and checks the Linux runtime user. | No daemon, registry, layer extraction, package scan or deployment overrides. Unsupported cases are incomplete, not passes. |
+| Image discovery | Dockerfile stages, external COPY sources and Compose services retain line-level evidence in `image_targets`. | Dynamic values and heredoc bodies can remain unresolved. Use `--discover-images` to require local matches. |
+| Docker and OCI archives | [Local exports](integrations.md#offline-image-discovery-and-archive-scanning) support Linux runtime-user checks, offline Trivy advisories and a single-image Syft SBOM. | Nested indexes and zstd layers are unsupported. Image secret coverage is reported separately as unsupported. |
 
 `container_coverage` records the native Dockerfile, Compose and image configuration scopes separately
 in JSON. `complete` with zero findings means evaluated; `skipped` means no applicable file or no archive
@@ -32,7 +33,7 @@ fails the scan only with `--engines all`. Reports then say coverage is incomplet
 `coverage/skipped` notification, and the server's scan page lists the family under Coverage. Without the
 `compose` extra, `container_coverage.compose` is `skipped` with `parser_not_installed` in the same way, with
 the same report and SARIF treatment, and it fails the scan when Compose checks were explicitly requested
-(`--compose-hardening`, or a custom `--compose-admin-ports` list other than `none`). The server's scan page lists
+(`--compose-hardening`, `--discover-images`, or a custom `--compose-admin-ports` list other than `none`). The server's scan page lists
 applicable container scopes under Coverage too; a policy pass there does not mean Compose was evaluated.
 See the [rule catalog](detection-rules.md), [mixed scan/CI fixture](../tests/test_container_scan.py),
 [live Checkov regression](../tests/test_live_infrastructure.py) and [network-isolated harness](../tests/deployment/smoke.py).

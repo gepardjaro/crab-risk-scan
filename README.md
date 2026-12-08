@@ -81,13 +81,13 @@ crab-risk-scan scan . --repository https://git.example.com/team/app --policy cra
 | SCA and SBOM | Shell | Trivy and OSV-Scanner advisories with CVSS, CWE, fixed versions, EPSS and KEV, malicious-package detection, license policy, CycloneDX and SPDX inventories from Syft |
 | Secrets | Sniffer | Gitleaks with severity per rule. Secret values, snippets and commit metadata are discarded. |
 | IaC | Burrow | Dockerfile runtime-user and Compose service checks, plus Checkov resource findings |
-| Container security | Exoskeleton | OCI image runtime-user checks and Trivy package advisories, scoped to manifest digests |
+| Container security | Exoskeleton | Docker and OCI image discovery, runtime-user checks and digest-scoped Trivy advisories |
 | Rule engine | Pinch | Built-in source and container configuration checks, plus an Opengrep pack |
 | Reporting | Crab Trap | Correlation, policy gates, exceptions, comparison and every report format above |
 
 For offline container checks, install `crab-risk-scan[compose]` (included in the scanner image) and run
 `crab-risk-scan scan ./checkout --engines none --image-archive ./image.oci.tar`.
-See the [container detection rules and limits](docs/detection-rules.md). Omit the archive for source checks only.
+See the [container detection rules and limits](docs/detection-rules.md). Omit the archive for source checks only. See [offline image discovery and scanning](docs/integrations.md#offline-image-discovery-and-archive-scanning) to require local images in CI or generate an image SBOM.
 
 [Roadmap](docs/roadmap.md) · [Gap analysis](docs/gap-analysis.md) · [Architecture](docs/architecture.md) · [Integrations](docs/integrations.md) · [Reporting](docs/reporting.md) · [CI](docs/ci.md) · [Server](docs/server.md) · [API](docs/api.md) · [WebUI](docs/webui.md) · [Language coverage](docs/coverage.md) · [Contributor workflows](AGENTS.md) · [Software license](LICENSE) · [Documentation license](docs/LICENSE.md)
 

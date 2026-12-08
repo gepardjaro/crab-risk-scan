@@ -380,7 +380,10 @@ def license_findings(inventory, rules):
                 continue
             denied = not license_acceptable(license_, rules.deny, frozenset())
             purl, name, version = component["purl"], component["name"], component["version"]
-            key = fingerprint(["crab-license", purl or f"{name}@{version}", license_])
+            identity = ["crab-license", purl or f"{name}@{version}", license_]
+            if inventory.get("image_digest"):
+                identity.append(inventory["image_digest"])
+            key = fingerprint(identity)
             if key in found:
                 found[key]["inventory_components"].append(position)
                 continue
@@ -388,6 +391,8 @@ def license_findings(inventory, rules):
                    "module": "Shell", "category": "sca", "kind": "vulnerability", "rule": LICENSE_RULE,
                    "severity": rules.license_severity, "original_severity": rules.license_severity,
                    "message": DENIED_MESSAGE if denied else NOT_ALLOWED_MESSAGE, "path": None, "line": None}
+            if inventory.get("image_digest"):
+                hit["image_digest"] = inventory["image_digest"]
             package = license_package(component)
             if package:
                 hit["package"] = package

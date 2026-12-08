@@ -243,7 +243,7 @@ class ScanTests(unittest.TestCase):
         (self.root / "compose.yaml").write_text("services:\n  app:\n    image: base\n")
         code = ("import sys; sys.modules['yaml'] = None; "
                 "from crab_risk_scan.__main__ import main; raise SystemExit(main(sys.argv[1:]))")
-        for flags, status in ((("--compose-hardening", "all"), 2), (("--compose-hardening", "read-only"), 2),
+        for flags, status in ((("--discover-images",), 2), (("--compose-hardening", "all"), 2), (("--compose-hardening", "read-only"), 2),
                               (("--compose-admin-ports", "22,3389"), 2), (("--compose-admin-ports", "none"), 0),
                               ((), 0)):
             for command in ("scan", "ci"):
