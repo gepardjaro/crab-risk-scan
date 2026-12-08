@@ -284,6 +284,102 @@ class UploadTests(ServerCase):
         self.assertEqual(detail["container_coverage"], report["container_coverage"])
         self.assertEqual(detail["container_coverage"]["compose"], compose)
 
+    def complete_report(self, parser_coverage=None, container_coverage=None):
+        """The fixture with every engine complete; given built-in scopes override "not applicable" ones."""
+        report = fixture()
+        for entry in report["imports"]:
+            if entry["status"] == "skipped":
+                entry.pop("reason", None)
+                entry.update(status="complete", producer_version="0.0.0", rule_pack="synthetic")
+        for field, names, overrides in (("parser_coverage", ("sql", "mojo", "jinja"), parser_coverage),
+                                        ("container_coverage", ("dockerfile", "compose", "image-config"),
+                                         container_coverage)):
+            if overrides is not None:
+                report[field] = {name: {"status": "skipped", "targets": 0, "findings": 0,
+                                        "reasons": ["not_applicable"]} for name in names}
+                report[field].update(overrides)
+        return report
+
+    def assert_flag(self, report, expected, status=None):
+        """Upload, then check `coverage_complete` on every summary surface and the detail."""
+        scan = self.upload(report=report)
+        self.assertIs(scan["coverage_complete"], expected)
+        if status:
+            self.assertEqual(scan["status"], status)
+        listed = {item["id"]: item for item in self.ok("GET", "/projects/demo/scans")["items"]}
+        self.assertIs(listed[scan["id"]]["coverage_complete"], expected)
+        self.assertIs(self.ok("GET", "/projects/demo")["latest_scan"]["coverage_complete"], expected)
+        latest = {item["key"]: item["latest_scan"] for item in self.ok("GET", "/projects")["items"]}
+        self.assertIs(latest["demo"]["coverage_complete"], expected)
+        dashboard = self.ok("GET", "/projects/demo/dashboard")
+        self.assertIs(dashboard["latest_scan"]["coverage_complete"], expected)
+        self.assertIs(dashboard["recent_scans"][0]["coverage_complete"], expected)
+        self.assertIs(self.ok("GET", f"/scans/{scan['id']}")["coverage_complete"], expected)
+        return scan
+
+    def test_coverage_subset_keeps_the_coverage_complete_inputs(self):
+        from crab_risk_scan.reports.summary import coverage_complete
+        from crab_risk_scan.server.history import coverage_subset
+        skipped = {"status": "skipped", "targets": 0, "findings": 0, "reasons": ["parser_not_installed"]}
+        absent = {"status": "skipped", "targets": 0, "findings": 0, "reasons": ["not_applicable"]}
+        cases = []
+        report = self.complete_report()
+        report["errors"] = [{"reason": "timeout", "producer": "bandit"}]
+        cases.append(("errors", report, False))
+        report = self.complete_report()
+        report["errors"] = [{"message": "synthetic"}]  # projected to {} in the subset; still an error
+        cases.append(("projected error", report, False))
+        cases.append(("not installed", fixture(), False))
+        report = self.complete_report()
+        next(entry for entry in report["imports"] if entry["producer"] == "checkov")["frameworks"] = []
+        cases.append(("checkov without frameworks", report, False))
+        cases.append(("partial sql", self.complete_report(parser_coverage={
+            "sql": {"status": "partial", "targets": 2, "findings": 0, "reasons": ["parser_not_installed"]}}), False))
+        cases.append(("compose without parser", self.complete_report(container_coverage={"compose": skipped}), False))
+        cases.append(("no image archive", self.complete_report(container_coverage={"image-config": {
+            "status": "skipped", "targets": 0, "findings": 0, "reasons": ["no_image_archive"]}}), True))
+        cases.append(("nothing applicable", self.complete_report(
+            parser_coverage={name: absent for name in ("sql", "mojo", "jinja")},
+            container_coverage={name: absent for name in ("dockerfile", "compose", "image-config")}), True))
+        for name, report, expected in cases:
+            with self.subTest(name):
+                self.assertIs(coverage_complete(report), expected)
+                self.assertIs(coverage_complete(coverage_subset(report)), expected)
+
+    def test_summary_flags_skipped_parser_family(self):
+        # Issue #171: a scan that skipped a parser family still passes or fails policy, but lists must say so.
+        report = self.complete_report(parser_coverage={
+            "sql": {"status": "skipped", "targets": 0, "findings": 0, "reasons": ["parser_not_installed"]}})
+        self.assert_flag(report, False, status="failed")
+
+    def test_summary_flags_skipped_compose(self):
+        report = self.complete_report(container_coverage={
+            "compose": {"status": "skipped", "targets": 0, "findings": 0, "reasons": ["parser_not_installed"]}})
+        self.assert_flag(report, False, status="failed")
+
+    def test_summary_complete_when_nothing_applicable(self):
+        absent = {"status": "skipped", "targets": 0, "findings": 0, "reasons": ["not_applicable"]}
+        report = self.complete_report(parser_coverage={}, container_coverage={"compose": absent})
+        self.assert_flag(report, True, status="failed")
+
+    def test_errors_keep_incomplete_status(self):
+        report = self.complete_report()
+        report["errors"] = [{"reason": "timeout", "producer": "bandit"}]
+        self.assert_flag(report, False, status="incomplete")
+
+    def test_coverage_unknown_for_pending_rows(self):
+        from crab_risk_scan.server.db import Scan
+        scan_id = self.upload(report=self.complete_report())["id"]
+        with self.app.state.sessions() as db:
+            db.execute(update(Scan).where(Scan.id == scan_id).values(coverage=None, stream_id=None))
+            db.commit()
+        # None of these routes attaches pending scans; only the findings history route does.
+        self.assertIsNone(self.ok("GET", "/projects/demo/scans")["items"][0]["coverage_complete"])
+        self.assertIsNone(self.ok("GET", "/projects/demo")["latest_scan"]["coverage_complete"])
+        self.assertIs(self.ok("GET", f"/scans/{scan_id}")["coverage_complete"], True)
+        with self.app.state.sessions() as db:
+            self.assertIsNone(db.scalar(select(Scan.coverage).where(Scan.id == scan_id)))
+
     def test_summary_counts_only_unsuppressed(self):
         scan = self.upload()
         self.assertEqual(scan["counts"], {"critical": 3, "high": 3, "medium": 3, "low": 0, "info": 0, "unknown": 1})
@@ -334,8 +430,12 @@ class UploadTests(ServerCase):
         event.listen(self.app.state.engine, "before_cursor_execute", capture)
         try:
             for route in ("/projects/demo/scans", "/projects/demo/dashboard", "/dashboard", "/projects"):
+                del statements[:]
                 self.ok("GET", route)
-            self.assertFalse(any("report_gz" in sql or "sbom_gz" in sql for sql in statements))
+                self.assertFalse(any("report_gz" in sql or "sbom_gz" in sql for sql in statements), route)
+                # coverage_complete reads the stored subset in one batched select per summaries() call.
+                coverage = [sql for sql in statements if "scans.coverage" in sql]
+                self.assertLessEqual(len(coverage), 2 if route == "/projects/demo/dashboard" else 1, route)
             self.assertEqual(self.call("GET", f"/scans/{scan_id}/findings?page=100001").status_code, 422)
             self.assertEqual(self.ok("GET", f"/scans/{scan_id}/findings?page=100000")["items"], [])
         finally:
@@ -443,6 +543,9 @@ class FindingTests(ServerCase):
         result = self.ok("GET", f"/scans/{head_id}/compare?base={base_id}")
         self.assertEqual(result["base"]["id"], base_id)
         self.assertEqual(result["head"]["id"], head_id)
+        # The fixture skips an engine, so both summaries carry the coverage gap.
+        self.assertIs(result["base"]["coverage_complete"], False)
+        self.assertIs(result["head"]["coverage_complete"], False)
         self.assertEqual([f["fingerprint"] for f in result["new"]], ["a" * 64])
         self.assertEqual([f["fingerprint"] for f in result["fixed"]], [removed["fingerprint"]])
         self.assertEqual(result["unchanged"], 11)
