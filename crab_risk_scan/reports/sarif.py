@@ -196,6 +196,10 @@ def notifications(report):
                 text += f": {entry['reason']}"
             entries.append({"level": "note" if entry["status"] == "skipped" else "warning",
                             "message": {"text": text}, "descriptor": {"id": f"coverage/{entry['status']}"}})
+    for name, scope in summary.builtin_gaps(report):
+        text = f"crab/{name} {scope['status']}: {', '.join(scope['reasons'])}"
+        entries.append({"level": "note" if scope["status"] == "skipped" else "warning",
+                        "message": {"text": text}, "descriptor": {"id": f"coverage/{scope['status']}"}})
     return entries
 
 

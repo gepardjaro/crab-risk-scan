@@ -439,6 +439,7 @@ class Context:
     version: str | None
     module_manifest: Path | None = None
     selected_frameworks: list | None = None
+    archive: Path | None = None
 
 
 @dataclass
@@ -531,6 +532,8 @@ def build_trivy(ctx):
 
 def build_trivy_image(ctx):
     argv = [str(ctx.executable), "image", *_trivy_common(ctx), "--pkg-types", "os,library"]
+    if ctx.archive:
+        return [Command(argv + ["--input", str(ctx.archive)])]
     if ctx.offline:
         argv += ["--image-src", "docker,containerd,podman"]
     return [Command(argv + ["--", ctx.image])]
@@ -747,9 +750,11 @@ def _prepare(engine, options, target, files, cache_dir, module_manifest=None):
     return meta, executable
 
 
-def run_engines(options, work_root):
+def run_engines(options, work_root, *, archive=None, omit_image=False):
     """Run the selected engines for a scan. Returns collect() inputs with origin "engine"."""
     names = selected(options.engines)
+    if omit_image:
+        names = [name for name in names if name != "trivy-image"]
     if not names:
         return []
     target = Path(options.directory).resolve()
@@ -773,7 +778,7 @@ def run_engines(options, work_root):
         for sub in (work.home, work.tmp, work.cwd, work.output):
             sub.mkdir(mode=0o700)
         ctx = Context(name, executable, target, work, work.root / "report.json", files, cache_dir,
-                      options.offline, options.image, meta["version"], manifest, meta.get("selected_frameworks"))
+                      options.offline, options.image, meta["version"], manifest, meta.get("selected_frameworks"), archive)
         status, reason = run_engine(engine, ctx, options.engine_timeout)
         if truncated and status in {"complete", "partial", "skipped"}:
             status, reason = ("partial" if ctx.report.is_file() else "failed"), "inventory_truncated"

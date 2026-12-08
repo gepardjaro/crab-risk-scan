@@ -1,5 +1,7 @@
 # CRAB architecture
 
+Copyright 2026 Jarno Hurme. This architecture description and its diagrams are licensed under [CC BY 4.0](LICENSE.md), except where otherwise noted.
+
 CRAB processes one local repository snapshot per scan. The same core serves three interfaces: the `scan` command, the `ci` runner and the self-hosted server with its workers. The core uses only the Python standard library. It never depends on the WebUI, an external API or a database.
 
 ```mermaid
