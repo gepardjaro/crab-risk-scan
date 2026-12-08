@@ -71,6 +71,9 @@ def builtin(local, root, sources):
         if "image_digest" in hit:
             entry["image_digest"] = hit["image_digest"]
             entry["fingerprint"] = fingerprint(["crab", hit["rule"], hit["image_digest"]])
+        elif "rendered_compose" in hit:
+            entry.update(framework="compose-rendered", resource=hit["resource"], rendered_compose=hit["rendered_compose"],
+                         fingerprint=hit["fingerprint"])
         elif "resource" in hit:
             entry.update(framework="compose", resource=hit["resource"], _identity=hit["resource"])
         if hit["rule"] in BUILTIN_CWE:
@@ -222,7 +225,7 @@ def collect(local, *, root, inputs=(), run_manifest=None, revision=None, branch=
     for key in ("container_coverage", "parser_coverage"):
         if key in local:
             report[key] = local[key]
-    for key in ("image_targets", "image_archives"):
+    for key in ("image_targets", "image_archives", "rendered_compose"):
         if key in local:
             report[key] = local[key]
     for row in report.get("image_archives", []):

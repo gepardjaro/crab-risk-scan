@@ -8,6 +8,7 @@ from pathlib import Path
 
 from . import __version__, enrich, ownership as owners
 from .compose import unevaluated_rules
+from . import rendered_compose
 from .evidence import CATEGORIES, INVALID, LEVELS, exception_eligible, fingerprint, load_json, purl_key, text, token
 from .triage import groups, relink
 
@@ -222,6 +223,8 @@ def fixed_entry(hit):
             or entry["category"] not in CATEGORIES.values()
             or not (entry["line"] is None or (type(entry["line"]) is int and entry["line"] >= 1))):
         raise ValueError("invalid base finding")
+    if hit["producer"] == "crab" and hit.get("framework") == "compose-rendered":
+        entry["framework"] = "compose-rendered"
     if hit["producer"] == "checkov" and "framework" in hit:
         entry["framework"] = token(hit["framework"])
     if hit.get("package") is not None:
@@ -283,7 +286,8 @@ def verified_absence(finding, covered, stable, disabled):
     producer = finding["producer"]
     scope = (producer, finding.get("framework") if producer == "checkov" else None)
     return (finding["fingerprint"] in stable and scope in covered and finding["rule"] != LICENSE_RULE
-            and finding["category"] != "container" and f"{finding['producer']}/{finding['rule']}" not in disabled)
+            and finding["category"] != "container" and finding.get("framework") != "compose-rendered"
+            and f"{finding['producer']}/{finding['rule']}" not in disabled)
 
 
 def load_base(value):
@@ -538,6 +542,11 @@ def evaluate(report, *, policy=None, exceptions=None, fail_on=None, new_since=No
         covered = comparable_scopes(base_report, report) if identified else set()
         stable = stable_ids(base_report["findings"])
         same = stable & stable_ids(kept) if identified else set()
+        rendered_requested = "rendered_compose" in base_report or "rendered_compose" in report
+        rendered_ok = identified and rendered_requested and rendered_compose.comparable(base_report, report)
+        if rendered_requested and not rendered_ok:
+            same -= {f["fingerprint"] for f in [*base_report["findings"], *kept]
+                     if f.get("framework") == "compose-rendered"}
         for hit in kept:
             hit["new"] = hit["fingerprint"] not in same
         missing = sorted((e for k, e in base.items() if k not in same), key=sort_key)
@@ -545,13 +554,23 @@ def evaluate(report, *, policy=None, exceptions=None, fail_on=None, new_since=No
         # A configurable Compose rule that the head did not run cannot show that its finding was fixed.
         skipped = disabled_rules | unevaluated_rules(base_report, report)
         for entry in missing:
-            bucket = fixed if verified_absence(entry, covered, stable, skipped) else unverified
+            if entry.get("framework") == "compose-rendered":
+                verified = rendered_ok and f"{entry['producer']}/{entry['rule']}" not in disabled_rules
+            else:
+                verified = verified_absence(entry, covered, stable, skipped)
+            bucket = fixed if verified else unverified
             bucket.append(entry)
         report["comparison"] = {"base_revision": base_revision, "new": sum(f["new"] for f in kept),
                                 "unchanged": sum(not f["new"] for f in kept), "fixed": fixed, "unverified": unverified}
+        if rendered_requested:
+            report["comparison"]["rendered_compose"] = "comparable" if rendered_ok else "unverified"
     elif "comparison" in report:
         report["comparison"]["new"] = sum(bool(f.get("new")) for f in kept)
         report["comparison"]["unchanged"] = sum(not f.get("new") for f in kept)
+
+    if rules.new_only and report.get("comparison", {}).get("rendered_compose") == "unverified":
+        if not any(error.get("reason") == "rendered_compose_baseline_unverified" for error in errors):
+            errors.append({"reason": "rendered_compose_baseline_unverified"})
 
     # 5. Gates.
     considered = [f for f in kept if not f["suppressed"]

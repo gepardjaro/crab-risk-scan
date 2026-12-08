@@ -378,6 +378,9 @@ def summary_lines(report, *, exit_code, output_dir=None, upload=None):
         reasons = ", ".join(plain(r) for r in scope["reasons"])
         lines.append(f"Native {plain(name)}: {plain(scope['status'])}; {scope['targets']} targets, "
                      f"{scope['findings']} findings" + (f" ({reasons})" if reasons else ""))
+    if report.get("rendered_compose"):
+        from .rendered_compose import description
+        lines.append("Rendered Compose: " + plain(description(report["rendered_compose"])))
     targets = report.get("image_targets", [])
     if targets:
         matched = sum(row["status"] == "matched" for row in targets)

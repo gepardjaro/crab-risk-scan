@@ -19,6 +19,7 @@
     "branch": {"type": ["string", "null"], "maxLength": 256},
     "repository": {"anyOf": [{"$ref": "#/$defs/httpUri"}, {"type": "null"}]},
     "files_scanned": {"type": "integer", "minimum": 0},
+    "rendered_compose": {"$ref": "#/$defs/renderedCompose"},
     "image_targets": {"type": "array", "maxItems": 4096, "items": {"$ref": "#/$defs/imageTarget"}},
     "image_archives": {"type": "array", "maxItems": 16, "items": {"$ref": "#/$defs/imageArchive"}},
     "container_coverage": {
@@ -27,6 +28,7 @@
       "properties": {
         "dockerfile": {"$ref": "#/$defs/containerScope"},
         "compose": {"$ref": "#/$defs/composeScope"},
+        "compose-rendered": {"$ref": "#/$defs/composeScope"},
         "image-config": {"$ref": "#/$defs/containerScope"}
       }
     },
@@ -49,6 +51,16 @@
     "errors": {"type": "array", "items": {"$ref": "#/$defs/error"}}
   },
   "$defs": {
+    "composeLabel": {"type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$"},
+    "renderedCompose": {
+      "type": "object", "additionalProperties": false, "required": ["deployment", "profiles", "provenance"],
+      "properties": {
+        "deployment": {"$ref": "#/$defs/composeLabel"},
+        "profiles": {"anyOf": [{"type": "null"}, {"type": "array", "maxItems": 64, "uniqueItems": true,
+                                                  "items": {"$ref": "#/$defs/composeLabel"}}]},
+        "provenance": {"anyOf": [{"type": "null"}, {"$ref": "#/$defs/composeLabel"}]}
+      }
+    },
     "serviceName": {"type": "string", "pattern": "^[a-z0-9][a-z0-9._-]{0,63}(?!\\n)$"},
     "owner": {"type": "string", "maxLength": 256,
               "pattern": "^(?:@[A-Za-z0-9][A-Za-z0-9-]{0,38}(?:/[A-Za-z0-9][A-Za-z0-9._-]{0,99})?|[A-Za-z0-9._%+-]{1,64}@[A-Za-z0-9-]{1,63}(?:\\.[A-Za-z0-9-]{1,63})+)(?!\\n)$"},
@@ -295,6 +307,10 @@
         "help_uri": {"$ref": "#/$defs/httpUri"},
         "confidence": {"$ref": "#/$defs/identifier"},
         "resource": {"type": "string", "maxLength": 512},
+        "rendered_compose": {
+          "type": "object", "additionalProperties": false, "required": ["deployment", "line"],
+          "properties": {"deployment": {"$ref": "#/$defs/composeLabel"}, "line": {"$ref": "#/$defs/position"}}
+        },
         "framework": {"$ref": "#/$defs/identifier"},
         "byte_offset": {"type": "integer", "minimum": 0},
         "end_byte_offset": {"type": "integer", "minimum": 0},
@@ -380,6 +396,7 @@
       "required": ["base_revision", "new", "unchanged", "fixed"],
       "properties": {
         "base_revision": {"$ref": "#/$defs/nullableIdentifier"},
+        "rendered_compose": {"enum": ["comparable", "unverified"]},
         "new": {"type": "integer", "minimum": 0},
         "unchanged": {"type": "integer", "minimum": 0},
         "unverified": {"$ref": "#/$defs/comparison/properties/fixed"},
