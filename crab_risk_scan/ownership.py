@@ -146,12 +146,12 @@ def _glob(pattern, name):
     p = n = 0
     star = mark = -1
     while n < len(name):
-        if p < len(pattern) and (pattern[p] == "?" or pattern[p] == name[n]):
-            p += 1
-            n += 1
-        elif p < len(pattern) and pattern[p] == "*":
+        if p < len(pattern) and pattern[p] == "*":
             star, mark = p, n
             p += 1
+        elif p < len(pattern) and (pattern[p] == "?" or pattern[p] == name[n]):
+            p += 1
+            n += 1
         elif star != -1:
             p = star + 1
             mark += 1

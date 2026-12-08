@@ -64,6 +64,7 @@ class CodeownersSyntax(unittest.TestCase):
     def test_pattern_semantics(self):
         cases = [
             ("*.js", "a/b/c.js", True), ("*.js", "c.jsx", False),
+            ("*.py", "*client.py", True), ("*.py", "src/*.py", True), ("a*b", "a*xb", True),
             ("/docs/", "docs/a/b.md", True), ("/docs/", "src/docs/a.md", False), ("/docs/", "docs", False),
             ("docs/", "src/docs/a.md", True),
             ("docs/*", "docs/a.md", True), ("docs/*", "docs/build/a.md", False), ("docs/*", "src/docs/a.md", False),
