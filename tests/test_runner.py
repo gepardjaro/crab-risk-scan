@@ -7,6 +7,7 @@ import sys
 import tempfile
 import threading
 import unittest
+import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
@@ -426,6 +427,37 @@ class Upload(Publishing):
         self.assertIn("Upload: scan 7 stored at https://crab.example.com/scans/7", stdout)
         values = parse_outputs((self.root / "output.txt").read_text(encoding="utf-8"))
         self.assertEqual((values["upload-status"], values["scan-url"]), ("uploaded", "https://crab.example.com/scans/7"))
+
+    def test_scan_root_is_percent_encoded(self):
+        # Every root the server accepts is sent; spaces (leading ones too) and non-ASCII text are percent-encoded so
+        # transit cannot trim or mangle them. Roots the server would reject are left out.
+        sent = {}
+        for root in ("team  one/app/", " team-one/app/", " team-two/app/", "équipe/app/", "100%/", "a:b/", "../x/"):
+            with StubServer(201, {"id": 1}) as stub:
+                runner.upload(stub.url, "demo-service", TOKEN, FIXTURE, scan_root=root)
+            sent[root] = stub.requests[0]["headers"].get("X-Crab-Scan-Root")
+        self.assertEqual(sent, {"team  one/app/": "team%20%20one/app/", " team-one/app/": "%20team-one/app/",
+                                " team-two/app/": "%20team-two/app/", "équipe/app/": "%C3%A9quipe/app/",
+                                "100%/": "100%25/", "a:b/": None, "../x/": None})
+        for root, value in sent.items():
+            if value is not None:
+                self.assertEqual(urllib.parse.unquote(value, errors="strict"), root)
+
+    def test_scan_metadata_headers(self):
+        environ = GITHUB | {"GITHUB_OUTPUT": str(self.root / "output.txt"), "GITHUB_WORKSPACE": str(self.root.parent)}
+        with StubServer(201, {"id": 9}) as stub:
+            self.finish(environ=environ, server=stub.url, project="demo-service", token=TOKEN, annotations=0,
+                        started_at="2026-12-01T10:00:00Z")
+        [request] = stub.requests
+        record = self.run_record()
+        self.assertEqual(request["headers"]["X-Crab-Scanned-At"], "2026-12-01T10:00:00Z")
+        self.assertEqual(request["headers"]["X-Crab-Upload-Id"], record["upload_id"])
+        self.assertRegex(record["upload_id"], r"^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[0-9a-f]{4}-[0-9a-f]{12}$")
+        self.assertEqual(request["headers"]["X-Crab-Scan-Root"], self.root.name + "/")
+        self.assertEqual(request["body"]["report"], FIXTURE)
+        with StubServer(201, {"id": 10}) as stub:
+            self.finish(environ=environ, server=stub.url, project="demo-service", token=TOKEN, annotations=0)
+        self.assertNotEqual(stub.requests[0]["headers"]["X-Crab-Upload-Id"], record["upload_id"])
 
     def test_unauthorized_is_a_warning(self):
         with StubServer(401, {"detail": "Invalid token\x1b[2J"}) as stub:

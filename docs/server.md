@@ -80,7 +80,7 @@ Uploads accept up to 32 MiB per report and per SBOM. Larger documents receive 41
 | Schedules | 50 | 422 |
 | Queued jobs | 100 | 422; a due schedule run is recorded as a failed job |
 
-The server creates missing tables at startup and records the schema version in `crab_schema`. It refuses to start on a database written by a newer release.
+The server creates missing tables at startup and records the schema version in `crab_schema`. It refuses to start on a database written by a newer release. The upgrade to schema 3 adds columns and the finding history tables without reading stored reports. Existing scans then wait for history processing. The schedule loop processes them in bounded batches, and history requests process a batch for their project. The upgrade can run again after an interruption.
 
 ## Users and roles
 
@@ -159,6 +159,12 @@ curl -H "Authorization: Bearer $CRAB_TOKEN" -o crab-exceptions.json \
     https://crab.example.com/api/v1/projects/demo/exceptions/export
 crab-risk-scan gate report.json --exceptions crab-exceptions.json
 ```
+
+## Finding history and ownership
+
+The server tracks each finding's state across the scans of a stream: one project, target, repository, branch and scan root. A finding is `open` while present, `unverified` when it disappears from a scan that cannot verify the fix, and `resolved` when a scan without errors and with comparable coverage no longer reports it. A scan with any error verifies no absence. A later detection reopens a resolved finding. History follows the time each scan ran, so late uploads and retried jobs replay in order, and re-runs of an old commit do not change the current state. The WebUI shows this history on the finding page. The [API reference](api.md#finding-history) describes the endpoints.
+
+Reports produced with `--service-map` or `--codeowners` carry per-finding ownership. The server stores it with each finding for the `service`, `owner` and `ownership` filters. Report downloads recount the ownership summary under the current exceptions. Ownership never grants access: a user named in CODEOWNERS still needs a project role.
 
 ## Backup and restore
 

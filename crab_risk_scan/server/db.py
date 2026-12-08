@@ -3,12 +3,13 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 from sqlalchemy import (JSON, Boolean, DateTime, ForeignKey, Index, Integer, LargeBinary, String, Text,
-                        UniqueConstraint, create_engine, event, select)
+                        UniqueConstraint, create_engine, event, inspect, select)
 from sqlalchemy.engine import make_url
 from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, sessionmaker
+from sqlalchemy.schema import CreateIndex
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 
 
 def utcnow():
@@ -94,7 +95,8 @@ class Membership(Base):
 
 class Scan(Base):
     __tablename__ = "scans"
-    __table_args__ = (Index("uq_scans_job", "job_id", unique=True),)
+    __table_args__ = (Index("uq_scans_job", "job_id", unique=True),
+                      Index("uq_scans_upload", "project_id", "upload_id", unique=True))
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
     project_id: Mapped[int] = mapped_column(ForeignKey("projects.id", ondelete="CASCADE"), index=True)
     revision: Mapped[str | None] = mapped_column(String(256), nullable=True)
@@ -112,6 +114,15 @@ class Scan(Base):
     sbom_gz: Mapped[bytes | None] = mapped_column(LargeBinary, nullable=True, deferred=True)
     ci: Mapped[dict | None] = mapped_column(JSON, nullable=True)
     job_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    # Schema 3. Rows written before the upgrade, or by an older API instance during a rolling
+    # upgrade, have stream_id NULL ("pending") until history processing fills these columns in.
+    scanned_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    upload_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    report_sha256: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    scan_root: Mapped[str | None] = mapped_column(Text, nullable=True)
+    repository: Mapped[str | None] = mapped_column(Text, nullable=True)
+    stream_id: Mapped[int | None] = mapped_column(Integer, nullable=True, index=True)
+    coverage: Mapped[dict | None] = mapped_column(JSON, nullable=True, deferred=True)
 
 
 class Finding(Base):
@@ -136,6 +147,61 @@ class Finding(Base):
     embedded_suppressed: Mapped[bool] = mapped_column(Boolean)
     embedded_expires: Mapped[str | None] = mapped_column(String(10), nullable=True)
     data: Mapped[str] = mapped_column(Text)
+    # Schema 3: ownership state, lowercased "\n"-wrapped service and owner lists for filtering,
+    # and the attributes history needs to judge verified absence without parsing `data`.
+    ownership: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    services: Mapped[str | None] = mapped_column(Text, nullable=True)
+    owners: Mapped[str | None] = mapped_column(Text, nullable=True)
+    framework: Mapped[str | None] = mapped_column(String(256), nullable=True)
+    image_digest: Mapped[str | None] = mapped_column(String(128), nullable=True)
+
+
+class HistoryStream(Base):
+    """Scans that history compares with each other: same project, target, repository, branch and scan root."""
+    __tablename__ = "history_streams"
+    __table_args__ = (UniqueConstraint("project_id", "key_sha256"),)
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    project_id: Mapped[int] = mapped_column(ForeignKey("projects.id", ondelete="CASCADE"), index=True)
+    key_sha256: Mapped[str] = mapped_column(String(64))
+    target: Mapped[str] = mapped_column(Text)
+    repository: Mapped[str | None] = mapped_column(Text, nullable=True)
+    branch: Mapped[str | None] = mapped_column(String(256), nullable=True)
+    scan_root: Mapped[str | None] = mapped_column(Text, nullable=True)
+    stale: Mapped[bool] = mapped_column(Boolean, default=False)
+    latest_key: Mapped[list | None] = mapped_column(JSON, nullable=True)
+
+
+class FindingHistory(Base):
+    __tablename__ = "finding_history"
+    __table_args__ = (UniqueConstraint("stream_id", "fingerprint"),
+                      Index("ix_finding_history_project_fingerprint", "project_id", "fingerprint"),
+                      Index("ix_finding_history_project_status", "project_id", "status"))
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    stream_id: Mapped[int] = mapped_column(ForeignKey("history_streams.id", ondelete="CASCADE"))
+    project_id: Mapped[int] = mapped_column(ForeignKey("projects.id", ondelete="CASCADE"))
+    fingerprint: Mapped[str] = mapped_column(String(64))
+    status: Mapped[str] = mapped_column(String(16))
+    stable: Mapped[bool] = mapped_column(Boolean)
+    # False when absence can never be verified (tracking identity, container, image, license).
+    verifiable: Mapped[bool] = mapped_column(Boolean)
+    producer: Mapped[str] = mapped_column(String(64))
+    rule: Mapped[str] = mapped_column(Text)
+    category: Mapped[str] = mapped_column(String(16))
+    framework: Mapped[str | None] = mapped_column(String(256), nullable=True)
+    severity: Mapped[str] = mapped_column(String(16))
+    path: Mapped[str | None] = mapped_column(Text, nullable=True)
+    first_seen_scan_id: Mapped[int] = mapped_column(Integer)
+    first_seen_at: Mapped[datetime] = mapped_column(DateTime)
+    last_seen_scan_id: Mapped[int] = mapped_column(Integer)
+    last_seen_at: Mapped[datetime] = mapped_column(DateTime)
+    baseline_scan_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    absent_since_scan_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    absent_since_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    resolved_scan_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    resolved_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    reopened_count: Mapped[int] = mapped_column(Integer, default=0)
+    events: Mapped[list] = mapped_column(JSON)
+    events_truncated: Mapped[bool] = mapped_column(Boolean, default=False)
 
 
 class ProjectException(Base):
@@ -230,13 +296,23 @@ def make_engine(url):
     return engine
 
 
+# Arbitrary constant key for the PostgreSQL advisory lock that serializes schema creation across instances.
+SCHEMA_LOCK = 0x43524142
+
+
 def initialize(engine):
     """Create missing tables and record the schema version. Refuses newer databases."""
-    try:
-        Base.metadata.create_all(engine)
-    except OperationalError:
-        # Another instance created the tables concurrently; a second pass sees them.
-        Base.metadata.create_all(engine)
+    if engine.dialect.name == "postgresql":
+        # Concurrent CREATE TABLE races on the catalog (UniqueViolation), so instances take turns.
+        with engine.begin() as connection:
+            connection.exec_driver_sql(f"SELECT pg_advisory_xact_lock({SCHEMA_LOCK})")
+            Base.metadata.create_all(connection)
+    else:
+        try:
+            Base.metadata.create_all(engine)
+        except OperationalError:
+            # Another instance created the tables concurrently; a second pass sees them.
+            Base.metadata.create_all(engine)
     factory = sessionmaker(engine, expire_on_commit=False)
     with factory() as session:
         info = session.scalar(select(SchemaInfo).where(SchemaInfo.id == 1).with_for_update())
@@ -266,8 +342,35 @@ def initialize(engine):
                 "ALTER TABLE findings ADD COLUMN credential_match BOOLEAN DEFAULT FALSE NOT NULL")
             session.connection().exec_driver_sql("CREATE UNIQUE INDEX IF NOT EXISTS uq_scans_job ON scans (job_id)")
             info.version = 2
+        if info is not None and info.version < 3:
+            migrate_v3(session.connection())
+            info.version = 3
         session.commit()
     return factory
+
+
+# Columns and indexes added to existing tables by schema 3; new tables come from create_all.
+V3_COLUMNS = {"scans": ("scanned_at", "upload_id", "report_sha256", "scan_root", "repository", "stream_id",
+                        "coverage"),
+              "findings": ("ownership", "services", "owners", "framework", "image_digest")}
+V3_INDEXES = ("uq_scans_upload", "ix_scans_stream_id")
+
+
+def migrate_v3(connection):
+    """Idempotent schema 2 -> 3 upgrade: a crash between statements leaves a state this can resume.
+    Existing scans stay pending (stream_id NULL); history processing reads their reports later."""
+    inspector = inspect(connection)
+    for name, columns in V3_COLUMNS.items():
+        table = Base.metadata.tables[name]
+        present = {column["name"] for column in inspector.get_columns(name)}
+        for column in columns:
+            if column not in present:
+                kind = table.c[column].type.compile(dialect=connection.dialect)
+                connection.exec_driver_sql(f"ALTER TABLE {name} ADD COLUMN {column} {kind}")
+    for index in Base.metadata.tables["scans"].indexes:
+        if index.name in V3_INDEXES:
+            connection.execute(CreateIndex(index, if_not_exists=True))
+    connection.exec_driver_sql("UPDATE scans SET scanned_at = created_at WHERE scanned_at IS NULL")
 
 
 def schema_version(factory):

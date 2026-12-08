@@ -44,10 +44,76 @@
     "groups": {"type": "array", "items": {"$ref": "#/$defs/group"}},
     "inventory": {"$ref": "#/$defs/inventory"},
     "comparison": {"$ref": "#/$defs/comparison"},
+    "ownership": {"$ref": "#/$defs/ownershipSummary"},
     "policy": {"$ref": "#/$defs/policy"},
     "errors": {"type": "array", "items": {"$ref": "#/$defs/error"}}
   },
   "$defs": {
+    "serviceName": {"type": "string", "pattern": "^[a-z0-9][a-z0-9._-]{0,63}(?!\\n)$"},
+    "owner": {"type": "string", "maxLength": 256,
+              "pattern": "^(?:@[A-Za-z0-9][A-Za-z0-9-]{0,38}(?:/[A-Za-z0-9][A-Za-z0-9._-]{0,99})?|[A-Za-z0-9._%+-]{1,64}@[A-Za-z0-9-]{1,63}(?:\\.[A-Za-z0-9-]{1,63})+)(?!\\n)$"},
+    "sha256": {"type": "string", "pattern": "^[0-9a-f]{64}(?!\\n)$"},
+    "count": {"type": "integer", "minimum": 0},
+    "findingOwnership": {
+      "type": "object", "additionalProperties": false,
+      "required": ["service", "services", "owners", "owner_source"],
+      "properties": {
+        "service": {"enum": ["matched", "shared", "unmatched", "no_path"]},
+        "services": {"type": "array", "uniqueItems": true, "items": {"$ref": "#/$defs/serviceName"}},
+        "owners": {"type": "array", "uniqueItems": true, "items": {"$ref": "#/$defs/owner"}},
+        "owner_source": {"enum": ["codeowners", "service_map", null]}
+      }
+    },
+    "ownershipSummary": {
+      "type": "object", "additionalProperties": false,
+      "required": ["root_prefix", "service_map", "codeowners", "services", "owners", "counts"],
+      "properties": {
+        "root_prefix": {"type": "string", "maxLength": 4096},
+        "service_map": {
+          "anyOf": [{"type": "null"}, {
+            "type": "object", "additionalProperties": false, "required": ["version", "sha256", "services"],
+            "properties": {"version": {"const": 1}, "sha256": {"$ref": "#/$defs/sha256"},
+                           "services": {"$ref": "#/$defs/count"}}
+          }]
+        },
+        "codeowners": {
+          "anyOf": [{"type": "null"}, {
+            "type": "object", "additionalProperties": false,
+            "required": ["status", "path", "sha256", "rules", "ignored_lines"],
+            "properties": {
+              "status": {"enum": ["complete", "not_found"]},
+              "path": {"enum": [".github/CODEOWNERS", "CODEOWNERS", "docs/CODEOWNERS", ".gitlab/CODEOWNERS", null]},
+              "sha256": {"anyOf": [{"$ref": "#/$defs/sha256"}, {"type": "null"}]},
+              "rules": {"$ref": "#/$defs/count"},
+              "ignored_lines": {"$ref": "#/$defs/count"}
+            }
+          }]
+        },
+        "services": {
+          "type": "array",
+          "items": {
+            "type": "object", "additionalProperties": false, "required": ["name", "owners", "findings"],
+            "properties": {"name": {"$ref": "#/$defs/serviceName"},
+                           "owners": {"type": "array", "items": {"$ref": "#/$defs/owner"}},
+                           "findings": {"$ref": "#/$defs/count"}}
+          }
+        },
+        "owners": {
+          "type": "array",
+          "items": {
+            "type": "object", "additionalProperties": false, "required": ["owner", "findings"],
+            "properties": {"owner": {"$ref": "#/$defs/owner"}, "findings": {"$ref": "#/$defs/count"}}
+          }
+        },
+        "counts": {
+          "type": "object", "additionalProperties": false,
+          "required": ["matched", "shared", "unmatched", "no_path", "unowned"],
+          "properties": {"matched": {"$ref": "#/$defs/count"}, "shared": {"$ref": "#/$defs/count"},
+                         "unmatched": {"$ref": "#/$defs/count"}, "no_path": {"$ref": "#/$defs/count"},
+                         "unowned": {"$ref": "#/$defs/count"}}
+        }
+      }
+    },
     "imageDigest": {"type": "string", "pattern": "^sha256:[0-9a-f]{64}(?!\\n)$"},
     "imageTarget": {
       "type": "object", "additionalProperties": false,
@@ -264,6 +330,7 @@
         "inventory_components": {"type": "array", "items": {"type": "integer", "minimum": 0}},
         "new": {"type": "boolean"},
         "credential_identity": {"const": "hmac-sha256-v1"},
+        "ownership": {"$ref": "#/$defs/findingOwnership"},
         "suppressed": {"type": "boolean"},
         "exception": {"$ref": "#/$defs/exception"}
       }

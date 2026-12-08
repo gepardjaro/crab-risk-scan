@@ -136,7 +136,8 @@ def complete_job(db, token, job_id, body, settings):
         service.finish_job(db, job, "failed", error=f"worker returned an unusable report: {exc.detail}", log=log)
         db.commit()
         raise
-    scan = service.store_scan(db, job_project(db, job), report, sbom=sbom, source="job", job_id=job.id)
+    scan = service.store_scan(db, job_project(db, job), report, sbom=sbom, source="job", job_id=job.id,
+                              scanned_at=job.started_at, scan_root=service.job_scan_root(job.source))
     service.held_job(db, job_id, token.id, worker, attempt)
     service.finish_job(db, job, "succeeded", log=log, scan_id=scan.id)
     db.commit()

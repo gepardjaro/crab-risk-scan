@@ -9,7 +9,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from . import engines, netpolicy, rawreports, reports
+from . import engines, netpolicy, ownership, rawreports, reports
 from .compose import (DEFAULT_ADMIN_PORTS, ComposeSettings, inspect_compose, is_compose, parse_admin_ports,
                       parse_hardening)
 from .evidence import LEVELS, token
@@ -72,6 +72,7 @@ class ScanOptions:
     image_sbom: bool = False
     network_policy: netpolicy.NetworkPolicy | None = None
     compose: ComposeSettings = field(default_factory=ComposeSettings)
+    ownership: "ownership.Settings | None" = None  # quoted: the field name shadows the module in the class body
     keep_raw: Path | None = None
 
 
@@ -363,6 +364,16 @@ def add_scan_arguments(parser):
     gate.add_argument("--new-since", type=Path, metavar="BASE_REPORT.json", help="mark new and fixed findings")
     gate.add_argument("--epss", type=Path, metavar="FILE", help="offline EPSS CSV (optionally .gz)")
     gate.add_argument("--kev", type=Path, metavar="FILE", help="offline CISA KEV JSON")
+    owners = parser.add_argument_group("ownership")
+    owners.add_argument("--service-map", type=Path, metavar="FILE",
+                        help="service map v1 JSON file assigning paths to named services and their owners")
+    owners.add_argument("--codeowners", metavar="FILE|auto",
+                        help="CODEOWNERS file, or auto to use .github/CODEOWNERS, CODEOWNERS, docs/CODEOWNERS or "
+                             ".gitlab/CODEOWNERS under the ownership root")
+    owners.add_argument("--ownership-root", type=Path, metavar="DIR",
+                        help="checkout root that service map and CODEOWNERS paths are relative to; it must contain "
+                             "the scanned directory (default: the scanned directory; ci: the CI workspace when "
+                             "it contains the scanned directory)")
     run = parser.add_argument_group("engine execution")
     network = run.add_mutually_exclusive_group()
     network.add_argument("--offline", dest="offline", action="store_true", default=True,
@@ -414,6 +425,24 @@ def _sbom_formats(args):
     return sorted(formats)
 
 
+def ownership_settings(args):
+    """Ownership inputs from --service-map, --codeowners and --ownership-root, or None when not requested."""
+    service_map, codeowners, root = args.service_map, args.codeowners, args.ownership_root
+    if service_map is None and codeowners is None:
+        if root is not None:
+            raise ValueError("--ownership-root requires --service-map or --codeowners")
+        return None
+    directory = args.directory.resolve()
+    root = (root or args.directory).resolve()
+    try:
+        relative = directory.relative_to(root)
+    except ValueError:
+        raise ValueError("--ownership-root must contain the scanned directory") from None
+    prefix = "" if relative == Path(".") else relative.as_posix() + "/"
+    return ownership.Settings(root=root, prefix=prefix, service_map=service_map,
+                              codeowners=codeowners if codeowners in (None, "auto") else Path(codeowners))
+
+
 def options_from_args(args):
     """Convert parsed scan arguments. Raises ValueError for inconsistent options."""
     directory = args.directory
@@ -447,7 +476,8 @@ def options_from_args(args):
         exceptions=args.exceptions, fail_on=args.fail_on, new_since=args.new_since, epss=args.epss,
         kev=args.kev, offline=args.offline, cache_dir=args.cache_dir, engine_paths=paths,
         engine_timeout=args.engine_timeout, mojo_grammar=grammar, network_policy=policy,
-        compose=ComposeSettings(args.compose_hardening, args.compose_admin_ports), keep_raw=keep_raw)
+        compose=ComposeSettings(args.compose_hardening, args.compose_admin_ports),
+        ownership=ownership_settings(args), keep_raw=keep_raw)
 
 
 def _archives(options, work, local, images, inputs):
@@ -574,7 +604,7 @@ def _run(options, root, work, local, images, inputs, inventory, sboms):
                    revision=options.revision, branch=options.branch, repository=options.repository,
                    inventory=inventory, policy=options.policy, exceptions=options.exceptions,
                    fail_on=options.fail_on, new_since=options.new_since, epss=options.epss,
-                   kev=options.kev)
+                   kev=options.kev, ownership=options.ownership)
 
 
 def _template(value):

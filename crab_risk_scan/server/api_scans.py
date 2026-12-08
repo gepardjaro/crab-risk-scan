@@ -3,14 +3,14 @@ import json
 
 from fastapi import APIRouter, Depends, Query
 from fastapi.responses import Response
-from sqlalchemy import func, not_, or_, select
+from sqlalchemy import and_, func, not_, or_, select
 
 from ..compose import unevaluated_rules
 from ..policy import comparable_scopes, same_target, stable_ids, verified_absence
 from . import service
 from .auth import Paging, Principal, get_db, get_principal, load_project
 from .db import Finding, Project, ProjectException, Scan, utcnow
-from .service import CATEGORIES, SEVERITIES, ApiError
+from .service import CATEGORIES, OWNERSHIP_STATES, SEVERITIES, ApiError
 
 router = APIRouter()
 REPORT_FORMATS = ("json", "sarif", "markdown", "html", "csv", "docx", "codequality", "vex")
@@ -49,9 +49,19 @@ def choices(value, allowed, name):
     return values
 
 
+def escape_like(text):
+    return text.lower().replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
 def like(text):
-    escaped = text.lower().replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
-    return f"%{escaped}%"
+    return f"%{escape_like(text)}%"
+
+
+def member(column, value, name):
+    """Whole-entry match in a lowercased "\\n"-wrapped list column."""
+    if not value or any(ord(ch) < 32 for ch in value):
+        raise ApiError(422, f"{name} must be a non-empty single-line value")
+    return column.like(f"%\n{escape_like(value)}\n%", escape="\\")
 
 
 def finding_rows(scan, stmt_filter=()):
@@ -71,6 +81,9 @@ def list_findings(scan_id: int, severity: str | None = Query(None, max_length=20
                   category: str | None = Query(None, max_length=200), status: str | None = Query(None),
                   producer: str | None = Query(None, max_length=500), kind: str | None = Query(None),
                   new: bool | None = Query(None), q: str | None = Query(None, max_length=200),
+                  service_name: str | None = Query(None, alias="service", max_length=64),
+                  owner: str | None = Query(None, max_length=256),
+                  ownership: str | None = Query(None, max_length=100),
                   paging: Paging = Depends(),
                   db=Depends(get_db), principal: Principal = Depends(get_principal)):
     scan, project = load_scan(db, principal, scan_id)
@@ -92,6 +105,13 @@ def list_findings(scan_id: int, severity: str | None = Query(None, max_length=20
             raise ApiError(422, "status must be open or suppressed")
         clause = service.suppressed_clause(day)
         filters.append(clause if status == "suppressed" else not_(clause))
+    if service_name is not None:
+        filters.append(member(Finding.services, service_name, "service"))
+    if owner is not None:
+        filters.append(and_(Finding.ownership.is_not(None), Finding.owners.is_(None)) if owner.lower() == "none"
+                       else member(Finding.owners, owner, "owner"))
+    if (states := choices(ownership, OWNERSHIP_STATES, "ownership")) is not None:
+        filters.append(Finding.ownership.in_(states))
     if new is not None:
         filters.append(Finding.is_new.is_(True) if new else Finding.is_new.is_(False))
     if q:

@@ -127,7 +127,7 @@ def _checkov_coverage(entry, meta, batch=None, reason=None):
 
 def collect(local, *, root, inputs=(), run_manifest=None, revision=None, branch=None, repository=None,
             inventory=None, policy=None, exceptions=None, fail_on=None, new_since=None,
-            epss=None, kev=None, today=None):
+            epss=None, kev=None, today=None, ownership=None):
     """Build a complete schema-3 report from built-in hits, producer reports and policy inputs."""
     root = Path(root)
     errors = [dict(e) for e in local["errors"]]
@@ -237,7 +237,7 @@ def collect(local, *, root, inputs=(), run_manifest=None, revision=None, branch=
                 report["image_archives"][0]["sbom"] = "failed"
             errors.append({"reason": "invalid_inventory"})
     return evaluate(report, policy=policy, exceptions=exceptions, fail_on=fail_on, new_since=new_since,
-                    epss=epss, kev=kev, today=today)
+                    epss=epss, kev=kev, today=today, ownership=ownership)
 
 
 def identifier(value):

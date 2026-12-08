@@ -1,7 +1,9 @@
-"""Background maintenance loop: lease expiry, sign-in failure pruning and scheduled scan enqueueing."""
+"""Background maintenance loop: lease expiry, sign-in failure pruning, scheduled scan enqueueing and
+finding history for pending scans."""
 import logging
 import threading
 
+from .history import process_pending
 from .service import enqueue_due, prune_login_failures, requeue_expired
 
 log = logging.getLogger("crab_risk_scan.server")
@@ -29,6 +31,10 @@ class Scheduler:
             created = enqueue_due(db, self.settings)
             if created:
                 log.info("scheduler enqueued %d jobs", len(created))
+        with self.sessions() as db:
+            processed = process_pending(db)
+            if processed:
+                log.info("finding history processed %d pending scans or stream replays", processed)
         return created
 
     def _run(self):

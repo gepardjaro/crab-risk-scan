@@ -24,6 +24,8 @@ crab-risk-scan ci . --policy .crab/policy.json --exceptions .crab/exceptions.jso
 | `--template NAME` | technical | `technical`, `executive` or a `.docx` file for the Markdown, HTML and DOCX reports |
 | `--keep-raw DIR` | none | [Keep raw engine reports](integrations.md#keeping-raw-engine-reports) for debugging. DIR must be new and outside the artifact folder, the cache and the checkout. Never publish it. |
 
+For [ownership](reporting.md#ownership), `--service-map` and `--codeowners auto` work as with `scan`, but the ownership root defaults to the CI workspace (`GITHUB_WORKSPACE`, `CI_PROJECT_DIR`, `BUILD_SOURCESDIRECTORY` or `WORKSPACE`) when it contains the scanned directory. A monorepo job that scans `services/payments` therefore matches the repository's CODEOWNERS and service map paths from the checkout root. Pass `--ownership-root` to choose another root.
+
 Install CRAB in a trusted environment and run the installed command from outside the target checkout's import path. The scanner image does this for you.
 
 ## Artifacts
@@ -37,7 +39,7 @@ Install CRAB in a trusted environment and run the installed command from outside
 | `report.csv` | One row per finding |
 | `gl-code-quality-report.json` | GitLab Code Quality report |
 | `sbom.cdx.json` | CycloneDX SBOM, with `--sbom` |
-| `crab-run.json` | Run record: platform, run URL, start and finish times, outputs, scan and final exit status, policy summary, severity counts and upload result |
+| `crab-run.json` | Run record: platform, run URL, start and finish times, `upload_id`, outputs, scan and final exit status, policy summary, severity counts and upload result |
 
 `crab-run.json` never contains the token. A scan that produced no report still writes `crab-run.json` with `scan_error`, unless CRAB refuses the results folder itself. The results folder and `--output` files must not pass through a link inside the checkout. A refused path fails the run with exit 2, even with `--no-fail`. See [output files and directories](reporting.md#output-files-and-directories). `raw_error` is `null`, or the reason `--keep-raw` could not keep the raw reports (exit 2); a `scan_error` record carries it too.
 
@@ -105,6 +107,7 @@ Connected mode sends `POST /api/v1/projects/{key}/scans` to the server with the 
 | Network policy | Checked before connecting. A refused upload has `reason: network_policy` and is handled like any failed upload. |
 | Size | The report and SBOM are limited to 32 MiB each, matching the server |
 | Failure | A warning on stderr and in the platform's warning channel. `--require-upload` turns it into exit 2. |
+| Scan metadata | `X-Crab-Scanned-At` (the run's start time, `YYYY-MM-DDTHH:MM:SSZ`), `X-Crab-Upload-Id` (a random UUID per run, recorded as `upload_id` in `crab-run.json`) and `X-Crab-Scan-Root` (the scanned directory below the CI workspace, `""` or ending in `/`, percent-encoded as UTF-8 so spaces and non-ASCII names arrive intact). The JSON body is unchanged, so servers that do not know the headers ignore them. |
 | Record | `crab-run.json` `upload`: `status`, `http_status`, `scan_id`, `url`, `reason` and the server's `detail`, with the token replaced by `[redacted]` |
 
 Create a project token with the `scan:upload` scope in the WebUI project settings and store it as a CI secret.

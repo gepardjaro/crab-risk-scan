@@ -12,7 +12,7 @@ The WebUI is a single-page application for the CRAB server. It lives in `web/` (
 | `/projects/:key` | Project overview | Severity cards, category bars, policy status, trend, top rules and packages, and recent scans. |
 | `/projects/:key/scans` | Scan history | Scans from newest to oldest. Select two scans to compare them. |
 | `/scans/:id` | Scan detail | Metadata, policy result and violations, expired and stale exceptions, coverage table from `imports` plus built-in scopes from `container_coverage` and `parser_coverage` that had something to evaluate, errors, embedded comparison, and report downloads. |
-| `/scans/:id/findings` | Findings | Filters for severity, category, status, producer, kind, new and free text. Filters are kept in the URL. Opening a finding shows a detail drawer with a triage form. |
+| `/scans/:id/findings` | Findings | Filters for severity, category, status, producer, kind, new and free text. When the scan has ownership data, filters for service, owner (with "Unowned" for findings without owners) and ownership state (one service, shared, no service, no path) and a Service column are added. Filters are kept in the URL. Opening a finding shows a detail drawer with the finding's service and owners, its history, and a triage form. |
 | `/scans/:id/compare?base=:id` | Compare | Lists new and fixed findings and counts unchanged ones. |
 | `/projects/:key/exceptions` | Exceptions | Lists, edits and deletes exceptions, and downloads the exceptions v2 export for CI. |
 | `/projects/:key/jobs` | Jobs | A run form for a server path or git source, with engines, SBOM and fail-on options, and the project's job list. The list refreshes every 3 seconds while a job is queued or running. |
@@ -23,6 +23,17 @@ The WebUI is a single-page application for the CRAB server. It lives in `web/` (
 | `/admin/workers` | Workers and job queue | Worker state and capabilities, plus the job queue for every project with status and project filters. The page refreshes every 5 seconds. |
 
 The scan detail page downloads JSON, SARIF, Markdown, HTML, CSV, GitLab Code Quality, CycloneDX VEX, DOCX technical, DOCX executive and the stored CycloneDX SBOM. The server renders each download when it is requested and applies the project's current exceptions. The browser fetches the file with the bearer token and saves it as a blob.
+
+### Finding history
+
+The finding drawer has a History section loaded from `GET /api/v1/projects/{key}/findings/{fingerprint}`. It shows one block for each history stream that has seen the fingerprint. A stream is one branch, target, repository and scan root; legacy uploads without a scan root form their own stream. The stream of the scan you opened comes first and is marked "this scan". Each block shows:
+
+- the status: `open`, `unverified` (absent from a scan that could not prove the finding is gone) or `resolved`;
+- first seen, last seen, absent since and resolution, each linked to its scan;
+- how often the finding was reopened;
+- the events (`detected`, `present`, `missing`, `resolved`, `reopened`), each linked to its scan. The server keeps the latest 200 events; older ones are noted as not kept.
+
+A finding with a tracking identity is never resolved automatically, and the block says so. When the server has no history for the fingerprint, the section shows "No history yet". The review decision stays in the Current exception section.
 
 ## Roles
 
@@ -62,7 +73,7 @@ On first start, set `CRAB_ADMIN_USERNAME` and `CRAB_ADMIN_PASSWORD` to create th
 |---|---|
 | `npm run dev` | Vite dev server with hot reload and the `/api` proxy. |
 | `npm run typecheck` | `tsc --noEmit` in strict mode. |
-| `npm test` | Vitest with jsdom and Testing Library. Covers API client auth and errors, findings filter state, the triage payload, the severity summary, link and text safety, and role-gated controls. |
+| `npm test` | Vitest with jsdom and Testing Library. Covers API client auth and errors, findings filter state including the ownership filters, the finding detail ownership rows and history, the triage payload, the severity summary, link and text safety, and role-gated controls. |
 | `npm run build` | Type check, then a production build into `crab_risk_scan/server/static/`. |
 
 ## Build output and packaging
