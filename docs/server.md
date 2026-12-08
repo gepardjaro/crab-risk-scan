@@ -134,7 +134,7 @@ python -m crab_risk_scan scan <dir> --output <tmp>/report.json [--sbom --output 
        [--engines E] [--fail-on L] [--revision SHA] [--branch REF] [--repository URL] [--network-policy FILE ...]
 ```
 
-Exit 0, 1 or 2 with a report completes the job and stores a scan. Other outcomes fail the job with a log tail of at most 64 KiB.
+The worker never passes `--keep-raw`. Exit 0, 1 or 2 with a report completes the job and stores a scan. Other outcomes fail the job with a log tail of at most 64 KiB.
 
 | Mechanism | Behaviour |
 |---|---|

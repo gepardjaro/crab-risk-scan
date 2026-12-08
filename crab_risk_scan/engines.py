@@ -913,8 +913,11 @@ def _prepare(engine, options, target, files, cache_dir, module_manifest=None):
     return meta, executable
 
 
-def run_engines(options, work_root, *, archive=None, omit_image=False):
-    """Run the selected engines for a scan. Returns collect() inputs with origin "engine"."""
+def run_engines(options, work_root, *, archive=None, omit_image=False, into=None):
+    """Run the selected engines for a scan. Returns collect() inputs with origin "engine".
+
+    With `into`, each input is appended to that list as its engine finishes, so a caller that is
+    interrupted still holds the engines that completed (--keep-raw copies them)."""
     names = selected(options.engines)
     if omit_image:
         names = [name for name in names if name != "trivy-image"]
@@ -924,7 +927,7 @@ def run_engines(options, work_root, *, archive=None, omit_image=False):
     files = inventory(target)
     cache_dir = Path(options.cache_dir or default_cache_dir()).resolve()
     unsafe = _inside(work_root, target)
-    results = []
+    results = [] if into is None else into
     for name in names:
         engine = REGISTRY[name]
         truncated = files.truncated and name != "trivy-image"
@@ -951,6 +954,12 @@ def run_engines(options, work_root, *, archive=None, omit_image=False):
         meta["status"] = status
         if reason:
             meta["reason"] = reason
+        if getattr(options, "keep_raw", None):
+            # --keep-raw: the report as the engine left it, plus ShellCheck's batches when merging failed.
+            batches = sorted(work.output.glob("shellcheck-*.json"), key=lambda p: int(p.stem.rpartition("-")[2]))
+            meta["raw_files"] = [("", ctx.report)] + [
+                (f".batch-{index}", path) for index, path in enumerate(batches)
+                if engine.name == "shellcheck" and status == "failed"]
         results.append((engine.producer, ctx.report if status in ("complete", "partial") else None, meta))
     return results
 
