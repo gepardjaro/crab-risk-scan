@@ -33,7 +33,7 @@ fails the scan only with `--engines all`. Reports then say coverage is incomplet
 `coverage/skipped` notification, and the server's scan page lists the family under Coverage. Without the
 `compose` extra, `container_coverage.compose` is `skipped` with `parser_not_installed` in the same way, with
 the same report and SARIF treatment, and it fails the scan when Compose checks were explicitly requested
-(`--compose-hardening`, `--discover-images`, or a custom `--compose-admin-ports` list other than `none`). The server's scan page lists
+(`--compose-hardening`, `--discover-images`, or a custom `--compose-admin-ports` list other than `none` or the default list). The server's scan page lists
 applicable container scopes under Coverage too; a policy pass there does not mean Compose was evaluated.
 See the [rule catalog](detection-rules.md), [mixed scan/CI fixture](../tests/test_container_scan.py),
 [live Checkov regression](../tests/test_live_infrastructure.py) and [network-isolated harness](../tests/deployment/smoke.py).
