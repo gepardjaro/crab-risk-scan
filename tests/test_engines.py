@@ -464,16 +464,63 @@ class IsolationTests(Folder):
     @unittest.skipIf(os.name == "nt" or not Path("/usr/bin/env").is_file(), "POSIX engine guard")
     def test_guard_keeps_the_engine_environment(self):
         work = self.workspace()
-        for ctype in (None, "C"):
-            values = {"LANG": "", "LC_ALL": ""} if ctype is None else {"LC_CTYPE": ctype}
-            with self.subTest(ctype=ctype), mock.patch.dict(os.environ, values):
-                for name in ("LANG", "LC_ALL", "LC_CTYPE"):
-                    if ctype is None or name != "LC_CTYPE":
-                        os.environ.pop(name, None)
-                out = work.output / "env.txt"
-                engines.run_isolated(["/usr/bin/env"], work, timeout=60, stdout=out)
-                seen = dict(line.split("=", 1) for line in out.read_text().splitlines() if "=" in line)
-                self.assertEqual(seen, engines.isolated_env(work))
+        out = work.output / "env.txt"
+
+        def engine_env(**kwargs):
+            engines.run_isolated(["/usr/bin/env"], work, timeout=60, stdout=out, **kwargs)
+            return dict(line.split("=", 1) for line in out.read_text().splitlines() if "=" in line)
+        # No locale at all: the guard's own Python coerces LC_CTYPE, which must not reach the engine.
+        # A loader variable lets CRAB's interpreter start; the engine must not see it either.
+        with mock.patch.dict(os.environ, {"LD_LIBRARY_PATH": str(self.base / "lib")}):
+            for name in ("LANG", "LC_ALL", "LC_CTYPE"):
+                os.environ.pop(name, None)
+            self.assertEqual(engine_env(), engines.isolated_env(work))
+            self.assertEqual(engine_env(env={"LC_CTYPE": "C", "EXTRA": "1"}),
+                             engines.isolated_env(work, extra={"LC_CTYPE": "C", "EXTRA": "1"}))
+            # The guard itself sees CRAB's environment: record it, then hand over to the real guard.
+            seen = self.base / "guard-env.txt"
+            stand_in = self.base / "recording_guard.py"
+            stand_in.write_text(f"import os, sys\nopen({str(seen)!r}, 'w').write(os.environ['LD_LIBRARY_PATH'])\n"
+                                f"os.execv(sys.executable, [sys.executable, '-I', '-S', {str(engines.GUARD)!r},"
+                                " *sys.argv[1:]])\n")
+            with mock.patch.object(engines, "GUARD", stand_in):
+                self.assertEqual(engine_env(), engines.isolated_env(work))
+            self.assertEqual(seen.read_text(), str(self.base / "lib"))
+
+    @unittest.skipIf(os.name == "nt", "POSIX engine guard")
+    def test_closed_standard_descriptors_do_not_break_the_guard(self):
+        result = self.base / "result.txt"
+        driver = ("import os, sys\n"
+                  "for fd in (0, 1, 2):\n"
+                  "    os.close(fd)\n"
+                  "from crab_risk_scan import engines\n"
+                  "with engines.private_workspace() as work:\n"
+                  "    outcome = engines.run_isolated(['/bin/sh', '-c', 'exit 3'], work, timeout=60)\n"
+                  "open(sys.argv[1], 'w').write(str(outcome.returncode))\n")
+        subprocess.run([sys.executable, "-c", driver, str(result)], cwd=self.base, timeout=60, check=True,
+                       stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self.assertEqual(result.read_text(), "3")
+
+    @unittest.skipIf(os.name == "nt", "POSIX engine guard")
+    def test_a_guard_that_does_not_stop_is_killed(self):
+        work = self.workspace()
+        pid_file = self.base / "guard.pid"
+        stand_in = self.base / "stuck_guard.py"
+        stand_in.write_text(f"import os, time\nopen({str(pid_file)!r}, 'w').write(str(os.getpid()))\n"
+                            "time.sleep(60)\n")
+        with mock.patch.object(engines, "GUARD", stand_in), mock.patch.object(engines, "GUARD_STOP_WAIT", 1):
+            outcome = engines.run_isolated(["/bin/true"], work, timeout=2)
+        self.assertTrue(outcome.timed_out)
+        self.assertFalse(alive(int(pid_file.read_text())))
+
+    @unittest.skipIf(os.name == "nt", "POSIX engine guard")
+    def test_a_killed_guard_reports_its_signal(self):
+        work = self.workspace()
+        stand_in = self.base / "killed_guard.py"
+        stand_in.write_text("import os, signal\nos.kill(os.getpid(), signal.SIGKILL)\n")
+        with mock.patch.object(engines, "GUARD", stand_in):
+            outcome = engines.run_isolated(["/bin/true"], work, timeout=60)
+        self.assertEqual((outcome.returncode, outcome.timed_out), (-signal.SIGKILL, False))
 
     @unittest.skipUnless(os.name != "nt" and hasattr(os, "waitid"), "POSIX engine guard with os.waitid")
     def test_processes_left_in_the_engine_group_are_killed(self):

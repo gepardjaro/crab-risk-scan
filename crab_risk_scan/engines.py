@@ -407,22 +407,28 @@ def run_isolated(command, work, *, timeout, target=None, env=None, stdout=None, 
 
     On POSIX the engine runs under engine_guard.py, which holds a socket whose other end only
     this process holds. Closing it, on a stop or because this process died by any route,
-    makes the guard kill the engine's process group, so no engine outlives the scan."""
-    options = {"cwd": work.cwd, "env": isolated_env(work, target=target, online=online, extra=env),
-               "stdin": subprocess.DEVNULL, "stderr": subprocess.DEVNULL}
-    link = None
+    makes the guard kill the engine's process group. The engine survives the scan only if the
+    guard itself is killed, or if the engine moves processes out of its group."""
+    engine_env = isolated_env(work, target=target, online=online, extra=env)
+    options = {"cwd": work.cwd, "env": engine_env, "stdin": subprocess.DEVNULL, "stderr": subprocess.DEVNULL}
+    link = end = None
     with contextlib.ExitStack() as stack:
         options["stdout"] = stack.enter_context(open(stdout, "wb")) if stdout else subprocess.DEVNULL
         if os.name == "nt":
             options["creationflags"] = subprocess.CREATE_NO_WINDOW
         else:
-            link, end = socket.socketpair()
+            import fcntl
+
+            link, guard_end = socket.socketpair()
             stack.callback(link.close)
-            stack.callback(end.close)
-            ctype = options["env"].get("LC_CTYPE")
-            command = [sys.executable, "-I", "-S", str(GUARD), str(end.fileno()),
-                       "-" if ctype is None else "=" + ctype, *command]
-            options.update(start_new_session=True, pass_fds=(end.fileno(),),
+            # Above the standard descriptors: with them closed, the child's stdio set-up would
+            # otherwise overwrite the guard's end of the link.
+            with guard_end:
+                end = fcntl.fcntl(guard_end.fileno(), fcntl.F_DUPFD_CLOEXEC, 3)
+            # The guard starts with CRAB's own environment, so its interpreter starts wherever CRAB
+            # does; it receives the engine's environment over the link.
+            command = [sys.executable, "-I", "-S", str(GUARD), str(end), *command]
+            options.update(env=None, start_new_session=True, pass_fds=(end,),
                            preexec_fn=_limits(timeout + 30, write_limit))
         # A stop signal during the spawn would leave a started engine that nothing kills.
         held = stack.enter_context(contextlib.ExitStack())
@@ -430,10 +436,14 @@ def run_isolated(command, work, *, timeout, target=None, env=None, stdout=None, 
         try:
             process = subprocess.Popen(command, **options)
         finally:
-            if link is not None:
-                end.close()  # the guard must see end of file once this process lets go of `link`
+            if end is not None:
+                os.close(end)  # the guard must see end of file once this process lets go of `link`
         try:
             held.close()  # a stop signal that arrived during the spawn is raised here
+            if link is not None:
+                link.settimeout(timeout)
+                with contextlib.suppress(OSError):  # a guard that is gone reports nothing below
+                    link.sendall(json.dumps(engine_env).encode() + b"\n")
             process.wait(timeout=timeout)
         except subprocess.TimeoutExpired:
             _stop(process, link)
@@ -476,7 +486,7 @@ def _guard_outcome(process, link):
     if process.returncode < 0:
         return Outcome(process.returncode)  # the guard itself was killed, for example by RLIMIT_CPU
     # A guard that failed must not pass for an engine exit status: 1 would mean "findings".
-    raise OSError(errno.ECHILD, "the engine guard did not report a status")
+    raise OSError(errno.ECHILD, f"the engine guard exited with status {process.returncode} without reporting")
 
 
 @contextlib.contextmanager

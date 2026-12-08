@@ -335,7 +335,6 @@ def free_port():
         return sock.getsockname()[1]
 
 
-@unittest.skipUnless(SERVER, "server extra not installed")
 @unittest.skipIf(os.name == "nt", "POSIX engine guard")
 class EngineStopTests(unittest.TestCase):
     """The real scan CLI with a stand-in engine that forks a child and sleeps (#106)."""
@@ -425,6 +424,7 @@ class EngineStopTests(unittest.TestCase):
         self.assert_engine_gone()
 
 
+@unittest.skipUnless(SERVER, "server extra not installed")
 class WorkerEndToEndTests(unittest.TestCase):
     """A live uvicorn server and the real worker command running `scan --engines none`."""
 
