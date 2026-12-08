@@ -14,6 +14,8 @@ from .compose import (DEFAULT_ADMIN_PORTS, ComposeSettings, inspect_compose, is_
                       parse_hardening)
 from .evidence import LEVELS, token
 from .image_config import prepare_image
+from . import image_comparison
+from .image_provenance import DIGEST as IMAGE_DIGEST, base_evidence
 from .image_targets import Inventory
 from .jinja import inspect_jinja
 from .pinch import html, mojo, postgres
@@ -68,6 +70,8 @@ class ScanOptions:
     mojo_grammar: Path | None = None
     image_archive: Path | list[Path] | None = None
     image_select: str | None = None
+    base_image: Path | None = None
+    base_image_digest: str | None = None
     discover_images: bool = False
     image_sbom: bool = False
     network_policy: netpolicy.NetworkPolicy | None = None
@@ -348,6 +352,10 @@ def add_scan_arguments(parser):
                         help="local OCI directory, OCI tar or Docker save tar (repeatable)")
     parser.add_argument("--image-select", type=image_reference, metavar="DIGEST",
                         help="select one OCI manifest or Docker config digest from an archive")
+    parser.add_argument("--base-image", type=Path, metavar="ARCHIVE",
+                        help="local trusted base archive for layer attribution (requires --base-image-digest)")
+    parser.add_argument("--base-image-digest", metavar="SHA256",
+                        help="expected immutable manifest digest or Docker config ID of the base")
     parser.add_argument("--discover-images", action="store_true",
                         help="require local archive coverage for all discovered image references")
     parser.add_argument("--compose-rendered", type=Path, metavar="FILE",
@@ -463,6 +471,10 @@ def options_from_args(args):
         raise ValueError("at most 16 image archives are supported")
     if (args.image_select or args.image_sbom) and len(args.image_archive or []) != 1:
         raise ValueError("--image-select and --image-sbom require exactly one archive")
+    if args.base_image is not None or args.base_image_digest is not None:
+        if (args.base_image is None or not args.base_image_digest or not IMAGE_DIGEST.fullmatch(args.base_image_digest)
+                or len(args.image_archive or []) != 1 or args.image):
+            raise ValueError("--base-image and --base-image-digest require each other and exactly one local candidate archive")
     selection = engines.parse_selection(args.engines, image=args.image or args.image_archive)
     grammar = args.mojo_grammar
     if grammar and (not grammar.is_absolute() or not grammar.is_file()
@@ -484,6 +496,7 @@ def options_from_args(args):
         directory=directory, engines=selection, imports=list(args.imports), run_manifest=args.run_manifest,
         revision=args.revision, branch=args.branch, repository=args.repository, image=args.image,
         image_archive=args.image_archive, image_select=args.image_select,
+        base_image=args.base_image, base_image_digest=args.base_image_digest,
         discover_images=args.discover_images, image_sbom=args.image_sbom,
         inventory=args.inventory, sbom_formats=_sbom_formats(args), policy=args.policy,
         exceptions=args.exceptions, fail_on=args.fail_on, new_since=args.new_since, epss=args.epss,
@@ -534,6 +547,9 @@ def _archives(options, work, local, images, inputs):
         key = image.digest, image.platform
         if key in unique:
             unique[key].tags.update(image.tags)
+            for previous in local.get("image_archives", []):
+                if previous.get("image_digest") == image.digest and previous.get("platform") == image.platform:
+                    previous["repository_names"] = image_comparison.names(unique[key].tags)
             if output:
                 output.unlink()
             continue
@@ -541,6 +557,15 @@ def _archives(options, work, local, images, inputs):
         row = {"input": ordinal, "image_digest": image.digest, "identity": image.kind, "platform": image.platform,
                "configuration": image.reason or "complete", "packages": "skipped", "secrets": "unsupported",
                "sbom": "skipped"}
+        row["repository_names"] = image_comparison.names(image.tags)
+        row["layers"] = list(image.layers)
+        if options.base_image is not None:
+            base, base_error = prepare_image(options.base_image, selector=options.base_image_digest)
+            row["base"] = base_evidence(image, base, options.base_image_digest)
+            if base_error:
+                row["base"]["reason"] = base_error
+            if row["base"]["status"] != "verified":
+                local["errors"].append({"producer": "crab", "reason": "image_base_unverified"})
         local.setdefault("image_archives", []).append(row)
         _record(scope, int(image.root), [image.reason] if image.reason else [])
         if image.reason:
@@ -553,7 +578,11 @@ def _archives(options, work, local, images, inputs):
         if packages and image.reason != "image_platform_unsupported":
             # Never inherit --online or route an archive to a registry or daemon.
             selection = replace(options, engines="trivy-image", image=image.digest, offline=True)
+            cache = options.cache_dir or engines.default_cache_dir()
+            before = image_comparison.database_identity(cache, options.directory)
             (producer, report, meta), = engines.run_engines(selection, work, archive=image.archive)
+            if before and meta.get("status") == "complete" and before == image_comparison.database_identity(cache, options.directory):
+                row["advisory_db"] = before
             # Under auto, an engine that is not installed, or not recorded in a strict manifest, is skipped.
             if options.engines == "auto" and meta.get("reason") in ("not_installed", "not_in_manifest"):
                 meta["status"] = "skipped"

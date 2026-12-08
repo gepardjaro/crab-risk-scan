@@ -7,6 +7,8 @@ from urllib.parse import unquote, urlsplit
 from .evidence import (CATEGORIES, LEVELS, array, cwe_id, cwe_list, fingerprint, flow_path, http_uri, mapping,
                        number, package_url, positive_integer, relative_path, token)
 
+from .image_provenance import evidence as layer_evidence
+
 SECRET_CWE = ["CWE-798"]
 # Gitleaks rule IDs rated critical: private keys and cloud or provider credentials.
 CRITICAL_SECRETS = {"private-key", "pkcs12-file", "npm-access-token", "pypi-upload-token",
@@ -450,6 +452,8 @@ def trivy(doc, root, *, image=False, archive=None):
             hit = dependency("trivy", row["VulnerabilityID"], row["PkgName"], row["InstalledVersion"],
                              group["Type"], target, location, row["Severity"], digest)
             hit["package"]["purl"] = purl_for(row.get("PkgIdentifier", {}).get("PURL"), hit["package"])
+            if image:
+                hit["image_layer"] = layer_evidence(archive, row.get("Layer"), group["Class"])
             fixed = fixed_version(row.get("FixedVersion"))
             if fixed:
                 hit["fixed_version"] = fixed

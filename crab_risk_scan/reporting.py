@@ -6,6 +6,7 @@ from urllib.parse import urlsplit, urlunsplit
 from . import __version__
 from .adapters import ADAPTERS, trivy
 from .jinja import MESSAGES as JINJA_CONTEXTS
+from .image_provenance import classify, merge_evidence
 from .evidence import (CATEGORIES, INVALID, LEVELS, SourceLines, array, assign_fingerprints, error_reason, http_uri,
                        load_json, fingerprint, mapping, relative_path, token)
 from .policy import evaluate
@@ -209,6 +210,8 @@ def collect(local, *, root, inputs=(), run_manifest=None, revision=None, branch=
         kept = unique.setdefault(hit["fingerprint"], hit)
         if kept is not hit and "inputs" in hit:
             kept.setdefault("inputs", []).extend(hit["inputs"])
+            if "image_layer" in kept or "image_layer" in hit:
+                kept["image_layer"] = merge_evidence(kept.get("image_layer"), hit.get("image_layer"))
             if "data_flow" not in kept and "data_flow" in hit:
                 kept["data_flow"] = hit["data_flow"]
             if "aliases" in hit:
@@ -231,6 +234,13 @@ def collect(local, *, root, inputs=(), run_manifest=None, revision=None, branch=
     for row in report.get("image_archives", []):
         if "package_input" in row:
             row["packages"] = imports[row["package_input"] - 1]["status"]
+    for hit in observations:
+        if hit.get("image_layer"):
+            matches = [row for row in report.get("image_archives", [])
+                       if row.get("image_digest") == hit.get("image_digest")
+                       and row.get("package_input") in hit.get("inputs", [])]
+            base = matches[0].get("base") if len(matches) == 1 and len(hit.get("inputs", [])) == 1 else None
+            hit["image_origin"] = classify(hit["image_layer"], base)
     if inventory is not None:
         try:
             doc = inventory if isinstance(inventory, dict) else load_json(Path(inventory), INVENTORY_LIMIT)

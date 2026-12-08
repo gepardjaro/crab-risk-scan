@@ -150,6 +150,69 @@
         }
       }
     },
+    "comparisonImage": {
+      "anyOf": [{"type": "null"}, {
+        "type": "object", "additionalProperties": false, "required": ["image_digest", "identity", "platform"],
+        "properties": {
+          "image_digest": {"$ref": "#/$defs/imageDigest"},
+          "identity": {"enum": ["manifest", "config"]},
+          "platform": {"type": "string", "maxLength": 100}
+        }
+      }]
+    },
+    "verifiedLayer": {
+      "type": "object", "additionalProperties": false,
+      "required": ["index", "stored_digest", "diff_id"],
+      "properties": {
+        "index": {"type": "integer", "minimum": 0, "maximum": 255},
+        "stored_digest": {"$ref": "#/$defs/imageDigest"},
+        "diff_id": {"$ref": "#/$defs/imageDigest"},
+        "history_index": {"type": "integer", "minimum": 0, "maximum": 4095}
+      }
+    },
+    "imageLayer": {
+      "type": "object", "additionalProperties": false, "required": ["status", "package_kind"],
+      "properties": {
+        "status": {"enum": ["matched", "unknown", "ambiguous"]},
+        "package_kind": {"enum": ["os-pkgs", "lang-pkgs", "unknown"]},
+        "platform": {"type": "string", "maxLength": 100},
+        "reason": {"$ref": "#/$defs/identifier"},
+        "index": {"type": "integer", "minimum": 0, "maximum": 255},
+        "stored_digest": {"$ref": "#/$defs/imageDigest"},
+        "diff_id": {"$ref": "#/$defs/imageDigest"},
+        "history_index": {"type": "integer", "minimum": 0, "maximum": 4095},
+        "evidence": {"type": "array", "minItems": 1, "uniqueItems": true, "items": {"enum": ["digest", "diff_id"]}}
+      },
+      "allOf": [{"if": {"properties": {"status": {"const": "matched"}}},
+                 "then": {"required": ["platform", "index", "stored_digest", "diff_id", "evidence"]},
+                 "else": {"required": ["reason"]}}]
+    },
+    "imageBase": {
+      "type": "object", "additionalProperties": false, "required": ["status", "expected_digest"],
+      "properties": {
+        "status": {"enum": ["verified", "unverified"]},
+        "expected_digest": {"$ref": "#/$defs/imageDigest"},
+        "image_digest": {"$ref": "#/$defs/imageDigest"},
+        "identity": {"enum": ["manifest", "config"]},
+        "platform": {"type": "string", "maxLength": 100},
+        "prefix_layers": {"type": "integer", "minimum": 0, "maximum": 256},
+        "reason": {"$ref": "#/$defs/identifier"}
+      },
+      "allOf": [{"if": {"properties": {"status": {"const": "verified"}}},
+                 "then": {"required": ["image_digest", "identity", "platform", "prefix_layers"]},
+                 "else": {"required": ["reason"]}}]
+    },
+    "imageOrigin": {
+      "type": "object", "additionalProperties": false, "required": ["status", "suggested_owner"],
+      "properties": {
+        "status": {"enum": ["inherited", "build_changed", "application", "unknown"]},
+        "suggested_owner": {"enum": ["base-image-maintainer", "image-maintainer", "application-maintainer", "unassigned"]},
+        "base_digest": {"$ref": "#/$defs/imageDigest"},
+        "reason": {"$ref": "#/$defs/identifier"}
+      },
+      "allOf": [{"if": {"properties": {"status": {"const": "unknown"}}},
+                 "then": {"required": ["reason"]}, "else": {"required": ["base_digest"]}}]
+    },
     "imageArchive": {
       "type": "object", "additionalProperties": false, "required": ["input"],
       "oneOf": [{"required": ["error"]}, {"required": ["image_digest", "identity", "platform", "configuration", "packages", "secrets", "sbom"]}],
@@ -160,6 +223,10 @@
         "identity": {"enum": ["manifest", "config"]},
         "platform": {"type": "string", "maxLength": 100},
         "configuration": {"enum": ["complete", "image_user_unknown", "image_platform_unsupported"]},
+        "repository_names": {"type": "array", "maxItems": 64, "uniqueItems": true, "items": {"type": "string", "maxLength": 544}},
+        "advisory_db": {"$ref": "#/$defs/imageDigest"},
+        "layers": {"type": "array", "maxItems": 256, "items": {"$ref": "#/$defs/verifiedLayer"}},
+        "base": {"$ref": "#/$defs/imageBase"},
         "package_input": {"$ref": "#/$defs/position"},
         "packages": {"enum": ["skipped", "complete", "failed", "partial"]},
         "secrets": {"const": "unsupported"},
@@ -317,6 +384,8 @@
         "package": {"$ref": "#/$defs/package"},
         "manifest": {"type": ["string", "null"], "maxLength": 4096},
         "image_digest": {"type": "string", "pattern": "^sha256:[0-9a-f]{64}(?!\\n)$"},
+        "image_layer": {"$ref": "#/$defs/imageLayer"},
+        "image_origin": {"$ref": "#/$defs/imageOrigin"},
         "aliases": {"type": "array", "items": {"$ref": "#/$defs/identifier"}},
         "risk_type": {"enum": ["vulnerability", "malicious", "license"]},
         "fixed_version": {"$ref": "#/$defs/identifier"},
@@ -397,6 +466,16 @@
       "properties": {
         "base_revision": {"$ref": "#/$defs/nullableIdentifier"},
         "rendered_compose": {"enum": ["comparable", "unverified"]},
+        "images": {
+          "type": "object", "additionalProperties": false,
+          "required": ["base", "candidate", "configuration", "packages"],
+          "properties": {
+            "base": {"$ref": "#/$defs/comparisonImage"},
+            "candidate": {"$ref": "#/$defs/comparisonImage"},
+            "configuration": {"enum": ["comparable", "unverified"]},
+            "packages": {"enum": ["comparable", "unverified"]}
+          }
+        },
         "new": {"type": "integer", "minimum": 0},
         "unchanged": {"type": "integer", "minimum": 0},
         "unverified": {"$ref": "#/$defs/comparison/properties/fixed"},
@@ -443,7 +522,7 @@
             "additionalProperties": false,
             "required": ["gate", "count"],
             "properties": {
-              "gate": {"type": "string", "pattern": "^(severity|secrets|malicious|kev|epss|licenses|max:(critical|high|medium|low|info|unknown))(?!\\n)$"},
+              "gate": {"type": "string", "pattern": "^(severity|secrets|malicious|kev|epss|licenses|image_origin:(inherited|build_changed|application|unknown)|max:(critical|high|medium|low|info|unknown))(?!\\n)$"},
               "count": {"type": "integer", "minimum": 0},
               "limit": {"type": "integer", "minimum": 0}
             }

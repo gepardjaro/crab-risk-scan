@@ -389,10 +389,27 @@ def summary_lines(report, *, exit_code, output_dir=None, upload=None):
         if "image_digest" in image:
             lines.append(f"Image {plain(image['image_digest'])}: " + ", ".join(
                 f"{key} {plain(image[key])}" for key in ("configuration", "packages", "secrets", "sbom")))
+            if base := image.get("base"):
+                lines.append(f"Base image {plain(base['expected_digest'])}: {plain(base['status'])}"
+                             + (f" ({plain(base['reason'])})" if base.get("reason") else f"; {base['prefix_layers']} inherited layers"))
+    image_hits = [f for f in report.get("findings", []) if f.get("image_layer")]
+    if image_hits:
+        from .image_provenance import ORIGINS
+        lines.append("Image vulnerability origin: " + ", ".join(
+            f"{origin} {sum(f.get('image_origin', {}).get('status', 'unknown') == origin for f in image_hits)}" for origin in ORIGINS))
     for ordinal, producer, framework, status, findings, reason in summary.framework_rows(imports):
         lines.append(f"Framework (input {plain(ordinal)}): {plain(producer)}/{plain(framework)} {plain(status)}"
                      + (f" ({plain(reason)})" if reason else "")
                      + (f"; findings: {plain(findings)}" if findings is not None else ""))
+    if comparison := report.get("comparison"):
+        if images := comparison.get("images"):
+            for role in ("base", "candidate"):
+                image = images.get(role)
+                lines.append(f"Image {role}: " + (f"{plain(image['image_digest'])} ({plain(image['identity'])}, {plain(image['platform'])})"
+                                                    if image else "unknown"))
+            lines.append(f"Image comparison: configuration {plain(images['configuration'])}; packages {plain(images['packages'])}; "
+                         f"new {comparison['new']}, unchanged {comparison['unchanged']}, fixed {len(comparison['fixed'])}, "
+                         f"unverified {len(comparison.get('unverified', []))} (all findings)")
     errors = report.get("errors", [])
     if errors:
         reasons = sorted({plain(error.get("reason")) for error in errors})

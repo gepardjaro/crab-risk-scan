@@ -114,7 +114,8 @@ def comparable(base, head):
     x, y = scope(base), scope(head)
     policy = base.get("policy", {})
     return (x is not None and y is not None and x.get("settings") == y.get("settings")
-            and not any(error != {"reason": "rendered_compose_baseline_unverified"} for error in base.get("errors", []))
+            and not any(error not in ({"reason": "image_baseline_unverified"}, {"reason": "rendered_compose_baseline_unverified"})
+                        for error in base.get("errors", []))
             and not head.get("errors") and base.get("tool") == head.get("tool")
             and isinstance(policy, dict) and not policy.get("disabled_findings"))
 
