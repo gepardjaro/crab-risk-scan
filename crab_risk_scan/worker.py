@@ -254,10 +254,13 @@ class Worker:
         git = shutil.which("git")
         if git is None:
             raise JobError("git is not installed on this worker")
+        # Resolve, pin and fetch exactly the destination that the policy checked: its canonical
+        # lowercase IDNA host and port, never a second interpretation of the job's URL.
         try:
-            self.policy.check(url, "git")
+            url = self.policy.check(url, "git")
         except netpolicy.PolicyDenied as exc:
             raise JobError(f"git source refused: {exc}") from None
+        parts = urlsplit(url)
         resolve = self.git_target(parts)
         home = Path(directory).parent / "git-home"
         home.mkdir(exist_ok=True)

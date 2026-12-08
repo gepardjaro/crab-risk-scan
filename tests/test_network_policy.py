@@ -198,7 +198,7 @@ class LoadingTests(Folder):
         except OSError:
             pass
         else:
-            with self.assertRaisesRegex(PolicyError, "dangling"):
+            with self.assertRaisesRegex(PolicyError, "dangling" if os.name == "posix" else "dangling|reparse point"):
                 netpolicy.load(environ={}, system_path=link)
         # Opening a network path could already authenticate to a remote host.
         with mock.patch("os.lstat", side_effect=AssertionError("file system access")), \
@@ -244,6 +244,70 @@ class LoadingTests(Folder):
         self.addCleanup(os.chmod, self.base, 0o700)
         with self.assertRaisesRegex(PolicyError, "directory"):
             netpolicy.load(environ={}, system_path=path)
+
+    def tree(self, name, mode=0o755):
+        path = self.base / name
+        path.mkdir(parents=True)
+        os.chmod(path, mode)
+        return path
+
+    @unittest.skipUnless(os.name == "posix", "POSIX ownership and modes")
+    def test_every_ancestor_of_the_system_policy_and_ca_file_is_checked(self):
+        offline = json.dumps({"version": 1, "mode": "offline"})
+        writable = self.tree("open", 0o777)
+        hidden = self.tree("open/conf")
+        (hidden / "system.json").write_text(offline, encoding="utf-8")
+        ca = hidden / "ca.pem"
+        shutil.copyfile(TLS / "ca.pem", ca)
+        # Another account could replace "conf", or create the missing policy, inside "open".
+        for path in (hidden / "system.json", writable / "absent.json", hidden / "absent.json"):
+            with self.subTest(path=path.name), self.assertRaisesRegex(PolicyError, "directory|others can write"):
+                netpolicy.load(environ={}, system_path=path)
+        # A trusted link whose target lies behind the writable directory redirects the fixed path.
+        trusted = self.tree("etc")
+        os.symlink(hidden, trusted / "crab-risk-scan")
+        with self.assertRaisesRegex(PolicyError, "directory"):
+            netpolicy.load(environ={}, system_path=trusted / "crab-risk-scan" / "system.json")
+        # A link inside the writable directory, even to a trusted policy, could be swapped.
+        safe = self.tree("safe")
+        system = safe / "system.json"
+        system.write_text(offline, encoding="utf-8")
+        os.symlink(safe, writable / "link")
+        with self.assertRaisesRegex(PolicyError, "directory"):
+            netpolicy.load(environ={}, system_path=writable / "link" / "system.json")
+        # The CA file follows the same rules, directly and through a link.
+        os.symlink(hidden, safe / "certs")
+        for path in (ca, safe / "certs" / "ca.pem"):
+            system.write_text(json.dumps(restricted(ca_file=str(path))), encoding="utf-8")
+            with self.subTest(ca=str(path)), self.assertRaisesRegex(PolicyError, "ca_file.*directory"):
+                netpolicy.load(environ={}, system_path=system)
+        # Positive controls: trusted links (such as /etc -> private/etc on macOS) and a sticky directory.
+        shutil.copyfile(TLS / "ca.pem", safe / "ca.pem")
+        os.symlink(safe, trusted / "linked")
+        system.write_text(json.dumps(restricted(ca_file=str(trusted / "linked" / "ca.pem"))), encoding="utf-8")
+        policy = netpolicy.load(environ={}, system_path=trusted / "linked" / "system.json")
+        self.assertIn("BEGIN CERTIFICATE", policy.ca_data)
+        sticky = self.tree("sticky", 0o1777)
+        (sticky / "system.json").write_text(offline, encoding="utf-8")
+        self.assertEqual(netpolicy.load(environ={}, system_path=sticky / "system.json").mode, "offline")
+        with self.assertRaisesRegex(PolicyError, "others can write"):
+            netpolicy.load(environ={}, system_path=sticky / "absent.json")
+
+    @unittest.skipUnless(os.name == "nt", "Windows junctions")
+    def test_reparse_points_on_the_system_policy_path_are_refused(self):
+        import _winapi
+        real = self.tree("real")
+        system = real / "system.json"
+        shutil.copyfile(TLS / "ca.pem", real / "ca.pem")
+        system.write_text(json.dumps({"version": 1, "mode": "offline"}), encoding="utf-8")
+        _winapi.CreateJunction(str(real), str(self.base / "junction"))
+        self.assertEqual(netpolicy.load(environ={}, system_path=system).mode, "offline")
+        for path in (self.base / "junction" / "system.json", self.base / "junction" / "absent.json"):
+            with self.subTest(path=path.name), self.assertRaisesRegex(PolicyError, "reparse point"):
+                netpolicy.load(environ={}, system_path=path)
+        system.write_text(json.dumps(restricted(ca_file=str(self.base / "junction" / "ca.pem"))), encoding="utf-8")
+        with self.assertRaisesRegex(PolicyError, "ca_file.*reparse point"):
+            netpolicy.load(environ={}, system_path=system)
 
 
 class TransportTests(Folder):
@@ -562,6 +626,25 @@ class WorkerTests(Folder):
                     unit.checkout(url, None, self.base / "src", heartbeat)
         command = unit.command(self.base / "src", self.base / "out", {})
         self.assertEqual(command[command.index("--network-policy") + 1], str(policy_file))
+
+    def test_git_resolves_pins_and_fetches_the_checked_canonical_url(self):
+        policy = self.policy(restricted(("https://git.example.com", ["git"]),
+                                        ("https://xn--bcher-kva.example", ["git"])))
+        unit = worker_module.Worker(None, "unit", allow_git=True, policy=policy, stream=open(os.devnull, "w"))
+        self.addCleanup(unit.stream.close)
+        heartbeat = SimpleNamespace(cancelled=threading.Event())
+        address = [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443))]
+        cases = (("https://GIT.Example.COM:443/team/repo.git", "git.example.com"),
+                 ("https://Bücher.example/repo.git", "xn--bcher-kva.example"))
+        for url, host in cases:
+            with self.subTest(url=url), mock.patch("shutil.which", return_value="/usr/bin/git"), \
+                    mock.patch("socket.getaddrinfo", return_value=address) as lookup, \
+                    mock.patch("subprocess.run", return_value=subprocess.CompletedProcess([], 0, "", "")) as run:
+                unit.checkout(url, None, self.base / "src", heartbeat)
+                self.assertEqual(lookup.call_args.args[:2], (host, 443))
+                fetch = next(call.args[0] for call in run.call_args_list if "fetch" in call.args[0])
+                self.assertEqual(fetch[fetch.index("--") + 1], f"https://{host}/{url.split('/', 3)[3]}")
+                self.assertIn(f"http.curloptResolve={host}:443:93.184.216.34", fetch)
 
 
 if __name__ == "__main__":

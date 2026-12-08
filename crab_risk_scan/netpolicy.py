@@ -24,12 +24,16 @@ ALLOW_LIMIT = 256
 PURPOSES = ("upload", "server", "git", "engines", "databases", "analysis")
 ENVIRONMENT = "CRAB_NETWORK_POLICY"
 MAX_REDIRECTS = 5
+LINK_LIMIT = 40
+CA_LIMIT = 1024 * 1024
 SERVER_AUTH = "1.3.6.1.5.5.7.3.1"
 KEYS = {"version", "mode", "allow", "engine_network", "ca_file"}
 _CONTROL = re.compile(r"[\x00-\x20\x7f\\]")
 _LABEL = re.compile(r"[a-z0-9_](?:[a-z0-9_-]{0,61}[a-z0-9_])?")
 _HEX = re.compile(r"0x[0-9a-f]*")
+_PEM = re.compile(rb"-----BEGIN CERTIFICATE-----[A-Za-z0-9+/=\s]+-----END CERTIFICATE-----")
 _SYSTEM = object()
+_REPARSE_POINT = 0x400  # FILE_ATTRIBUTE_REPARSE_POINT
 
 
 class PolicyError(ValueError):
@@ -105,8 +109,9 @@ def origin(url, *, entry=False):
     return f"{scheme}://{name}:{port}", rebuilt
 
 
-def tls_context(ca_file=None):
-    """A hostname-verifying client context from the system trust store and `ca_file`.
+def tls_context(ca_data=None):
+    """A hostname-verifying client context from the system trust store and `ca_data`, the PEM
+    certificates that the system policy's `ca_file` held when it was checked.
 
     The store comes from the compiled OpenSSL defaults (POSIX) or the Windows CA and ROOT stores,
     never from SSL_CERT_FILE or SSL_CERT_DIR, and no key log is written."""
@@ -136,19 +141,20 @@ def tls_context(ca_file=None):
         capath = paths.openssl_capath if paths.openssl_capath and os.path.isdir(paths.openssl_capath) else None
         if cafile or capath:
             context.load_verify_locations(cafile, capath)
-    if ca_file:
-        context.load_verify_locations(cafile=ca_file)
+    if ca_data:
+        context.load_verify_locations(cadata=ca_data)
     return context
 
 
 class NetworkPolicy:
     """The effective policy: the intersection of every loaded policy file."""
 
-    def __init__(self, mode=None, allow=(), engine_network=True, ca_file=None, sources=()):
+    def __init__(self, mode=None, allow=(), engine_network=True, ca_file=None, sources=(), ca_data=None):
         self.mode = mode
         self.allow = frozenset(allow)
         self.engine_network = engine_network
         self.ca_file = ca_file
+        self.ca_data = ca_data
         self.sources = tuple(sources)
         self._context = None
 
@@ -217,7 +223,7 @@ class NetworkPolicy:
                 return super().redirect_request(req, fp, code, msg, headers, checked)
 
         if self._context is None:
-            self._context = tls_context(self.ca_file)
+            self._context = tls_context(self.ca_data)
         return urllib.request.build_opener(urllib.request.ProxyHandler({}), Redirects,
                                            urllib.request.HTTPSHandler(context=self._context))
 
@@ -262,16 +268,9 @@ def load(paths=(), *, environ=None, system_path=_SYSTEM):
     loaded = []
     system = system_policy_path() if system_path is _SYSTEM else system_path
     if system is not None:
-        source = f"system network policy {system}"
-        _local(system, source)
-        try:
-            os.lstat(system)
-        except FileNotFoundError:
-            system = None
-        except OSError as exc:
-            raise PolicyError(f"{source}: cannot read it ({type(exc).__name__})") from None
-        if system is not None:
-            loaded.append(_read(Path(system), source, system=True))
+        item = _read(system, f"system network policy {system}", system=True)
+        if item is not None:
+            loaded.append(item)
     if environ.get(ENVIRONMENT):
         loaded.append(_read(Path(environ[ENVIRONMENT]), f"{ENVIRONMENT} {environ[ENVIRONMENT]}", system=False))
     for path in paths or ():
@@ -281,9 +280,9 @@ def load(paths=(), *, environ=None, system_path=_SYSTEM):
     mode = "offline" if any(item["mode"] == "offline" for item in loaded) else "restricted"
     restricted = [item for item in loaded if item["mode"] == "restricted"]
     allow = frozenset.intersection(*(item["allow"] for item in restricted)) if mode == "restricted" else ()
+    authority = next((item for item in loaded if item["ca_file"]), {"ca_file": None, "ca_data": None})
     return NetworkPolicy(mode, allow, mode == "restricted" and all(item["engine_network"] for item in restricted),
-                         next((item["ca_file"] for item in loaded if item["ca_file"]), None),
-                         [item["source"] for item in loaded])
+                         authority["ca_file"], [item["source"] for item in loaded], authority["ca_data"])
 
 
 def _local(path, source):
@@ -293,16 +292,119 @@ def _local(path, source):
         raise PolicyError(f"{source}: network and device paths are not allowed")
 
 
-def _protected(path, source):
-    """POSIX: the file and its directory must be owned by root or the current user and not writable by others."""
-    if os.name != "posix":
-        return
-    real = os.path.realpath(path)
-    for item, label in ((real, "file"), (os.path.dirname(real), "directory")):
-        info = os.stat(item)
-        if info.st_uid not in (0, os.geteuid()) or info.st_mode & 0o022:
-            raise PolicyError(f"{source}: the {label} must be owned by root or the current user and must not be "
-                              "writable by group or others")
+_UNSAFE = "must be owned by root or the current user and must not be writable by group or others"
+
+
+def _open_protected(path, source):
+    """Open the system policy or its `ca_file` and return the descriptor, or None if it does not exist.
+
+    Every component of the given path is checked, not only the file it resolves to; see `_open_posix`
+    and `_open_windows`. Raises PolicyError or OSError."""
+    text = os.fspath(path)
+    if not os.path.isabs(text):
+        raise PolicyError(f"{source}: the path must be absolute")
+    return _open_windows(text, source) if os.name == "nt" else _open_posix(text, source)
+
+
+def _trusted(info):
+    return info.st_uid in (0, os.geteuid())
+
+
+def _open_posix(path, source):
+    """Walk the path from `/` one descriptor at a time, so no checked component is looked up by name again.
+
+    Every directory, link and the file must be owned by root or the current user. A directory must not
+    be writable by group or others unless it is sticky, like /tmp, where others cannot replace an entry
+    they do not own. The file must not be writable by group or others. A link is followed only from such
+    a directory, and its target is walked by the same rules, so /etc -> private/etc on macOS works while
+    a link that another account could change is refused. The file is opened with O_NOFOLLOW and checked
+    again through its descriptor. A missing component means "absent" only in a directory that nobody else
+    can write to and only before any link: otherwise it is an error, because another account could create
+    the policy later or the link is dangling."""
+    def fail(message):
+        raise PolicyError(f"{source}: {message}")
+
+    directory = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | getattr(os, "O_PATH", 0)
+
+    def enter(fd):
+        stack.append(fd)
+        info = os.fstat(fd)
+        if not _trusted(info) or info.st_mode & 0o022 and not info.st_mode & stat.S_ISVTX:
+            fail(f"every directory on its path {_UNSAFE} (sticky directories excepted)")
+        return bool(info.st_mode & 0o022)
+
+    stack = []
+    try:
+        shared = enter(os.open("/", directory))
+        pending = path.split("/")[::-1]
+        links = 0
+        while pending:
+            name = pending.pop()
+            if name in ("", "."):
+                continue
+            if name == "..":
+                if len(stack) > 1:
+                    os.close(stack.pop())
+                shared = bool(os.fstat(stack[-1]).st_mode & 0o022)
+                continue
+            try:
+                info = os.stat(name, dir_fd=stack[-1], follow_symlinks=False)
+            except FileNotFoundError:
+                if shared:
+                    fail("it is missing from a directory that others can write to")
+                if links:
+                    fail("the file does not exist or is a dangling link")
+                return None
+            if stat.S_ISLNK(info.st_mode):
+                if not _trusted(info):
+                    fail("every link on its path must be owned by root or the current user")
+                links += 1
+                if links > LINK_LIMIT:
+                    fail("too many links on its path")
+                target = os.readlink(name, dir_fd=stack[-1])
+                if target.startswith("/"):
+                    while len(stack) > 1:
+                        os.close(stack.pop())
+                    shared = bool(os.fstat(stack[0]).st_mode & 0o022)
+                pending.extend(target.split("/")[::-1])
+                continue
+            if any(item not in ("", ".") for item in pending):
+                shared = enter(os.open(name, directory, dir_fd=stack[-1]))
+                continue
+            fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=stack[-1])
+            info = os.fstat(fd)
+            if stat.S_ISREG(info.st_mode) and _trusted(info) and not info.st_mode & 0o022:
+                return fd
+            os.close(fd)
+            fail("not a regular file" if not stat.S_ISREG(info.st_mode) else f"the file {_UNSAFE}")
+        fail("not a regular file")
+    finally:
+        for fd in stack:
+            os.close(fd)
+
+
+def _open_windows(path, source):
+    """No component may be a symbolic link, junction or other reparse point, and the opened handle must
+    be the regular file that was checked. ACLs are not inspected: the operator restricts the folder."""
+    current = Path(path)
+    checked = Path(current.anchor)
+    info = None
+    for part in current.parts[1:]:
+        checked = checked / part
+        try:
+            info = os.lstat(checked)
+        except FileNotFoundError:
+            return None
+        if info.st_file_attributes & _REPARSE_POINT:
+            raise PolicyError(f"{source}: a link, junction or other reparse point on its path is refused")
+    if info is None:
+        raise PolicyError(f"{source}: not a regular file")
+    fd = os.open(path, os.O_RDONLY | os.O_BINARY)
+    opened = os.fstat(fd)
+    if not stat.S_ISREG(opened.st_mode) or (opened.st_dev, opened.st_ino) != (info.st_dev, info.st_ino):
+        os.close(fd)
+        raise PolicyError(f"{source}: not a regular file, or it changed while it was opened")
+    return fd
 
 
 def _unique(pairs):
@@ -318,8 +420,11 @@ def _read(path, source, *, system):
     _local(path, source)
     try:
         if system:
-            _protected(path, source)
-        handle = os.open(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0))
+            handle = _open_protected(path, source)
+            if handle is None:
+                return None
+        else:
+            handle = os.open(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0))
         with os.fdopen(handle, "rb") as stream:
             if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
                 raise PolicyError(f"{source}: not a regular file")
@@ -380,9 +485,24 @@ def validate(document, source="network policy", *, system=False):
             fail("ca_file must be an absolute path")
         _local(ca_file, f"{source} ca_file")
         try:
-            _protected(ca_file, f"{source} ca_file")
-            ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT).load_verify_locations(cafile=ca_file)
-        except (OSError, ssl.SSLError) as exc:
+            handle = _open_protected(ca_file, f"{source} ca_file")
+            if handle is None:
+                fail("ca_file does not exist")
+            with os.fdopen(handle, "rb") as stream:
+                ca_data = stream.read(CA_LIMIT + 1)
+        except OSError as exc:
             fail(f"ca_file cannot be loaded ({type(exc).__name__})")
+        if len(ca_data) > CA_LIMIT:
+            fail("ca_file is larger than 1 MiB")
+        # Comments in a bundle may be in any encoding; only the certificate blocks are kept.
+        ca_data = "\n".join(block.decode("ascii") for block in _PEM.findall(ca_data))
+        if not ca_data:
+            fail("ca_file contains no PEM certificate")
+        try:
+            ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT).load_verify_locations(cadata=ca_data)
+        except ssl.SSLError as exc:
+            fail(f"ca_file cannot be loaded ({type(exc).__name__})")
+    else:
+        ca_data = None
     return {"mode": mode, "allow": frozenset(allow), "engine_network": engine_network == "allow",
-            "ca_file": ca_file, "source": source}
+            "ca_file": ca_file, "ca_data": ca_data, "source": source}

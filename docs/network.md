@@ -42,7 +42,7 @@ An offline policy refuses every transfer:
 | `mode` | `offline` (only `version` and `mode`) or `restricted` |
 | `allow` | Up to 256 entries, each with exactly `origin` and `purposes` (one or more of the purposes above) |
 | `engine_network` | `deny` (default) or `allow` |
-| `ca_file` | Absolute path of extra trusted CA certificates (PEM). Accepted only in the system policy. |
+| `ca_file` | Absolute path of extra trusted CA certificates (PEM). Accepted only in the system policy, and checked like it (see [path checks](#path-checks)). CRAB reads the certificates once, when it loads the policy. |
 
 An origin is `https://host[:port]`, without path, query, fragment, credentials or wildcard. CRAB compares exact origins: `https://example.com` and `https://example.com:443` are the same origin, while `https://api.example.com` is a different one. Host names are compared in lowercase and in their IDNA (`xn--`) form. A trailing dot, an empty label, percent-encoding, an invalid port and a numeric host that is not a dotted-quad IPv4 address (`127.1`, `0x7f.0.0.1`) are refused. Plain `http` is accepted only for a numeric loopback address such as `http://127.0.0.1:8080` or `http://[::1]:8080`, never for `localhost`, whose address comes from name resolution. Every policy file is at most 64 KiB, has no unknown or duplicate keys and is JSON without comments. The schema is [`network-policy-v1.schema.json`](../crab_risk_scan/schemas/network-policy-v1.schema.json).
 
@@ -50,13 +50,20 @@ An origin is `https://host[:port]`, without path, query, fragment, credentials o
 
 | Source | Role |
 |---|---|
-| System policy: `/etc/crab-risk-scan/network-policy.json` on POSIX, `%ProgramData%\crab-risk-scan\network-policy.json` on Windows | The operator's policy. CRAB reads the Windows location through the known-folder API, not from the environment. On POSIX, the file and its directory must be owned by root or by the account that runs CRAB and must not be writable by group or others. On Windows, restrict the folder's ACL yourself. |
+| System policy: `/etc/crab-risk-scan/network-policy.json` on POSIX, `%ProgramData%\crab-risk-scan\network-policy.json` on Windows | The operator's policy. CRAB reads the Windows location through the known-folder API, not from the environment. CRAB checks the whole path as given, not only the file it resolves to; see [path checks](#path-checks). |
 | `CRAB_NETWORK_POLICY=FILE` | An extra restriction |
 | `--network-policy FILE` on `scan`, `ci`, `worker`, `engines install` and `db update` (repeatable) | An extra restriction |
 
 A transfer must be allowed by every loaded policy. If any policy is offline, the result is offline. `engine_network` is `allow` only if every restricted policy says so, and `ca_file` comes only from the system policy. A policy that a checkout, a script or a CI variable supplies can therefore refuse more, never less. The system policy cannot be relocated by flags or environment variables.
 
-A missing system file means that no system policy is configured. Any other problem fails the command with exit 2 before any connection: an existing system path that is a dangling link or not a regular file, an unreadable or invalid file, a missing `CRAB_NETWORK_POLICY` or `--network-policy` file, or a `ca_file` that cannot be loaded. Network and device paths (`\\host\share`, `//host/share`, `\\?\`) are refused without being opened, because opening them could already authenticate to a remote host. Keep policies, `ca_file` and output folders on local, trusted file systems.
+A missing system file means that no system policy is configured, but only when nobody else could create it (see below). Any other problem fails the command with exit 2 before any connection: an existing system path that is a dangling link, not a regular file or in an unsafe location, an unreadable or invalid file, a missing `CRAB_NETWORK_POLICY` or `--network-policy` file, or a `ca_file` that cannot be loaded. Network and device paths (`\\host\share`, `//host/share`, `\\?\`) are refused without being opened, because opening them could already authenticate to a remote host. Keep policies, `ca_file` and output folders on local, trusted file systems.
+
+### Path checks
+
+The system policy and its `ca_file` are checked along the path as written, component by component, so an account that cannot write the file also cannot redirect the fixed location to another file.
+
+- **POSIX.** CRAB walks the path from `/` with directory descriptors, never looking a checked component up by name again. Every directory, link and the file must be owned by root or by the account that runs CRAB. A directory must not be writable by group or others, except a sticky directory such as `/tmp`, where others cannot replace entries they do not own. The file must not be writable by group or others. A link is followed only when it passes these checks, and its target is checked the same way, so `/etc -> private/etc` on macOS works. The file is opened without following a link and checked again through the open descriptor. A missing file inside a directory that others can write to, or behind a link, is an error, not an absent policy.
+- **Windows.** No component may be a symbolic link, junction or other reparse point, and the opened handle must be the regular file that was checked. CRAB does not inspect ACLs: restrict the `%ProgramData%\crab-risk-scan` folder so that only administrators can create or change it.
 
 ## Enforcement
 
