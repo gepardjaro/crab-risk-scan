@@ -186,6 +186,19 @@ class OrderingTests(HistoryCase):
         self.assertEqual([e["event"] for e in entry["events"]], ["detected", "resolved"])
         self.assertEqual(entry["last_seen"]["scan_id"], first)
 
+    def test_rerun_of_a_revision_first_scanned_in_the_same_second_does_not_reopen(self):
+        # Regression: equal first-scan times tied the revision epochs, so the re-run sorted after r2.
+        self.send(report("r1"), at=moment(1))
+        self.send(report("r2", drop={"B323"}), at=moment(1))
+        self.send(report("r1"), at=moment(3))
+        entry = self.entry(B323)
+        self.assertEqual((entry["status"], entry["reopened"]), ("resolved", 0))
+        ingested = self.rows()
+        with self.app.state.sessions() as db:
+            history.rebuild(db, db.scalar(select(HistoryStream)))
+            db.commit()
+        self.assertEqual(self.rows(), ingested)
+
     def test_rerun_of_an_old_revision_with_a_new_engine_keeps_the_resolution(self):
         # Regression: the re-run became the baseline, so the newer revision's scan no longer verified the fix.
         self.send(report("r1"), at=moment(1))

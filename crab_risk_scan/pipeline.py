@@ -73,7 +73,7 @@ class ScanOptions:
     image_sbom: bool = False
     network_policy: netpolicy.NetworkPolicy | None = None
     compose: ComposeSettings = field(default_factory=ComposeSettings)
-    ownership: ownership.Settings | None = None
+    ownership: "ownership.Settings | None" = None  # quoted: the field name shadows the module in the class body
 
 
 @dataclass

@@ -66,18 +66,20 @@ def finding_columns(finding):
 
 
 def ordering_keys(scans):
-    """Ordering key per scan id. A revision already in the stream sorts at its first scan time, so a
-    re-run of an old commit replays next to that commit rather than as the newest state."""
+    """Ordering key per scan id. A revision already in the stream sorts at its first scan (time, then id), so
+    a re-run of an old commit replays next to that commit rather than as the newest state."""
     epochs = {}
     for scan in scans:
         if scan.revision is not None:
-            epochs[scan.revision] = min(epochs.get(scan.revision, scan.scanned_at), scan.scanned_at)
-    return {scan.id: ordering_key(scan.id, scan.scanned_at, epochs.get(scan.revision, scan.scanned_at))
+            epochs[scan.revision] = min(epochs.get(scan.revision, (scan.scanned_at, scan.id)), (scan.scanned_at, scan.id))
+    return {scan.id: ordering_key(scan.id, scan.scanned_at, epochs.get(scan.revision, (scan.scanned_at, scan.id)))
             for scan in scans}
 
 
 def ordering_key(scan_id, scanned_at, epoch):
-    return [iso(epoch), iso(scanned_at), scan_id]
+    """`epoch` is the (time, id) of the revision's first scan; its id breaks ties between revisions first
+    scanned in the same second."""
+    return [iso(epoch[0]), epoch[1], iso(scanned_at), scan_id]
 
 
 def superseded(scans, keys):
@@ -227,12 +229,13 @@ def attach(db, scan):
     stream = stream_for(db, scan.project_id, scan)
     scan.stream_id = stream.id
     db.flush()
-    epoch = scan.scanned_at
+    epoch = (scan.scanned_at, scan.id)
     if scan.revision is not None:
-        first = db.scalar(select(func.min(Scan.scanned_at)).where(
-            Scan.stream_id == stream.id, Scan.revision == scan.revision, Scan.id != scan.id))
-        if first is not None and first < epoch:
-            epoch = first
+        first = db.execute(select(Scan.scanned_at, Scan.id).where(
+            Scan.stream_id == stream.id, Scan.revision == scan.revision, Scan.id != scan.id)
+            .order_by(Scan.scanned_at, Scan.id).limit(1)).first()
+        if first is not None and tuple(first) < epoch:
+            epoch = tuple(first)
     key = ordering_key(scan.id, scan.scanned_at, epoch)
     later = db.scalar(select(Scan.id).where(
         Scan.stream_id == stream.id, Scan.id != scan.id,

@@ -152,7 +152,7 @@ class Finding(Base):
     ownership: Mapped[str | None] = mapped_column(String(16), nullable=True)
     services: Mapped[str | None] = mapped_column(Text, nullable=True)
     owners: Mapped[str | None] = mapped_column(Text, nullable=True)
-    framework: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    framework: Mapped[str | None] = mapped_column(String(256), nullable=True)
     image_digest: Mapped[str | None] = mapped_column(String(128), nullable=True)
 
 
@@ -187,7 +187,7 @@ class FindingHistory(Base):
     producer: Mapped[str] = mapped_column(String(64))
     rule: Mapped[str] = mapped_column(Text)
     category: Mapped[str] = mapped_column(String(16))
-    framework: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    framework: Mapped[str | None] = mapped_column(String(256), nullable=True)
     severity: Mapped[str] = mapped_column(String(16))
     path: Mapped[str | None] = mapped_column(Text, nullable=True)
     first_seen_scan_id: Mapped[int] = mapped_column(Integer)

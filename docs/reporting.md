@@ -121,7 +121,7 @@ The region is line 1. A `logicalLocations` entry names the package and its purl,
 | Flag | Effect |
 |---|---|
 | `--service-map FILE` | A service map v1 JSON file ([schema](../crab_risk_scan/schemas/service-map-v1.schema.json)). An invalid file adds the error `invalid_service_map` and the scan exits 2. |
-| `--codeowners FILE\|auto` | A CODEOWNERS file. `auto` uses the first of `.github/CODEOWNERS`, `CODEOWNERS`, `docs/CODEOWNERS` and `.gitlab/CODEOWNERS` under the ownership root; none found is recorded as `not_found` and is not an error. An unreadable, oversized or linked file adds `invalid_codeowners` and the scan exits 2. |
+| `--codeowners FILE\|auto` | A CODEOWNERS file. `auto` uses the first of `.github/CODEOWNERS`, `CODEOWNERS`, `docs/CODEOWNERS` and `.gitlab/CODEOWNERS` under the ownership root; none found is recorded as `not_found` and is not an error. An unreadable or oversized file, or with `auto` a candidate reached through a link or junction, adds `invalid_codeowners` and the scan exits 2. |
 | `--ownership-root DIR` | The checkout root that map and CODEOWNERS paths are relative to. It must contain the scanned directory. Default: the scanned directory for `scan`; for `ci`, the CI workspace when it contains the scanned directory. |
 
 A finding's path is matched as the scanned directory's path below the ownership root (`root_prefix`) plus the finding `path`. In a monorepo job that scans `services/payments`, the finding `src/app.py` is matched as `services/payments/src/app.py`. The stored `path` stays relative to the scanned directory.
