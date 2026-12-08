@@ -312,6 +312,32 @@ def exception_eligible(hit):
     return not credential(hit) or hit.get("credential_identity") == "hmac-sha256-v1"
 
 
+def credential_key():
+    """Return (status, key) for CRAB_CREDENTIAL_KEY: status is "present", "missing" or "invalid".
+
+    A value that is not exactly 64 hexadecimal characters is ignored, never partially used.
+    """
+    configured = os.environ.get("CRAB_CREDENTIAL_KEY", "")
+    if not configured:
+        return "missing", None
+    if re.fullmatch(r"[0-9a-fA-F]{64}", configured):
+        return "present", bytes.fromhex(configured)
+    return "invalid", None
+
+
+def credential_identity_summary(findings):
+    """Report-level note on credential findings that carry no credential identity.
+
+    Returns None when every credential finding has an identity and the key, if set, is valid.
+    The note names only the key status and a count, never key material or source text.
+    """
+    status, _ = credential_key()
+    unidentified = sum(1 for hit in findings if not exception_eligible(hit))
+    if not unidentified and status != "invalid":
+        return None
+    return {"key": status, "unidentified": unidentified}
+
+
 def assign_fingerprints(findings, root, sources=None):
     """Fingerprint source findings of one input batch.
 
@@ -321,8 +347,7 @@ def assign_fingerprints(findings, root, sources=None):
     Findings that already carry a fingerprint (dependency, container) keep it.
     """
     sources = sources or SourceLines(root)
-    configured = os.environ.get("CRAB_CREDENTIAL_KEY", "")
-    key = bytes.fromhex(configured) if re.fullmatch(r"[0-9a-fA-F]{64}", configured) else None
+    _, key = credential_key()
     pending = [(i, f) for i, f in enumerate(findings) if "fingerprint" not in f]
 
     def position(item):

@@ -590,13 +590,22 @@ class FindingTests(ServerCase):
         secret = next(f for f in report["findings"] if f["category"] == "secrets")
         secret.pop("credential_identity")
         secret["fingerprint"] = "c" * 64
+        # A Bandit hard-coded password rule is a credential finding outside the secrets category.
+        password = dict(next(f for f in report["findings"] if f["producer"] == "bandit"),
+                        rule="B105", cwe=["CWE-259"], fingerprint="d" * 64)
+        password.pop("help_uri", None)
+        report["findings"].append(password)
         head = self.upload(report=report)["id"]
         rows = self.ok("GET", f"/scans/{head}/findings?category=secrets")["items"]
         self.assertEqual([(r["fingerprint"], r["exception_eligible"]) for r in rows], [("c" * 64, False)])
+        rows = {r["rule"]: r["exception_eligible"] for r in self.ok("GET", f"/scans/{head}/findings?category=sast")["items"]
+                if r["producer"] == "bandit"}
+        self.assertEqual(rows, {"B323": True, "B105": False})
+        expected = [("c" * 64, False), ("d" * 64, False)]
         result = self.ok("GET", f"/scans/{head}/compare?base={base_id}")
-        self.assertEqual([(f["fingerprint"], f["exception_eligible"]) for f in result["new"]], [("c" * 64, False)])
+        self.assertEqual(sorted((f["fingerprint"], f["exception_eligible"]) for f in result["new"]), expected)
         result = self.ok("GET", f"/scans/{base_id}/compare?base={head}")
-        self.assertEqual([(f["fingerprint"], f["exception_eligible"]) for f in result["unverified"]], [("c" * 64, False)])
+        self.assertEqual(sorted((f["fingerprint"], f["exception_eligible"]) for f in result["unverified"]), expected)
 
     def test_exceptions_round_trip_and_export(self):
         secret = fingerprint("aws-access-token")

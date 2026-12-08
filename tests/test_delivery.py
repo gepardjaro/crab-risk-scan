@@ -453,6 +453,23 @@ class AzureTemplateTests(unittest.TestCase):
             self.assertFalse(log.exists())
 
 
+class JenkinsTemplateTests(unittest.TestCase):
+    def test_credential_key_is_bound_for_the_scan_in_both_modes(self):
+        text = read(TEMPLATES[3])
+        self.assertRegex(text, r"(?m)^\s+CRAB_CREDENTIAL_KEY_CREDENTIAL = ''$")
+        scan, gate = text.split("stage('CRAB gate')")
+        self.assertIn("string(credentialsId: env.CRAB_CREDENTIAL_KEY_CREDENTIAL, variable: 'CRAB_CREDENTIAL_KEY')",
+                      scan)
+        self.assertNotIn("CRAB_CREDENTIAL_KEY", gate)
+        # The key binding sits after the connected-mode branch has closed, so offline scans get it too.
+        token_branch = scan.index("if (env.CRAB_SERVER_URL) {\n")
+        key_branch = scan.index("if (env.CRAB_CREDENTIAL_KEY_CREDENTIAL) {")
+        between = scan[token_branch:key_branch]
+        self.assertEqual(between.count("{"), between.count("}"))
+        self.assertRegex(scan, r"withCredentials\(bindings\) \{\s+status = sh\(script: command, returnStatus: true\)")
+        self.assertEqual(scan.count("status = sh("), 1)
+
+
 class GitLabCacheTests(unittest.TestCase):
     def setUp(self):
         self.text = read(TEMPLATES[2])

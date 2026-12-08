@@ -353,6 +353,25 @@ def append_github_summary(path, markdown, compact):
         stream.write(text.rstrip("\n") + "\n\n")
 
 
+CREDENTIAL_KEY_CAUSES = {"missing": "CRAB_CREDENTIAL_KEY is not set",
+                         "invalid": "CRAB_CREDENTIAL_KEY is not 64 hexadecimal characters and was ignored",
+                         "present": "their source lines could not be read"}
+
+
+def credential_identity_line(report):
+    """One source-free line when credential findings lack an identity or the key was ignored."""
+    note = report.get("credential_identity")
+    if not isinstance(note, dict):
+        return None
+    count, cause = note.get("unidentified"), CREDENTIAL_KEY_CAUSES.get(note.get("key"))
+    if not isinstance(count, int) or isinstance(count, bool) or cause is None:
+        return None
+    if not count:
+        return f"Credential identity: {cause}; no credential findings were affected"
+    return (f"Credential identity: {count} credential finding{'s' * (count != 1)} without an identity "
+            f"({cause}); exceptions and baselines cannot match them")
+
+
 def summary_lines(report, *, exit_code, output_dir=None, upload=None):
     """Plain-text run summary for any CI console."""
     policy = report.get("policy", {})
@@ -367,6 +386,8 @@ def summary_lines(report, *, exit_code, output_dir=None, upload=None):
                  + (f"; violations: {violations}" if violations else ""))
     lines.append("Unsuppressed findings: " + ", ".join(f"{level} {counts[level]}" for level in LEVELS))
     lines += ownership_lines(report)
+    if credential := credential_identity_line(report):
+        lines.append(credential)
     imports = report.get("imports", [])
     done = summary.complete_inputs(imports)
     incomplete = [f"{plain(item.get('producer'))} {plain(item.get('status'))}"
