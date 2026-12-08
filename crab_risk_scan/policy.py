@@ -595,6 +595,9 @@ def evaluate(report, *, policy=None, exceptions=None, fail_on=None, new_since=No
         if not any(e.get("reason") == "image_baseline_unverified" for e in errors):
             errors.append({"reason": "image_baseline_unverified"})
 
+    if rules.new_only and report.get("comparison", {}).get("rendered_compose") == "unverified":
+        errors.append({"reason": "rendered_compose_baseline_unverified"})
+
     # 5. Gates.
     considered = [f for f in kept if not f["suppressed"]
                   and (rules.include_review or f["kind"] != "review")
