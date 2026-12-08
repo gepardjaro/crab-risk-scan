@@ -7,7 +7,7 @@ try:
     from sqlalchemy import select, update
 
     from crab_risk_scan.ownership import summarize
-    from crab_risk_scan.server import history
+    from crab_risk_scan.server import history, posture
     from crab_risk_scan.server.db import (Finding, FindingHistory, HistoryStream, Job, Scan, initialize,
                                           schema_version, utcnow)
     from test_server import ServerCase, fixture
@@ -319,7 +319,7 @@ class MigrationTests(HistoryCase):
             conn.exec_driver_sql("DROP INDEX uq_scans_upload")
             conn.exec_driver_sql("DROP INDEX ix_scans_stream_id")
             for table, columns in (("scans", ("scanned_at", "upload_id", "report_sha256", "scan_root", "repository",
-                                              "stream_id", "coverage")),
+                                              "stream_id", "coverage", "posture")),
                                    ("findings", ("ownership", "services", "owners", "framework", "image_digest"))):
                 for column in columns:
                     conn.exec_driver_sql(f"ALTER TABLE {table} DROP COLUMN {column}")
@@ -333,12 +333,15 @@ class MigrationTests(HistoryCase):
         second = self.send(report("r2", drop={"B323"}))["id"]
         self.downgrade()
         sessions = initialize(self.app.state.engine)
-        self.assertEqual(schema_version(sessions), 3)
-        self.assertEqual(schema_version(initialize(self.app.state.engine)), 3)
+        self.assertEqual(schema_version(sessions), 4)
+        self.assertEqual(schema_version(initialize(self.app.state.engine)), 4)
         with sessions() as db:
-            scans = db.execute(select(Scan.id, Scan.stream_id, Scan.scanned_at, Scan.created_at)).all()
+            scans = db.execute(select(Scan.id, Scan.stream_id, Scan.scanned_at, Scan.created_at, Scan.posture)).all()
             self.assertEqual(len(scans), 2)
-            self.assertTrue(all(s.stream_id is None and s.scanned_at == s.created_at for s in scans))
+            self.assertTrue(all(s.stream_id is None and s.scanned_at == s.created_at and s.posture is None
+                                for s in scans))
+            # Posture waits until history has prepared the coverage of pre-schema-3 scans.
+            self.assertEqual(posture.process_pending(db), 0)
             self.assertEqual(history.process_pending(db, budget=1), 1)
             self.assertTrue(history.has_pending(db, 1))
         listed = self.ok("GET", "/projects/demo/findings" + ALL)
@@ -351,6 +354,9 @@ class MigrationTests(HistoryCase):
             self.assertEqual(db.scalar(select(Finding.framework).where(Finding.scan_id == second,
                                                                        Finding.rule == "CKV_AWS_24")), "terraform")
             self.assertFalse(history.has_pending(db, 1))
+            self.assertEqual(posture.process_pending(db), 2)
+            self.assertEqual(db.execute(select(Scan.id, Scan.posture).order_by(Scan.id)).all(),
+                             [(first, True), (second, True)])
         self.assertEqual(self.ok("GET", f"/scans/{second}")["stream_id"], entry["stream"]["id"])
 
 

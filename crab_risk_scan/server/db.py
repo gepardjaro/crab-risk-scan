@@ -9,7 +9,7 @@ from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, sessionmaker
 from sqlalchemy.schema import CreateIndex
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 
 
 def utcnow():
@@ -123,6 +123,8 @@ class Scan(Base):
     repository: Mapped[str | None] = mapped_column(Text, nullable=True)
     stream_id: Mapped[int | None] = mapped_column(Integer, nullable=True, index=True)
     coverage: Mapped[dict | None] = mapped_column(JSON, nullable=True, deferred=True)
+    # Schema 4: whether the scan replaced the project's posture scan (see posture.py); NULL is undecided.
+    posture: Mapped[bool | None] = mapped_column(Boolean, nullable=True)
 
 
 class Finding(Base):
@@ -345,6 +347,9 @@ def initialize(engine):
         if info is not None and info.version < 3:
             migrate_v3(session.connection())
             info.version = 3
+        if info is not None and info.version < 4:
+            migrate_v4(session.connection())
+            info.version = 4
         session.commit()
     return factory
 
@@ -371,6 +376,15 @@ def migrate_v3(connection):
         if index.name in V3_INDEXES:
             connection.execute(CreateIndex(index, if_not_exists=True))
     connection.exec_driver_sql("UPDATE scans SET scanned_at = created_at WHERE scanned_at IS NULL")
+
+
+def migrate_v4(connection):
+    """Idempotent schema 3 -> 4 upgrade. Existing scans stay undecided (posture NULL) until decided
+    from their stored coverage; no report is read."""
+    present = {column["name"] for column in inspect(connection).get_columns("scans")}
+    if "posture" not in present:
+        kind = Base.metadata.tables["scans"].c.posture.type.compile(dialect=connection.dialect)
+        connection.exec_driver_sql(f"ALTER TABLE scans ADD COLUMN posture {kind}")
 
 
 def schema_version(factory):

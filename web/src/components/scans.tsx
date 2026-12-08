@@ -17,6 +17,16 @@ export function SeverityInline({ counts }: { counts: ScanSummary["counts"] | und
   );
 }
 
+/** Marks a row whose figures come from an older posture scan because the newest scan did not replace it. */
+export function NewerScan({ latest, posture }: { latest?: ScanSummary | null; posture?: ScanSummary | null }) {
+  if (!latest || !posture || latest.id === posture.id) return null;
+  return (
+    <div className="muted">
+      Newer <Link to={`/scans/${encodeURIComponent(String(latest.id))}`}>scan #{latest.id}</Link> not counted
+    </div>
+  );
+}
+
 export interface ScanTableProps {
   scans: ScanSummary[];
   showProject?: boolean;

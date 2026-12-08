@@ -1,8 +1,9 @@
-"""Background maintenance loop: lease expiry, sign-in failure pruning, scheduled scan enqueueing and
-finding history for pending scans."""
+"""Background maintenance loop: lease expiry, sign-in failure pruning, scheduled scan enqueueing,
+finding history for pending scans and posture decisions for undecided scans."""
 import logging
 import threading
 
+from . import posture
 from .history import process_pending
 from .service import enqueue_due, prune_login_failures, requeue_expired
 
@@ -35,6 +36,10 @@ class Scheduler:
             processed = process_pending(db)
             if processed:
                 log.info("finding history processed %d pending scans or stream replays", processed)
+        with self.sessions() as db:
+            decided = posture.process_pending(db)
+            if decided:
+                log.info("posture decided for %d scans", decided)
         return created
 
     def _run(self):
