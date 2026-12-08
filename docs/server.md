@@ -44,7 +44,7 @@ docker compose up -d --build api
 docker compose exec api crab-risk-scan admin set-password admin  # if CRAB_ADMIN_PASSWORD was unset
 docker compose exec api crab-risk-scan admin create-token compose-workers --scope worker --output-file /var/lib/crab/worker.token
 export CRAB_WORKER_TOKEN="$(docker compose exec -T api cat /var/lib/crab/worker.token)"
-docker compose up -d worker
+docker compose up -d --build worker
 ```
 
 The worker network is internal. For the default Compose project `crab`, build the worker and seed its cache from a connected host: `docker compose build worker`, then `docker run --rm --network bridge -v crab_crab-cache:/opt/crab/cache crab-risk-scan:local db update`. If you override the Compose project name, substitute its cache volume. Alternatively use `docker compose build --build-arg PREFETCH_DB=true worker` before creating a fresh cache volume; an existing volume masks the image's cache. Git jobs need a network that reaches the allow-listed Git host, `--allow-git` on the worker command and the host in `CRAB_GIT_HOSTS`. `CRAB_WORKERS` sets the number of worker replicas. The worker service sets `init: true` so that processes orphaned by a killed scan are reaped; give workers started another way an init too (`docker run --init`).
@@ -127,7 +127,7 @@ crab-risk-scan worker --server https://crab.example.com \
 
 The worker reads its token from the `CRAB_WORKER_TOKEN` environment variable, which keeps it out of process listings; `--token` exists but exposes the token on the command line.
 
-`--server` must use https unless it is a loopback address (`localhost`, `127.0.0.1`, `::1` or a `*.localhost` name) and must not contain credentials; otherwise the worker exits 2 at startup without contacting the server. `--allow-insecure-server` lifts the https rule for a trusted private network and prints a warning, but it does not bypass a network policy.
+`--server` must use https unless it is a loopback address (`localhost`, `127.0.0.1`, `::1` or a `*.localhost` name) and must not contain credentials; otherwise the worker exits 2 at startup without contacting the server. `--allow-insecure-server` lifts the https rule for a trusted private network and prints a warning, but it does not bypass a network policy. The rule looks only at `--server`: without a network policy the worker honours `HTTP_PROXY`, so a loopback URL can still reach the server through a plain-http proxy. Clear the proxy variables or set `NO_PROXY` for the server host, or use a network policy, which disables proxies.
 
 Under a [network policy](network.md), the server origin needs the `server` purpose and git sources need `git`. A refused server stops the worker at startup with exit 2, and a refused git source fails the job before name resolution. The worker passes its `--network-policy` files to each scan. The Compose worker reaches the API at `http://api:8080` on the internal `workers` network and passes `--allow-insecure-server` for it. A policy still refuses that URL: plain http is allowed only for numeric loopback addresses. Under a policy, give the worker an HTTPS endpoint.
 

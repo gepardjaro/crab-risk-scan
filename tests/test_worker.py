@@ -352,7 +352,7 @@ class WorkerUnitTests(unittest.TestCase):
                 self.assertIn("must use https", stderr)
                 self.assertIn("--allow-insecure-server", stderr)
                 self.assertNotIn("crab_synthetic_TOKEN", stderr)
-                self.assertNotIn(server.split("//", 1)[1].rstrip("/"), stderr)
+                self.assertNotIn(server.split("//", 1)[1].rstrip("/").lower(), stderr.lower())
                 request.assert_not_called()
 
     def test_cli_refuses_credentials_in_server_url(self):
