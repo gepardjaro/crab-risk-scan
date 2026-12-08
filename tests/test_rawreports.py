@@ -102,14 +102,32 @@ class ValidationTests(Folder):
         self.assertFalse(any(p.name in ("raw", "new") for p in self.base.rglob("*")))
 
     @unittest.skipUnless(POSIX, "uses a symlink alias")
-    def test_overlap_compares_file_identity(self):
-        # A spelling that names compare as different (as letter case does on a case-insensitive
-        # volume) is still refused when an ancestor is the same directory.
+    def test_overlap_follows_aliases(self):
         (self.base / "alias").symlink_to(self.target)
-        with mock.patch.object(rawreports, "_key", side_effect=lambda path: Path(os.path.abspath(path))), \
-                self.assertRaisesRegex(ValueError, "scanned directory"):
+        with self.assertRaisesRegex(ValueError, "scanned directory"):
             rawreports.validate(self.base / "alias" / "raw", self.target)
         self.assertEqual(rawreports.validate(self.raw, self.target), self.raw)
+
+    def test_names_not_created_yet_are_compared_by_folded_spelling(self):
+        # --output-dir is usually created after the raw folder: a spelling the volume may treat as the
+        # same name (case, NFC/NFD) is refused before either exists.
+        for keep, output in (("results", "Results"), ("re\u0301sultats", "r\u00e9sultats"),
+                             ("RESULTS", "results/upload"), ("results", "results")):
+            with self.subTest(keep=keep, output=output), self.assertRaisesRegex(ValueError, "--output-dir"):
+                rawreports.validate(self.base / keep, self.target, output_dir=self.base / output)
+        self.assertEqual(rawreports.validate(self.raw, self.target, output_dir=self.base / "results"), self.raw)
+        self.assertEqual(rawreports.validate(self.raw, self.target, output_dir=self.base / "raw-other"), self.raw)
+
+    def test_existing_folders_are_compared_by_identity_not_spelling(self):
+        # Two folders whose names differ only in case are distinct on a case-sensitive volume.
+        (self.base / "Project").mkdir()
+        (self.base / "project").mkdir(exist_ok=True)
+        if os.path.samefile(self.base / "Project", self.base / "project"):
+            self.skipTest("case-insensitive volume")
+        self.assertEqual(rawreports.validate(self.base / "project" / "raw", self.base / "Project"),
+                         self.base / "project" / "raw")
+        with self.assertRaisesRegex(ValueError, "scanned directory"):
+            rawreports.validate(self.base / "Project" / "raw", self.base / "Project")
 
     def test_unsearchable_parent_is_a_usage_error(self):
         with mock.patch.object(os.path, "isdir", return_value=False), \

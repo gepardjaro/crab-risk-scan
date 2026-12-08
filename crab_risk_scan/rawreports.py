@@ -8,7 +8,7 @@ import errno
 import json
 import os
 import stat
-import sys
+import unicodedata
 from pathlib import Path
 
 from .evidence import token
@@ -21,29 +21,44 @@ _READ = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0
 _WRITE = (os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0))
 
 
-def _key(path):
-    """A comparable spelling: resolved, without a Windows \\?\ prefix, case-folded where names fold."""
-    text = os.path.realpath(path)
-    if text.startswith("\\\\?\\"):
-        text = text[4:]
-    text = os.path.normcase(text)
-    return Path(text.casefold() if sys.platform == "darwin" else text)
+def _name(part):
+    """Fold spellings that a file system can treat as one name: letter case, Unicode normalisation and, on
+    Windows, trailing dots and spaces. Used only for names that do not exist yet, so it can only over-refuse."""
+    part = unicodedata.normalize("NFC", part).casefold()
+    return part.rstrip(" .") if os.name == "nt" else part
+
+
+def _anchor(path):
+    """The nearest existing ancestor-or-self of `path` and the names below it that do not exist yet."""
+    current = Path(os.path.realpath(path))
+    missing = []
+    while not os.path.exists(current):
+        if current.parent == current:
+            return None, missing
+        missing.insert(0, current.name)
+        current = current.parent
+    return current, missing
 
 
 def _overlaps(path, base):
-    """True when the new folder `path` would sit in `base` or contain it.
+    """True when the new folder `path` would be `base`, sit inside it or contain it.
 
-    An existing `base` is compared by file identity with each existing ancestor of `path`, which also
-    holds on case-insensitive volumes; names are compared as well, for a `base` not created yet."""
-    with contextlib.suppress(OSError):
-        if os.path.isdir(base):
-            identity = os.stat(base)
-            for ancestor in path.parents:
-                with contextlib.suppress(OSError):
-                    if os.path.samestat(os.stat(ancestor), identity):
-                        return True
-    new, other = _key(path), _key(base)
-    return new.is_relative_to(other) or other.is_relative_to(new)
+    Existing directories are compared by file identity, which holds on case-insensitive volumes and
+    across aliases; only names that do not exist yet are compared by spelling."""
+    try:
+        anchor, missing = _anchor(base)
+        if anchor is None:
+            return False
+        identity = os.stat(anchor)
+        parent = Path(os.path.realpath(path.parent))
+        for depth, ancestor in enumerate((parent, *parent.parents)):
+            with contextlib.suppress(OSError):
+                if os.path.samestat(os.stat(ancestor), identity):
+                    # `base` exists and contains `path`, or both start with the same new name in `parent`.
+                    return not missing or (depth == 0 and _name(missing[0]) == _name(path.name))
+        return False
+    except OSError:
+        return True  # Undecidable: refuse rather than risk writing into an uploaded or scanned folder.
 
 
 def validate(path, directory, *, output_dir=None, cache_dir=None, engines="auto"):
