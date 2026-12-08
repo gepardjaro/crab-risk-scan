@@ -581,6 +581,23 @@ class FindingTests(ServerCase):
         self.assertEqual([row["fingerprint"] for row in rows], [secret["fingerprint"]])
         self.assertFalse(rows[0]["suppressed"])
 
+    def test_findings_report_exception_eligibility(self):
+        items = {f["rule"]: f for f in self.findings()["items"]}
+        self.assertIs(items["aws-access-token"]["exception_eligible"], True)
+        self.assertIs(items["G204"]["exception_eligible"], True)
+        base_id = self.upload()["id"]
+        report = fixture()
+        secret = next(f for f in report["findings"] if f["category"] == "secrets")
+        secret.pop("credential_identity")
+        secret["fingerprint"] = "c" * 64
+        head = self.upload(report=report)["id"]
+        rows = self.ok("GET", f"/scans/{head}/findings?category=secrets")["items"]
+        self.assertEqual([(r["fingerprint"], r["exception_eligible"]) for r in rows], [("c" * 64, False)])
+        result = self.ok("GET", f"/scans/{head}/compare?base={base_id}")
+        self.assertEqual([(f["fingerprint"], f["exception_eligible"]) for f in result["new"]], [("c" * 64, False)])
+        result = self.ok("GET", f"/scans/{base_id}/compare?base={head}")
+        self.assertEqual([(f["fingerprint"], f["exception_eligible"]) for f in result["unverified"]], [("c" * 64, False)])
+
     def test_exceptions_round_trip_and_export(self):
         secret = fingerprint("aws-access-token")
         body = {"status": "accepted", "reason": "Rotated", "expires": "2999-01-01", "ticket": "SEC-1"}

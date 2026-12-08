@@ -70,6 +70,7 @@ For PostgreSQL, set `POSTGRES_PASSWORD` and `CRAB_DATABASE_URL=postgresql+psycop
 | Failed sign-ins per client address per lockout window | | `CRAB_LOGIN_MAX_FAILURES_PER_CLIENT` (0 disables) | 100 |
 | Concurrent password hash computations | | `CRAB_PASSWORD_HASH_CONCURRENCY` | 4 |
 | OpenAPI document and Swagger UI | | `CRAB_API_DOCS=1` | disabled |
+| Credential identity key | | `CRAB_CREDENTIAL_KEY` (64 hex characters), in the worker and scan environment only. The API server never reads it. See [Workers](#workers). | unset: credential findings cannot be excepted or matched across scans |
 
 Uploads accept up to 32 MiB per report and per SBOM. Larger documents receive 413.
 
@@ -139,6 +140,8 @@ With `--engine-manifest` (default `CRAB_ENGINE_MANIFEST`), the worker refuses to
 
 The worker never passes `--keep-raw`. Exit 0, 1 or 2 with a report completes the job and stores a scan. Other outcomes fail the job with a log tail of at most 64 KiB.
 
+Set `CRAB_CREDENTIAL_KEY` on every worker. Credential findings (all `secrets` findings and Bandit B105, B106 and B107) can be excepted and matched across scans only when the scan that produced them had a valid key; see [Triage and reports](#triage-and-reports). The scan subprocess inherits the worker's environment and computes the credential identity itself. External engines run with an isolated environment that does not include the key. Any worker can claim any project's job, so all workers of a deployment must share one key, and they apply it to every project they serve. CI runners that upload to the same project need the same key, or their fingerprints differ from the workers'. A missing or mismatched key on one scan can make the credential findings of earlier keyed scans look fixed in comparisons and resolved in finding history. Separate keys per project need separate deployments. Rotating the key changes every credential fingerprint, so existing credential exceptions stop matching and need a new review, and the first scan with the new key can list earlier credential findings as fixed and the same credentials as new. Generate a key with `python -c "import secrets; print(secrets.token_hex(32))"` and store it like the worker token. The Compose worker reads `CRAB_CREDENTIAL_KEY` from `.env`.
+
 | Mechanism | Behaviour |
 |---|---|
 | Claim | A conditional update on the job status hands each queued job to exactly one worker |
@@ -162,6 +165,8 @@ curl -H "Authorization: Bearer $CRAB_TOKEN" -o crab-exceptions.json \
     https://crab.example.com/api/v1/projects/demo/exceptions/export
 crab-risk-scan gate report.json --exceptions crab-exceptions.json
 ```
+
+A credential finding without a credential identity (`credential_identity` is absent from the report finding) stays open: no project or embedded exception suppresses it, scan comparisons list it as new, and finding history never marks it resolved. This happens when the scan had no valid `CRAB_CREDENTIAL_KEY`, when the finding has no line range (for example a Checkov file-level secret) or when its source lines could not be read. A rescan with the key helps only in the first case. The finding's earlier occurrence is listed as unverified if that scan also lacked an identity. If the earlier scan had one, for example before a worker lost its key, and both scans have comparable coverage, the earlier occurrence is listed as fixed and history marks it resolved, although the credential is still present. See [coverage](coverage.md) and [upgrading stored scans and exceptions](roadmap.md#upgrading-stored-scans-and-exceptions).
 
 ## Finding history and ownership
 

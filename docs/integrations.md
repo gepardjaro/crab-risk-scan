@@ -216,6 +216,8 @@ Paths in imported reports are checked without touching the file system. An absol
 
 A malformed or out-of-scope report produces an `invalid_report[.DETAIL]` error for that input and keeps results from the others. The import's `reason` is the same; see [reason identifiers](#reason-identifiers).
 
+Imported findings are fingerprinted by the importing scan, like engine findings. When you import Gitleaks or other reports with credential findings, set `CRAB_CREDENTIAL_KEY` in the importing environment, or those findings get no credential identity and no exception suppresses them. See [policy, exceptions and gates](#policy-exceptions-and-gates).
+
 To try a saved Opengrep 2.0.0 trace without installing the engine, import the captured two-file Python fixture:
 
 ```sh
@@ -246,6 +248,8 @@ If a supplied trace is malformed, refers outside the checkout, or lacks a source
 | `--exceptions` | [exceptions-v2](../crab_risk_scan/schemas/exceptions-v2.schema.json) | Per-fingerprint `accepted`, `false_positive` or `not_affected` status with reviewer, reason, optional expiry and ticket |
 | `--epss`, `--kev` | Offline EPSS CSV (optionally gzip) and CISA KEV JSON | Enrichment that drives the `epss` and `kev` gates |
 | `--new-since` | A previous schema-3 report of the same repository URL and target | Marks new, unchanged, fixed and unverified findings. A baseline without the scan's repository URL or target leaves every finding new ([trusted baselines](ci.md#trusted-baselines)) |
+
+Credential findings (all `secrets` findings and Bandit B105, B106 and B107) match `--exceptions` and `--new-since` entries only when the scan, and for `--new-since` also the baseline scan, had a valid `CRAB_CREDENTIAL_KEY` (64 hex characters), the same key, and could read the exact flagged lines. Otherwise they stay open and count as new. If the baseline had a key and the scan has none or a different one, the baseline's credential findings are listed as fixed when both scans ran the producing engine with comparable coverage, although the credentials are still present. `gate` uses the identities already in the saved report. See [coverage](coverage.md).
 
 `--fail-on LEVEL|none` overrides only the severity threshold, not the independent gates. By default every unsuppressed finding (including `kind: review`) fails. Set `include_review` to `false` to keep review findings visible but exclude them from gates. `crab-risk-scan gate REPORT.json [--policy ...]` re-evaluates a saved report. Exit status is 2 when the report has errors, 1 when the policy fails and 0 otherwise.
 

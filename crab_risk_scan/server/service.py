@@ -463,6 +463,7 @@ def finding_item(finding, row, day):
     item = overlay_finding(finding, row, day)
     item["status"] = "suppressed" if item["suppressed"] else "open"
     item["exception"] = item.get("exception")
+    item["exception_eligible"] = exception_eligible(finding)
     return item
 
 

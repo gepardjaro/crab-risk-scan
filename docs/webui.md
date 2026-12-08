@@ -35,6 +35,8 @@ The finding drawer has a History section loaded from `GET /api/v1/projects/{key}
 
 A finding with a tracking identity is never resolved automatically, and the block says so. When the server has no history for the fingerprint, the section shows "No history yet". The review decision stays in the Current exception section.
 
+When the API returns `exception_eligible: false` for a credential finding without a credential identity, the drawer shows an "Exceptions do not apply" notice instead of the triage form. The notice explains that exceptions cannot suppress the finding and comparisons cannot match it, and links to the project's Exceptions page, where stored exceptions are listed.
+
 ## Roles
 
 | Role | What the WebUI shows |
@@ -73,7 +75,7 @@ On first start, set `CRAB_ADMIN_USERNAME` and `CRAB_ADMIN_PASSWORD` to create th
 |---|---|
 | `npm run dev` | Vite dev server with hot reload and the `/api` proxy. |
 | `npm run typecheck` | `tsc --noEmit` in strict mode. |
-| `npm test` | Vitest with jsdom and Testing Library. Covers API client auth and errors, findings filter state including the ownership filters, the finding detail ownership rows and history, the triage payload, the severity summary, link and text safety, and role-gated controls. |
+| `npm test` | Vitest with jsdom and Testing Library. Covers API client auth and errors, findings filter state including the ownership filters, the finding detail ownership rows, history and exception eligibility notice, the triage payload, the severity summary, link and text safety, and role-gated controls. |
 | `npm run build` | Type check, then a production build into `crab_risk_scan/server/static/`. |
 
 ## Build output and packaging

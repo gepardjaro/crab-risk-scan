@@ -239,6 +239,8 @@ export interface Finding {
   suppressed: boolean;
   status?: "open" | "suppressed";
   exception?: FindingException | null;
+  /** False for a credential finding without a credential identity; absent from older servers. */
+  exception_eligible?: boolean;
   ownership?: FindingOwnership;
 }
 

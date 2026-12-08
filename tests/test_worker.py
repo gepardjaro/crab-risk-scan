@@ -328,6 +328,13 @@ class WorkerUnitTests(unittest.TestCase):
         args.token, args.server = "crab_x", "ftp://example.com"
         self.assertEqual(worker_module.run(args), 2)
 
+    def test_help_names_credential_key(self):
+        result = subprocess.run([sys.executable, "-m", "crab_risk_scan", "worker", "--help"], cwd=ROOT,
+                                capture_output=True, text=True, timeout=60)
+        self.assertEqual(result.returncode, 0)
+        self.assertIn("CRAB_CREDENTIAL_KEY", result.stdout)
+        self.assertIn("64 hex characters", " ".join(result.stdout.split()))
+
 
 def free_port():
     with socket.socket() as sock:

@@ -7,6 +7,11 @@
 #
 #   docker compose exec api crab-risk-scan admin create-token compose-workers --scope worker --output-file /var/lib/crab/worker.token
 #
+# Exceptions and baseline matching for secrets findings need CRAB_CREDENTIAL_KEY (64 hex characters)
+# on the workers. Generate one, put it in .env and keep it: rotating it requires new reviews.
+#
+#   python -c "import secrets; print(secrets.token_hex(32))"
+#
 # See docs/server.md for configuration, backups and security notes.
 
 name: crab
@@ -59,6 +64,8 @@ services:
     command: ["worker", "--server", "http://api:8080", "--scan-root", "/scan"]
     environment:
       CRAB_WORKER_TOKEN: ${CRAB_WORKER_TOKEN:-}
+      # Key for credential finding identities. Empty: secrets findings cannot be excepted or matched across scans.
+      CRAB_CREDENTIAL_KEY: ${CRAB_CREDENTIAL_KEY:-}
       # Workers allow the same git hosts by default (worker --git-host).
       CRAB_GIT_HOSTS: ${CRAB_GIT_HOSTS:-}
     volumes:
