@@ -1,3 +1,4 @@
+import importlib.util
 import json
 import shutil
 import subprocess
@@ -77,8 +78,11 @@ class ScanTests(unittest.TestCase):
     def test_invalid_template_is_incomplete_and_redacted(self):
         (self.root / "page.j2").write_text("{% private_canary")
         report = self.run_scan(2)
-        self.assertEqual(report["errors"], [{"path": "page.j2", "reason": "ValueError"}])
+        self.assertEqual(report["errors"], [{"path": "page.j2", "reason": "ValueError.unsupported_template_syntax"}])
+        self.assertEqual(report["parser_coverage"]["jinja"]["reasons"], ["ValueError.unsupported_template_syntax"])
         self.assertNotIn("private_canary", json.dumps(report))
+        (self.root / "page.j2").write_text("{{ private_canary }}\x00")
+        self.assertEqual(self.run_scan(2)["errors"], [{"path": "page.j2", "reason": "ValueError.invalid_template_input"}])
 
     def test_clean(self):
         (self.root / "safe.py").write_text('# ssl._create_unverified_context()\nssl.create_default_context()')
@@ -98,6 +102,7 @@ class ScanTests(unittest.TestCase):
         (self.root / "Dockerfile").write_text("FROM base\nUSER root:root")
         report = self.run_scan(2)
         self.assertEqual(len(report["findings"]), 1)
+        # A ValueError subclass never takes a detail from the literal table.
         self.assertEqual(report["errors"], [{"path": "bad.py", "reason": "UnicodeDecodeError"}])
 
     def run_without_parsers(self, status, *extra, modules=("sqlfluff", "tree_sitter", "jinja2")):
@@ -177,6 +182,45 @@ class ScanTests(unittest.TestCase):
         (self.root / "a.sql").write_text("SELECT 1;\n")
         head = self.run_without_parsers(0, "--engines", "none", *repo, "--new-since", str(base_path))
         self.assertFalse(head["comparison"]["fixed"])
+
+    @unittest.skipUnless(importlib.util.find_spec("sqlfluff"), "requires the pinch extra")
+    def test_partly_parsed_sql_blocks_fixed_comparison(self):
+        # SQLFluff absorbs the GRANT after the PRAGMA: its absence is not evidence of a fix.
+        repo = ("--repository", "https://example.invalid/repo")
+        (self.root / "perm.sql").write_text("GRANT SELECT ON TABLE a TO PUBLIC;\n")
+        base = self.run_scan(1, *repo)
+        outside = tempfile.TemporaryDirectory()
+        self.addCleanup(outside.cleanup)
+        base_path = Path(outside.name) / "base.json"
+        base_path.write_text(json.dumps(base))
+        (self.root / "perm.sql").write_text("PRAGMA foo = 1;\nGRANT SELECT ON TABLE a TO PUBLIC;\n")
+        head = self.run_scan(0, *repo, "--new-since", str(base_path))
+        self.assertEqual(head["parser_coverage"]["sql"]["status"], "partial")
+        self.assertFalse(head["comparison"]["fixed"])
+
+    @unittest.skipUnless(importlib.util.find_spec("sqlfluff"), "requires the pinch extra")
+    def test_sql_in_another_dialect_is_partial_coverage(self):
+        from crab_risk_scan import pipeline
+        from crab_risk_scan.pinch import postgres
+        # SQLite PRAGMA, a MySQL backtick and a control character; the recovered GRANT is still checked.
+        (self.root / "lite.sql").write_text("CREATE TABLE a (id int);\nPRAGMA journal_mode = WAL;\n")
+        (self.root / "my.sql").write_text("SELECT `private_canary` FROM t;\nGRANT SELECT ON TABLE a TO PUBLIC;\n")
+        (self.root / "lex.sql").write_text("SELECT 1;\nSELECT \x01 FROM t;\n")
+        (self.root / "ok.sql").write_text("SELECT 1;\n")
+        self.assertEqual(postgres("SELECT 1;\n"), ([], None))
+        local = pipeline.scan(self.root)
+        self.assertEqual(local["errors"], [])
+        self.assertEqual(local["parser_coverage"]["sql"], {
+            "status": "partial", "targets": 4, "findings": 1,
+            "reasons": ["ValueError.sql_lexer_error", "ValueError.sql_parser_error"]})
+        self.assertEqual([(f["path"], f["rule"], f["line"]) for f in local["findings"]], [("my.sql", "CRAB-SQL-001", 2)])
+        strict = pipeline.scan(self.root, strict=True)
+        self.assertEqual(strict["errors"], [{"path": "lex.sql", "reason": "ValueError.sql_lexer_error.line-2"},
+                                            {"path": "lite.sql", "reason": "ValueError.sql_parser_error.line-2"},
+                                            {"path": "my.sql", "reason": "ValueError.sql_parser_error.line-1"}])
+        self.assertNotIn("private_canary", json.dumps(strict))
+        # Not an error by default: a SQLite-only repository can reach exit 1 (here, the GRANT finding).
+        self.run_scan(1)
 
     def test_missing_compose_parser_skips_coverage(self):
         # A default install has no `compose` extra: Compose files are skipped, not one error each.
@@ -304,7 +348,36 @@ class ScanTests(unittest.TestCase):
         (self.root / "large.py").write_bytes(b" " * (1024 * 1024 + 1))
         (self.root / "broken.py").write_text("if (")
         report = self.run_scan(2)
-        self.assertEqual([e["reason"] for e in report["errors"]], ["SyntaxError", "size_limit"])
+        self.assertEqual([e["reason"] for e in report["errors"]], ["SyntaxError.line-1", "size_limit"])
+
+    def test_parser_error_reasons_never_carry_source_text(self):
+        import re
+
+        from crab_risk_scan.pipeline import parser_error
+
+        (self.root / "broken.py").write_text("x = 1\n\nif private_canary(:\n")
+        report = self.run_scan(2)
+        self.assertEqual(report["errors"], [{"path": "broken.py", "reason": "SyntaxError.line-3"}])
+        self.assertNotIn("private_canary", json.dumps(report))
+        syntax = SyntaxError("private_canary", ("private_canary.py", 4, 1, "private_canary", 4, 2))
+        bad_lines = [SyntaxError("private_canary", ("f", line, 1, "t")) for line in (0, -1, True, "7", None)]
+        missing = ModuleNotFoundError("private_canary", name="sqlfluff.core")
+        cases = {syntax: "SyntaxError.line-4", **dict.fromkeys(bad_lines, "SyntaxError"),
+                 ValueError("SQL parser error"): "ValueError",  # SQL reports partial coverage, not raises.
+                 ValueError("Mojo syntax unsupported"): "ValueError.mojo_syntax_unsupported",
+                 ImportError("Mojo grammar required"): "ImportError.mojo_grammar_required",
+                 missing: "ModuleNotFoundError.missing_optional_parser",
+                 ImportError("private_canary", name="jinja2"): "ImportError.missing_optional_parser",
+                 ImportError("private_canary", name="yaml"): "ImportError",
+                 ModuleNotFoundError("private_canary", name="private_canary"): "ModuleNotFoundError",
+                 ImportError("SQL parser error"): "ImportError",
+                 json.JSONDecodeError("SQL parser error", "private_canary", 0): "JSONDecodeError",
+                 ValueError("SQL parser error", "private_canary"): "ValueError",
+                 ValueError(["private_canary"]): "ValueError", ValueError("private_canary"): "ValueError",
+                 RecursionError("private_canary"): "RecursionError"}
+        for exc, reason in cases.items():
+            self.assertEqual(parser_error(exc), reason)
+            self.assertRegex(reason, re.compile(r"^[\w@.+:/~^!-]{1,256}$", re.ASCII))
 
     def test_target_name_only(self):
         report = self.run_scan(0)

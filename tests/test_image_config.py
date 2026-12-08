@@ -1,12 +1,16 @@
+import gzip
 import hashlib
 import io
 import json
+import os
 import tarfile
 import tempfile
 import unittest
+from contextlib import contextmanager
 from pathlib import Path
 from unittest.mock import patch
 
+from crab_risk_scan import image_config
 from crab_risk_scan.image_config import inspect_image, prepare_image
 
 
@@ -25,14 +29,16 @@ def _blob(files, kind, raw):
     return {"mediaType": "application/vnd.oci.image." + kind, "digest": digest, "size": len(raw)}
 
 
-def _layout(user=None, os_name="linux", *, config_fields=None, manifest_edit=None, index_edit=None):
+def _layout(user=None, os_name="linux", *, layer=bytes(1024), compress=False, config_fields=None, manifest_edit=None,
+            index_edit=None):
+    """`layer` is the decoded layer tar (default: empty); `compress` stores it gzip-compressed."""
     files = {"oci-layout": _bytes({"imageLayoutVersion": "1.0.0"})}
-    layer = _blob(files, "layer.v1.tar", bytes(1024))  # Empty tar layer
-    config = {"os": os_name, "architecture": "amd64", "rootfs": {"type": "layers", "diff_ids": [layer["digest"]]}}
+    stored = _blob(files, "layer.v1.tar" + "+gzip" * compress, gzip.compress(layer, mtime=0) if compress else layer)
+    config = {"os": os_name, "architecture": "amd64", "rootfs": {"type": "layers", "diff_ids": [_digest(layer)]}}
     if user is not None:
         config["config"] = {"User": user}
     config.update(config_fields or {})
-    manifest = {"schemaVersion": 2, "config": _blob(files, "config.v1+json", _bytes(config)), "layers": [layer]}
+    manifest = {"schemaVersion": 2, "config": _blob(files, "config.v1+json", _bytes(config)), "layers": [stored]}
     if manifest_edit:
         manifest_edit(manifest)
     ref = _blob(files, "manifest.v1+json", _bytes(manifest))
@@ -265,7 +271,167 @@ class ArchiveTests(unittest.TestCase):
             reader.remaining = 100
             name = next(name for name in reader.members if name.startswith("blobs/"))
             with self.assertRaises(_Limit):
-                _layer(reader, (name, None), _digest(bytes(1024)), None, None)
+                _layer(reader, (name, None, reader.members[name][1]), _digest(bytes(1024)), None, None)
+
+
+def _entry(name, kind=tarfile.REGTYPE, link="", raw=b""):
+    info = tarfile.TarInfo(name)
+    info.type, info.linkname, info.size = kind, link, len(raw)
+    return info, raw
+
+
+def _layer_tar(*entries, fmt=tarfile.PAX_FORMAT):
+    buffer = io.BytesIO()
+    with tarfile.open(fileobj=buffer, mode="w", format=fmt) as archive:
+        for info, raw in entries:
+            archive.addfile(info, io.BytesIO(raw) if raw else None)
+    return buffer.getvalue()
+
+
+class LayerExportTests(unittest.TestCase):
+    """Layers are copied within their validated size and their members are checked before engines see them."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.base = Path(tmp.name)
+        self.path = self.base / "input.tar"
+
+    def directory(self, files):
+        root = self.base / "oci"
+        for name, raw in files.items():
+            dest = root / name
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_bytes(raw)
+        return root
+
+    def test_unsafe_layer_members_are_rejected(self):
+        long = "d/" * 60
+        cases = {
+            "parent": [_entry("../PRIVATE_CANARY", raw=b"x")],
+            "empty component": [_entry("a//b", raw=b"x")],
+            "below symlink": [_entry("etc", tarfile.SYMTYPE, "/etc"), _entry("etc/passwd", raw=b"x")],
+            "below file": [_entry("a", raw=b"x"), _entry("a/b", raw=b"x")],
+            "replaced file": [_entry("a", raw=b"x"), _entry("a", raw=b"y")],
+            "file over directory": [_entry("a", tarfile.DIRTYPE), _entry("a", raw=b"x")],
+            "dangling hard link": [_entry("a", tarfile.LNKTYPE, "missing")],
+            "hard link out": [_entry("a", raw=b"x"), _entry("b", tarfile.LNKTYPE, "../a")],
+            "PAX parent": [_entry("x/../\u00e9", raw=b"x")],
+            "GNU long parent": [_entry(long + "../x", raw=b"x")],
+        }
+        for label, entries in cases.items():
+            layer = _layer_tar(*entries, fmt=tarfile.GNU_FORMAT if label.startswith("GNU") else tarfile.PAX_FORMAT)
+            for compress in (False, True):
+                with self.subTest(label, compress=compress):
+                    files, _ = _layout("1000", layer=layer, compress=compress)
+                    _tar(self.path, files.items())
+                    self.assertEqual(prepare_image(self.path), (None, "image_archive_invalid"))
+        trailing = _layer_tar(_entry("a", raw=b"x")) + b"PRIVATE_CANARY"
+        unknown = _layer_tar(_entry("volume", b"V"), fmt=tarfile.GNU_FORMAT)
+        for layer, reason in ((trailing, "image_archive_invalid"), (unknown, "image_archive_unsupported")):
+            with self.subTest(reason=reason):
+                files, _ = _layout("1000", layer=layer)
+                _tar(self.path, files.items())
+                self.assertEqual(prepare_image(self.path), (None, reason))
+
+    def test_ordinary_layer_members_are_exported(self):
+        device = _entry("dev/null", tarfile.CHRTYPE)
+        device[0].devmajor, device[0].devminor = 1, 3
+        long = "usr/share/" + "long-directory-name/" * 8 + "\u00e9.txt"
+        layer = _layer_tar(_entry("./", tarfile.DIRTYPE), _entry("etc", tarfile.DIRTYPE),
+                           _entry("etc/os-release", raw=b"ID=synthetic\n"), _entry("etc", tarfile.DIRTYPE),
+                           _entry("etc/alt", tarfile.SYMTYPE, "/usr/bin/../../PRIVATE_CANARY"),
+                           _entry("etc/copy", tarfile.LNKTYPE, "etc/os-release"), _entry("dev", tarfile.DIRTYPE),
+                           device, _entry("run/pipe", tarfile.FIFOTYPE), _entry("etc/.wh.old"), _entry(long, raw=b"x"))
+        for compress in (False, True):
+            with self.subTest(compress=compress):
+                files, digest = _layout("1000", layer=layer, compress=compress)
+                _tar(self.path, files.items())
+                output = self.base / f"verified-{compress}.tar"
+                image, error = prepare_image(self.path, output=output)
+                self.assertEqual((error, image.digest), (None, digest))
+                with tarfile.open(output) as exported:
+                    member = next(m for m in exported.getmembers() if m.name.endswith("/layer.tar"))
+                    self.assertEqual(exported.extractfile(member).read(), layer)
+
+    def test_directory_blob_growing_after_validation_is_not_copied(self):
+        files, digest = _layout("1000")
+        layer = json.loads(files["blobs/sha256/" + digest[7:]])["layers"][0]
+        root = self.directory(files)
+        name = "blobs/sha256/" + layer["digest"][7:]
+        original = image_config._directory_member
+        written = []
+        real_temporary = tempfile.TemporaryFile
+
+        class Counting:
+            def __init__(self, *args, **kwargs):
+                self.file, self.size = real_temporary(*args, **kwargs), 0
+                written.append(self)
+
+            def write(self, data):
+                self.size += len(data)
+                return self.file.write(data)
+
+            def __getattr__(self, attribute):
+                return getattr(self.file, attribute)
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                self.file.close()
+
+        for when in ("before reopening", "while copying"):
+            opened = []
+
+            @contextmanager
+            def growing(path, member):
+                # The first open is descriptor validation; the export opens the blob again.
+                export = member == name and opened.count(member) == 1
+                opened.append(member)
+                if export and when == "before reopening":
+                    with (root / name).open("ab") as stream:
+                        stream.write(bytes(4 * 1024 * 1024))
+                with original(path, member) as entry:
+                    if export and when == "while copying":
+                        with (root / name).open("ab") as stream:
+                            stream.write(bytes(4 * 1024 * 1024))
+                    yield entry
+
+            with self.subTest(when), patch.object(image_config, "_directory_member", growing), \
+                    patch.object(image_config.tempfile, "TemporaryFile", Counting):
+                written.clear()
+                (root / name).write_bytes(files[name])
+                self.assertEqual(prepare_image(root, output=self.base / (when.replace(" ", "-") + ".tar")),
+                                 (None, "image_archive_invalid"))
+                self.assertEqual(opened.count(name), 2)
+                self.assertLessEqual(max((f.size for f in written), default=0), layer["size"])
+
+    def test_inputs_replaced_after_inspection_are_rejected(self):
+        real_open = os.open
+
+        def swap_on_open(target, replacement):
+            def opener(path, flags, *args, **kwargs):
+                if os.fspath(path) == os.fspath(target) and replacement.exists():
+                    os.replace(replacement, target)
+                return real_open(path, flags, *args, **kwargs)
+            return opener
+
+        inspected, other = self.base / "inspected.tar", self.base / "other.tar"
+        write_image_archive(inspected, "1000")
+        write_image_archive(other, "0")
+        with self.subTest("archive file"), patch.object(image_config.os, "open", swap_on_open(inspected, other)):
+            self.assertEqual(prepare_image(inspected), (None, "image_archive_invalid"))
+        # In a layout directory (the Windows path, without dir_fd), swap index.json for one naming another image.
+        files, _ = _layout("1000")
+        root_files, _ = _layout("0")
+        files.update({name: raw for name, raw in root_files.items() if name.startswith("blobs/")})
+        replacement = self.base / "index.json"
+        replacement.write_bytes(root_files["index.json"])
+        root = self.directory(files)
+        with self.subTest("layout index"), \
+                patch.object(image_config.os, "open", swap_on_open(root / "index.json", replacement)):
+            self.assertEqual(prepare_image(root), (None, "image_archive_invalid"))
 
 
 if __name__ == "__main__":

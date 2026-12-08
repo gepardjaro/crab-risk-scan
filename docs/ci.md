@@ -92,7 +92,7 @@ A baseline applies only to the same repository and target. CRAB compares the rep
 
 ## Standalone and connected modes
 
-Standalone mode is the default. The scan runs offline and nothing leaves the job except the artifacts the CI system stores.
+Standalone mode is the default. The scan opens no connection of its own and engines run with their offline flags. Everything the job publishes goes through the CI system: the SARIF upload, artifacts, the job summary and annotations. Each template lists these channels and the switches that disable them in the [network policy guide](network.md#ci-templates). A [network policy](network.md) restricts or refuses CRAB's own connections.
 
 Connected mode sends `POST /api/v1/projects/{key}/scans` to the server with the report, the SBOM when generated, `source: runner` and the platform and run URL. See the [API reference](api.md).
 
@@ -100,10 +100,11 @@ Connected mode sends `POST /api/v1/projects/{key}/scans` to the server with the 
 |---|---|
 | Token | `--token` or `CRAB_TOKEN`, sent only as `Authorization: Bearer`. Never printed or recorded. |
 | Redirects | Not followed, so the token cannot be forwarded to another location |
-| Plain HTTP | Allowed. A warning is printed unless the host is a loopback address. |
+| Plain HTTP | Refused unless the host is a loopback address, because the token would cross the network unencrypted. Under a network policy, only numeric loopback addresses listed in the policy. |
+| Network policy | Checked before connecting. A refused upload has `reason: network_policy` and is handled like any failed upload. |
 | Size | The report and SBOM are limited to 32 MiB each, matching the server |
 | Failure | A warning on stderr and in the platform's warning channel. `--require-upload` turns it into exit 2. |
-| Record | `crab-run.json` `upload`: `status`, `http_status`, `scan_id`, `url`, `reason` and the server's `detail` |
+| Record | `crab-run.json` `upload`: `status`, `http_status`, `scan_id`, `url`, `reason` and the server's `detail`, with the token replaced by `[redacted]` |
 
 Create a project token with the `scan:upload` scope in the WebUI project settings and store it as a CI secret.
 
@@ -190,6 +191,72 @@ The first offline candidate is **0.3.0**. The [release decision and findings led
 3. Record the reviewed full SHA, passing run/attempt URLs, evidence files, and any explicitly accepted residual finding with its owner and rationale. Create `v0.3.0` only on the approved commit on `main`. In the tag run the suite and the distribution build start at once. After the build and the tag checks, `stage` requests the `release` environment and pushes each multi-architecture index once, by digest and without tags; the native amd64 and arm64 deployment jobs then qualify those staged indexes. `pypi` and the promotion job `images` wait for the build, the suite, that qualification, the `public` check and their environment approvals. Approve only that SHA and run. Do not use a fork tag, a PyPI API token or a manual registry upload as a substitute.
 4. After `stage` creates `ghcr.io/jarhu/crab-risk-scan` and `ghcr.io/jarhu/crab-risk-scan-server`, make both packages public. The `public` job resolves both staged indexes without credentials; if it fails, change the visibility and re-run the failed jobs. After publication the tag run fetches the wheel and sdist from PyPI, compares their SHA-256s with the built files and installs the downloaded wheel in a fresh offline environment. On both architectures it pulls the scanner and server using the **index digests returned by the pushes** and repeats the network-isolated scan and the SQLite/PostgreSQL deployment checks without rebuilding. Each platform image carries the databases fetched during its own build: record `database-sha256.json` for both architectures. Download `built-dist-evidence`, `offline-deployment-*`, both `image-ref-*` files and `published-evidence-*` and archive them with the release decision, because Actions artifacts expire. A partial upload or failed post-publication check is **not** a qualified release: retain the evidence and do not move the tag or replace published bytes. Before retrying, the workflow verifies the hashes of all existing PyPI files. Container tag promotion waits for verification of the complete public distribution. Re-run the failed jobs of the same run, never a new build: `pypi` uploads only the files PyPI does not have yet, and `verify-published` requires every published file and image to match the built artifacts.
 
+## Repository security checks
+
+[`.github/workflows/scorecard.yml`](../.github/workflows/scorecard.yml) runs [OpenSSF Scorecard](https://github.com/ossf/scorecard) every Monday at 05:17 UTC. A maintainer can also run **Scorecard** from the Actions tab on the default branch. A dispatch on another branch or tag skips every job, and pull requests never run the workflow.
+
+| Job | Token permissions | Purpose |
+|---|---|---|
+| `analysis` | `id-token: write` | Runs the only Scorecard scan and signs the result for publication. The Scorecard API receives this job's `GITHUB_TOKEN` with the result, so the job holds no other scope. |
+| `verify` | `contents: read` | Checks out the repository without credentials and runs `tests/deployment/scorecard_commit.py`, which confirms that the scan analyzed the workflow commit |
+| `code-scanning` | `security-events: write` | Uploads the same scan's SARIF to code scanning under the verified commit, and only after `verify` confirmed it |
+| `summary` | `contents: read` | Checks out the repository without credentials and runs `tests/deployment/scorecard_summary.py` |
+
+The workflow grants no default permissions, blocks cache access with `cache-mode: none` and uses no secrets or personal access tokens. Every action is pinned to a full commit SHA. The pinned `ossf/scorecard-action` starts the `ghcr.io/ossf/scorecard-action` image by version tag, so review a new Scorecard release before pinning its commit.
+
+The Scorecard API accepts published results only if `analysis` is the only job that runs Scorecard and the only job with `id-token: write`. That job must run on an Ubuntu runner, use only Scorecard's approved actions and have no `run` steps, `env`, `defaults`, containers or services. `tests/test_delivery.py` checks these rules.
+
+### Where results appear
+
+| Result | Location | Visibility |
+|---|---|---|
+| Aggregate and per-check scores | Job summary of **Scorecard checks**: scanned commit, Scorecard version, publication status, and each check's score and reason | Anyone who can view the run |
+| Raw results | Artifact `scorecard-results` (`results.sarif`, `results.json`), kept for 90 days | Signed-in users with read access |
+| Alerts | Code scanning, tool **Scorecard**: one alert per check below Scorecard's threshold, uploaded only when the analyzed commit is verified | Users with write access |
+| Public result | api.scorecard.dev and the [Scorecard viewer](https://scorecard.dev/viewer/?uri=github.com/jarhu/crab-risk-scan) | Everyone. Only `jarhu/crab-risk-scan` publishes. |
+
+Each result is produced independently. If the Scorecard API rejects publication, the `analysis` job fails (`fail_on_publish_error`). Network errors and HTTP 408, 429 or 5xx responses produce only a warning, so the viewer can show an older result. The job summary shows whether the result was published and the HTTP status; if publication failed, use the artifact. Scorecard writes `results.json` only when it publishes, so the summary of a fork's run has no scores and the run uploads no alerts.
+
+Scorecard scans the head of the default branch when the `analysis` job starts, which can differ from the workflow commit if a push lands after the run was triggered. Code scanning files an upload under the commit it is given, so the SARIF is uploaded only for the commit Scorecard analyzed. The SARIF itself records no repository commit; its `automationDetails.id` holds the commit of the Scorecard tool. The `verify` job therefore reads `repo.commit` from the `results.json` of the same scan:
+
+| Analyzed commit | `verify` | `code-scanning` |
+|---|---|---|
+| Equals the workflow commit | Succeeds | Uploads the SARIF with that commit as `sha` |
+| Differs from the workflow commit | Fails with both commits in its annotation | Skipped. The summary also warns. Run Scorecard again. |
+| Unknown: publication was skipped, so there is no `results.json` | Succeeds with a warning | Skipped. The SARIF stays in the artifact. |
+| Unknown: `results.json` is missing after an attempted publication, or unreadable | Fails | Skipped |
+
+### Interpreting results
+
+| Score | Meaning |
+|---|---|
+| 0–10 | The check ran. 0 can be legitimate, for example CII-Best-Practices without a badge. |
+| `?` (−1) | Inconclusive, for example Signed-Releases when the repository has no GitHub releases. Scorecard excludes it from the weighted aggregate and creates no alert. |
+| Not listed | Scorecard did not run the check. Webhooks is experimental and omitted by default. |
+
+Branch-Protection reads repository rulesets with the default token. Some classic branch protection settings require administrator access and can be missing from the result. `tests/deployment/release_controls.py` checks only the release environments and `v*` tag rules, not branch protection.
+
+A low score does not fail the workflow; only a failed scan, upload or publication, or a scan of a commit other than the workflow commit, does. Treat each check below 10 as a follow-up, an accepted exception or a false positive.
+
+### Validating publication
+
+A fork run cannot publish, so it cannot show that the Scorecard API accepts this workflow. After the workflow first reaches the default branch of `jarhu/crab-risk-scan`, run **Scorecard** from the Actions tab and confirm:
+
+1. The **Scorecard checks** summary shows `Published to api.scorecard.dev: yes (status: 201)` and the merge commit as the scanned commit.
+2. **Verify the analyzed commit** and **Upload Scorecard alerts** succeeded, and code scanning lists the **Scorecard** tool for that commit.
+3. The [Scorecard viewer](https://scorecard.dev/viewer/?uri=github.com/jarhu/crab-risk-scan) shows the result for that commit.
+
+If the API rejects publication, the `analysis` job fails and its annotation contains the API's reason.
+
+### Accepted exceptions
+
+Record every accepted check below 10 in this table. Scorecard creates no alert for inconclusive checks or for checks that meet their threshold, so the record must be complete on its own. If an alert exists, dismiss it in code scanning as "Won't fix" and link the record. Report a suspected vulnerability in CRAB privately as described in [SECURITY.md](../SECURITY.md) before you open a public follow-up.
+
+No exceptions have been accepted yet.
+
+| Check | Score when accepted | Rationale | Owner | Issue | Review by |
+|---|---|---|---|---|---|
+
 ## GitHub Actions
 
 `integrations/github-actions/action.yml` runs the scanner image, uploads SARIF to code scanning, uploads the results folder and then enforces the policy. The scan step runs with `--network none` unless `server-url` is set.
@@ -235,6 +302,7 @@ jobs:
 | `server-url`, `project`, `token`, `require-upload` | none | Connected mode |
 | `image`, `image-tag` | `ghcr.io/jarhu/crab-risk-scan`, `0.3.2` (the release version) | Scanner image. `image-tag` accepts `TAG` or `TAG@sha256:DIGEST`. |
 | `args` | none | Extra `ci` arguments, split on spaces |
+| `network-policy` | none | Absolute path of a [network policy](network.md) on the runner, outside the workspace. It is mounted read-only as the system policy for the database update and the scan. |
 
 `persist-credentials: false` keeps the checkout token out of `.git/config`, where the scanned tree and its engines could read it. When you pin the action by commit SHA, the image tag still defaults to the release version of that commit, never `latest`. Pin `image-tag` with a digest for immutable runs.
 
@@ -296,7 +364,7 @@ steps:
       updateDb: true
 ```
 
-The scan step publishes `report.sarif` as the `CodeAnalysisLogs` build artifact, which the SARIF SAST Scans Tab extension displays, and the full folder as the `crab-results` pipeline artifact. The gate step runs `crab-risk-scan gate`. Set `gate: false` to skip it. Relative `cacheDir` paths resolve against `$(Pipeline.Workspace)`; without `cacheDir` the step uses an empty cache in `$(Agent.TempDirectory)`. The sources are mounted read-only; only the results folder and the cache are writable. For connected mode, set `serverUrl` and `project` and define the secret variable named by `tokenVariable` (default `CRAB_TOKEN`).
+The scan step publishes `report.sarif` as the `CodeAnalysisLogs` build artifact, which the SARIF SAST Scans Tab extension displays, and the full folder as the `crab-results` pipeline artifact. The gate step runs `crab-risk-scan gate`. Set `gate: false` to skip it. Relative `cacheDir` paths resolve against `$(Pipeline.Workspace)`; without `cacheDir` the step uses an empty cache in `$(Agent.TempDirectory)`. The sources are mounted read-only; only the results folder and the cache are writable. For connected mode, set `serverUrl` and `project` and define the secret variable named by `tokenVariable` (default `CRAB_TOKEN`). `networkPolicy` takes the absolute path of a [network policy](network.md) on the agent, outside the sources directory. It is mounted read-only as the system policy for the database update and the scan.
 
 ## Jenkins
 

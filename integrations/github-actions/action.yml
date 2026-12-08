@@ -72,6 +72,9 @@ inputs:
   args:
     description: Extra arguments for `crab-risk-scan ci`, separated by spaces.
     default: ""
+  network-policy:
+    description: Absolute path on the runner of a CRAB network policy. It is mounted read-only as the scanner's system policy for the database update and the scan. Keep it outside the workspace.
+    default: ""
 
 outputs:
   exit-code:
@@ -125,6 +128,7 @@ runs:
         INPUT_IMAGE: ${{ inputs.image }}
         INPUT_IMAGE_TAG: ${{ inputs.image-tag }}
         INPUT_ARGS: ${{ inputs.args }}
+        INPUT_NETWORK_POLICY: ${{ inputs.network-policy }}
       run: |
         set -euo pipefail
         absolute() { case "$1" in /*) printf '%s' "$1" ;; *) printf '%s/%s' "$GITHUB_WORKSPACE" "$1" ;; esac; }
@@ -155,6 +159,15 @@ runs:
                     GITHUB_STEP_SUMMARY GITHUB_OUTPUT; do
           docker_args+=(-e "$name")
         done
+        if [ -n "$INPUT_NETWORK_POLICY" ]; then
+          # The operator's network policy becomes the scanner's system policy in every container below.
+          policy="$(realpath -- "$INPUT_NETWORK_POLICY" 2>/dev/null)" && [ -f "$policy" ] || {
+            echo "::error title=Invalid network-policy::expected an existing file"; exit 2; }
+          case "$policy/" in "$(realpath -- "$GITHUB_WORKSPACE")"/*)
+            echo "::error title=Invalid network-policy::the policy must be outside the workspace"; exit 2 ;;
+          esac
+          docker_args+=(-v "$policy:/etc/crab-risk-scan/network-policy.json:ro")
+        fi
 
         scan_args=(ci "$INPUT_PATH" --output-dir "$out" --engines "$INPUT_ENGINES" --annotations "$INPUT_ANNOTATIONS"
           --cache-dir "$cache")
