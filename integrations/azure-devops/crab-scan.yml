@@ -116,7 +116,7 @@ steps:
         done
         if [ -n "${CRAB_NETWORK_POLICY_FILE:-}" ]; then
           # The operator's network policy becomes the scanner's system policy in every container below.
-          policy="$(realpath -e -- "$CRAB_NETWORK_POLICY_FILE" 2>/dev/null)" && [ -f "$policy" ] || {
+          policy="$(realpath -- "$CRAB_NETWORK_POLICY_FILE" 2>/dev/null)" && [ -f "$policy" ] || {
             echo "##vso[task.logissue type=error]networkPolicy must name an existing file"; exit 2; }
           case "$policy/" in "$(realpath -- "$BUILD_SOURCESDIRECTORY")"/*)
             echo "##vso[task.logissue type=error]networkPolicy must be outside the sources directory"; exit 2 ;;

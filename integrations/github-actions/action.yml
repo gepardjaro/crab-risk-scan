@@ -161,7 +161,7 @@ runs:
         done
         if [ -n "$INPUT_NETWORK_POLICY" ]; then
           # The operator's network policy becomes the scanner's system policy in every container below.
-          policy="$(realpath -e -- "$INPUT_NETWORK_POLICY" 2>/dev/null)" && [ -f "$policy" ] || {
+          policy="$(realpath -- "$INPUT_NETWORK_POLICY" 2>/dev/null)" && [ -f "$policy" ] || {
             echo "::error title=Invalid network-policy::expected an existing file"; exit 2; }
           case "$policy/" in "$(realpath -- "$GITHUB_WORKSPACE")"/*)
             echo "::error title=Invalid network-policy::the policy must be outside the workspace"; exit 2 ;;
