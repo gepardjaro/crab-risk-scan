@@ -369,15 +369,20 @@ class WorkerUnitTests(unittest.TestCase):
                 request.assert_not_called()
 
     def test_cli_accepts_loopback_and_explicit_override(self):
-        cases = [("http://127.0.0.1:9", False), ("http://localhost:9", False), ("http://[::1]:9", False),
-                 ("https://crab.example.com", False), ("http://crab.example.com", True),
-                 ("http://x.localhost:9", True)]
-        # Ignore the host's network policy, scan roots and git hosts: only the https rule is under test.
+        # (server, --allow-insecure-server, plain http to a remote host)
+        cases = [("http://127.0.0.1:9", False, False), ("http://localhost:9", False, False),
+                 ("http://[::1]:9", False, False), ("https://crab.example.com", False, False),
+                 ("http://crab.example.com", True, True), ("http://x.localhost:9", True, True),
+                 ("https://crab.example.com", True, False), ("http://127.0.0.1:9", True, False)]
+        # Keep only what the process needs, so the host's network policy, scan roots, git hosts and engine
+        # manifest (CRAB_ENGINE_MANIFEST) stay out: only the https rule is under test.
         environ = {key: value for key, value in os.environ.items()
-                   if key not in ("CRAB_NETWORK_POLICY", "CRAB_SCAN_ROOTS", "CRAB_GIT_HOSTS")}
+                   if key in ("PATH", "SYSTEMROOT", "TEMP", "TMP", "TMPDIR", "HOME", "USERPROFILE")}
+        # run() installs a SIGTERM handler in the main thread; restore the test process's handler afterwards.
+        self.addCleanup(signal.signal, signal.SIGTERM, signal.getsignal(signal.SIGTERM))
         load = worker_module.netpolicy.load
-        for server, override in cases:
-            with self.subTest(server=server), mock.patch.dict(os.environ, environ, clear=True), \
+        for server, override, plaintext in cases:
+            with self.subTest(server=server, override=override), mock.patch.dict(os.environ, environ, clear=True), \
                     mock.patch.object(worker_module.netpolicy, "load",
                                       side_effect=lambda paths: load(paths, environ={}, system_path=None)), \
                     mock.patch.object(Client, "request", side_effect=OSError("synthetic")) as request:
@@ -385,14 +390,9 @@ class WorkerUnitTests(unittest.TestCase):
                 # Exit 1: validation passed and the claim was attempted (and failed offline).
                 self.assertEqual(code, 1)
                 request.assert_called()
-                self.assertEqual("unencrypted" in stderr, override)
+                # The warning appears only when the override actually sends the token in clear text.
+                self.assertEqual("unencrypted" in stderr, override and plaintext)
                 self.assertNotIn("crab_synthetic_TOKEN", stderr)
-
-    def test_cli_keeps_namespaces_without_the_override_attribute(self):
-        args = self.server_args("http://crab.example.com")
-        del args.allow_insecure_server
-        with mock.patch.object(Client, "request", side_effect=AssertionError("request sent")):
-            self.assertEqual(self.run_quietly(args)[0], 2)
 
     def test_token_help_mentions_process_listings(self):
         parser = argparse.ArgumentParser()

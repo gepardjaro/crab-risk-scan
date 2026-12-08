@@ -477,6 +477,13 @@ def default_name():
     return (NAME.sub("-", socket.gethostname()).strip("-.") or "worker")[:64]
 
 
+def plaintext_server(url):
+    """True when the worker would send its token to `url` in clear text: plain http to a host that
+    is not localhost, 127.0.0.1 or ::1. Worker tokens are instance-wide, so unlike `ci` the worker
+    treats other *.localhost names as remote: the system resolver may send them to DNS."""
+    return netpolicy.plaintext_remote(url, localhost_names=False)
+
+
 def add_arguments(parser):
     parser.add_argument("--server", required=True, metavar="URL", help="CRAB server base URL")
     parser.add_argument("--token", metavar="TOKEN",
@@ -528,10 +535,8 @@ def run(args):
     if server_url.username is not None or server_url.password is not None:
         print("worker: --server expects an http(s) URL without credentials", file=sys.stderr)
         return 2
-    # Worker tokens are instance-wide: never send one in clear text unless the operator vouches for the network.
-    # A *.localhost name may still be resolved through DNS, so it does not count as loopback here.
-    plaintext = netpolicy.plaintext_remote(args.server, localhost_names=False)
-    if plaintext and not getattr(args, "allow_insecure_server", False):
+    plaintext = plaintext_server(args.server)
+    if plaintext and not args.allow_insecure_server:
         print("worker: --server must use https unless it is a loopback address: the token would be sent "
               "unencrypted (pass --allow-insecure-server for a trusted private network)", file=sys.stderr)
         return 2

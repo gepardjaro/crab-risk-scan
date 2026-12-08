@@ -448,10 +448,6 @@ def compact_markdown(report, exit_code):
     return "\n".join(lines)
 
 
-def _loopback(host):
-    return netpolicy.loopback_host(host)
-
-
 def upload(server, project, token, report, sbom=None, *, platform=None, timeout=UPLOAD_TIMEOUT,
            policy=netpolicy.NO_POLICY, scanned_at=None, upload_id=None, scan_root=None):
     """POST the report (and SBOM) to a CRAB server. Returns a JSON-safe result; never raises.

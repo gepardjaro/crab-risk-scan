@@ -122,7 +122,7 @@ class ImagePinningTests(unittest.TestCase):
         self.assertGreaterEqual(external, 1)
 
     def test_compose_worker_passes_the_override_for_a_plaintext_server(self):
-        from crab_risk_scan import netpolicy
+        from crab_risk_scan import worker as worker_module
 
         text = read(ROOT / "compose.yaml")
         worker = re.search(r"^  worker:\n(.*?)(?=^  \w|^\w)", text, re.MULTILINE | re.DOTALL)
@@ -130,7 +130,8 @@ class ImagePinningTests(unittest.TestCase):
         command = json.loads(re.search(r"^    command: (\[.*\])$", worker.group(1), re.MULTILINE).group(1))
         self.assertEqual(command[0], "worker")
         server = command[command.index("--server") + 1]
-        if netpolicy.plaintext_remote(server):
+        # The worker's own rule, which treats *.localhost names as remote, decides whether the flag is needed.
+        if worker_module.plaintext_server(server):
             self.assertIn("--allow-insecure-server", command)
 
     def test_release_build_tooling_images_are_pinned(self):

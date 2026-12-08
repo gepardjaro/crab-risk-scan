@@ -134,9 +134,9 @@ class PlaintextRemoteTests(unittest.TestCase):
                 self.assertIs(netpolicy.plaintext_remote(url), expected)
                 self.assertIs(runner.base_is_insecure(url), expected)
         for host in ("localhost", "127.0.0.1", "::1", "x.localhost"):
-            self.assertTrue(netpolicy.loopback_host(host) and runner._loopback(host))
+            self.assertTrue(netpolicy.loopback_host(host))
         for host in ("", "127.0.0.2", "localhost.", "example.com"):
-            self.assertFalse(netpolicy.loopback_host(host) or runner._loopback(host))
+            self.assertFalse(netpolicy.loopback_host(host))
 
     def test_worker_rule_does_not_trust_localhost_subdomains(self):
         # A *.localhost name may be resolved through DNS: the worker treats it as remote.
@@ -144,6 +144,7 @@ class PlaintextRemoteTests(unittest.TestCase):
             with self.subTest(url=url):
                 strict = expected or ".localhost" in (url or "").lower()
                 self.assertIs(netpolicy.plaintext_remote(url, localhost_names=False), strict)
+                self.assertIs(worker_module.plaintext_server(url), strict)
         for host in ("localhost", "127.0.0.1", "::1"):
             self.assertTrue(netpolicy.loopback_host(host, localhost_names=False))
         for host in ("x.localhost", "evil.example.com.localhost", "127.0.0.2", "example.com"):

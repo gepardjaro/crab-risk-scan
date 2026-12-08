@@ -53,8 +53,12 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
 
 def loopback_host(host, *, localhost_names=True):
     """True for a host that names the local machine: localhost, 127.0.0.1, ::1 and, with
-    `localhost_names`, any *.localhost name. The system resolver may send a *.localhost name to
-    DNS, so callers that must not leak a token pass localhost_names=False."""
+    `localhost_names`, any *.localhost name.
+
+    The default is the `ci --server` rule, kept for compatibility. Bare `localhost` normally
+    resolves from the hosts file, but many resolvers send other *.localhost names to DNS, so
+    `worker` passes localhost_names=False for its instance-wide token. Neither rule applies under
+    a network policy, which accepts plain http only for numeric loopback addresses."""
     return host in ("localhost", "127.0.0.1", "::1") or (localhost_names and host.endswith(".localhost"))
 
 
