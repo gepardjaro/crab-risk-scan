@@ -54,7 +54,7 @@ def database_identity(cache, target):
             with os.fdopen(os.open(path, flags), "rb") as stream:
                 opened = os.fstat(stream.fileno())
                 def identity(st):
-                    return st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns
+                    return st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns
                 if not stat.S_ISREG(opened.st_mode) or identity(opened) != identity(info):
                     return None
                 digest.update(str(info.st_size).encode() + b"\0")
@@ -66,7 +66,7 @@ def database_identity(cache, target):
                         return None
                     left -= len(block)
                     digest.update(block)
-                if stream.read(1) or identity(os.fstat(stream.fileno())) != identity(info):
+                if stream.read(1) or identity(os.fstat(stream.fileno())) != identity(opened):
                     return None
         return "sha256:" + digest.hexdigest()
     except (OSError, ValueError, RuntimeError):
