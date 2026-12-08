@@ -4,7 +4,6 @@ import importlib.util
 import os
 import stat
 import sys
-import tempfile
 from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime, timezone
 from pathlib import Path
@@ -528,7 +527,7 @@ def execute(options):
     sboms = {}
     inventory = options.inventory
     raw_error = None
-    with tempfile.TemporaryDirectory(prefix="crab-run-") as work:
+    with engines.temporary_directory("crab-run-") as work:
         work = Path(work)
         inputs = []
         try:

@@ -5,6 +5,8 @@ import io
 import json
 import os
 import re
+import signal
+import subprocess
 import sys
 import tarfile
 import tempfile
@@ -399,6 +401,93 @@ class IsolationTests(Folder):
         outcome = engines.run_isolated([sys.executable, "-c", "import time; time.sleep(30)"], work, timeout=1)
         self.assertTrue(outcome.timed_out)
         self.assertIsNone(outcome.returncode)
+
+    def run_driver(self, body, ready):
+        """Run `body` in a child with TMPDIR inside the test folder, SIGTERM it once `ready` exists."""
+        temp = self.base / "tmp"
+        temp.mkdir()
+        driver = "import sys, tempfile, time\nfrom crab_risk_scan import engines\n" + body
+        process = subprocess.Popen([sys.executable, "-c", driver, str(self.base)], cwd=self.base,
+                                   env=dict(os.environ, TMPDIR=str(temp)))
+        try:
+            deadline = time.monotonic() + 30
+            while not (ready.is_file() and ready.read_text()):
+                self.assertLess(time.monotonic(), deadline, "the driver did not get ready")
+                self.assertIsNone(process.poll())
+                time.sleep(0.05)
+            process.send_signal(signal.SIGTERM)
+            self.assertEqual(process.wait(timeout=30), 128 + signal.SIGTERM)
+        finally:
+            if process.poll() is None:
+                process.kill()
+                process.wait()
+        return temp
+
+    def assert_gone(self, pid_file):
+        with self.assertRaises(ProcessLookupError):
+            os.kill(int(pid_file.read_text()), 0)
+
+    @unittest.skipIf(os.name == "nt", "POSIX signals")
+    def test_sigterm_stops_the_engine_and_removes_its_workspace(self):
+        engine = "import os, sys, time; open(sys.argv[1], 'w').write(str(os.getpid())); time.sleep(60)"
+        temp = self.run_driver(
+            "with engines.stop_on_signals(), engines.temporary_directory('crab-run-') as run:\n"
+            "    with engines.private_workspace(parent=run) as work:\n"
+            "        (work.output / 'report.json').write_text('{}')\n"
+            f"        engines.run_isolated([sys.executable, '-c', {engine!r}, sys.argv[1] + '/engine.pid'], work,\n"
+            "                             timeout=120)\n", self.base / "engine.pid")
+        self.assert_gone(self.base / "engine.pid")
+        self.assertEqual(list(temp.iterdir()), [])
+
+    @unittest.skipIf(os.name == "nt", "POSIX signals")
+    def test_sigterm_while_an_engine_starts_still_stops_it(self):
+        # Slow down the child between fork and exec, where Popen() has not returned yet.
+        temp = self.run_driver(
+            "limits = engines._limits\n"
+            "def slow(*args):\n"
+            "    apply = limits(*args)\n"
+            "    def run():\n"
+            "        apply()\n"
+            "        import os\n"
+            "        open(sys.argv[1] + '/engine.pid', 'w').write(str(os.getpid()))\n"
+            "        time.sleep(2)\n"
+            "    return run\n"
+            "engines._limits = slow\n"
+            "with engines.stop_on_signals(), engines.private_workspace() as work:\n"
+            "    engines.run_isolated([sys.executable, '-c', 'import time; time.sleep(60)'], work, timeout=120)\n",
+            self.base / "engine.pid")
+        time.sleep(2.5)  # past the slowed exec
+        self.assert_gone(self.base / "engine.pid")
+        self.assertEqual(list(temp.iterdir()), [])
+
+    @unittest.skipIf(os.name == "nt", "POSIX signals")
+    def test_sigterm_during_cleanup_does_not_cut_it_short(self):
+        temp = self.run_driver(
+            "rmtree = engines.shutil.rmtree\n"
+            "def slow(path, **kwargs):\n"
+            "    open(sys.argv[1] + '/removing', 'w').write('1')\n"
+            "    time.sleep(1)\n"
+            "    rmtree(path, **kwargs)\n"
+            "engines.shutil.rmtree = slow\n"
+            "with engines.stop_on_signals():\n"
+            "    with engines.temporary_directory('crab-run-') as run:\n"  # the outermost tree: nothing retries
+            "        open(run + '/report.json', 'w').write('{}')\n"
+            "    time.sleep(60)\n", self.base / "removing")
+        self.assertEqual(list(temp.iterdir()), [])
+
+    def test_stop_handler_ignores_further_signals_until_the_command_ends(self):
+        before = {each: signal.getsignal(each) for each in engines.STOP_SIGNALS}
+        with engines.stop_on_signals():
+            handler = signal.getsignal(signal.SIGTERM)
+            with self.assertRaises(SystemExit) as caught:
+                handler(signal.SIGTERM, None)
+            self.assertEqual(caught.exception.code, 128 + signal.SIGTERM)
+            for each in engines.STOP_SIGNALS:
+                self.assertIs(signal.getsignal(each), signal.SIG_IGN)
+        self.assertEqual({each: signal.getsignal(each) for each in engines.STOP_SIGNALS}, before)
+        with engines.stop_on_signals(), self.assertRaises(KeyboardInterrupt):
+            signal.getsignal(signal.SIGINT)(signal.SIGINT, None)
+        self.assertEqual({each: signal.getsignal(each) for each in engines.STOP_SIGNALS}, before)
 
     def test_workspace_outside_target(self):
         with self.assertRaises(engines.EngineError):

@@ -2,6 +2,7 @@ import argparse
 import io
 import json
 import os
+import shutil
 import socket
 import subprocess
 import sys
@@ -12,6 +13,7 @@ import unittest
 import urllib.request
 from email.message import Message
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
 from urllib.response import addinfourl
 
@@ -115,6 +117,91 @@ class WorkerUnitTests(unittest.TestCase):
             self.worker.command(self.root, output, {"engines": "auto --policy x"})
         with self.assertRaises(JobError):
             self.worker.command(self.root, output, {"fail_on": "severe"})
+
+    def test_scan_child_keeps_its_temporary_files_in_the_job_directory(self):
+        workdir = Path(self.temp.name) / "job"
+        workdir.mkdir()
+        script = "import sys, tempfile; open('temp.txt', 'w').write(tempfile.gettempdir())"
+        code, _ = self.worker.run_scan([sys.executable, "-c", script], workdir,
+                                       SimpleNamespace(cancelled=threading.Event()))
+        self.assertEqual(code, 0)
+        self.assertEqual(Path((workdir / "temp.txt").read_text()).resolve(), (workdir / "tmp").resolve())
+
+    @unittest.skipIf(os.name == "nt", "POSIX signals")
+    def test_cancelled_scan_removes_its_run_workspace(self):
+        self.assertEqual(self.stop_scan(handle_sigterm=True), [])
+
+    @unittest.skipIf(os.name == "nt", "POSIX signals")
+    def test_timed_out_scan_removes_its_run_workspace(self):
+        self.worker.timeout = 1
+        self.assertEqual(self.stop_scan(handle_sigterm=True, cancel=False), [])
+
+    def test_scan_that_ignores_sigterm_is_killed_and_leaves_files_only_in_the_job_directory(self):
+        # On Windows the worker kills the tree at once; the same leftovers remain in the job directory.
+        with mock.patch.object(worker_module, "STOP_GRACE", 1):
+            leftovers = self.stop_scan(handle_sigterm=False)
+        self.assertEqual([path.name[:9] for path in leftovers], ["crab-run-"])
+
+    def stop_scan(self, *, handle_sigterm, cancel=True):
+        """Stop a stand-in scan that holds a crab-run-* directory; return what it left in its temp."""
+        workdir = Path(self.temp.name) / "job"
+        workdir.mkdir()
+        guard = "engines.stop_on_signals()" if handle_sigterm else "contextlib.nullcontext()"
+        script = ("import contextlib, signal, tempfile, time\n"
+                  "from crab_risk_scan import engines\n"
+                  "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+                  f"with {guard}, engines.temporary_directory('crab-run-') as run:\n"
+                  "    open(run + '/report.json', 'w').write('{}')\n"
+                  "    open('started', 'w').close()\n"
+                  "    time.sleep(60)\n")
+        heartbeat = SimpleNamespace(cancelled=threading.Event())
+
+        def stop():
+            deadline = time.monotonic() + 30
+            while not (workdir / "started").exists() and time.monotonic() < deadline:
+                time.sleep(0.05)
+            heartbeat.cancelled.set()
+        if cancel:
+            threading.Thread(target=stop, daemon=True).start()
+        started = time.monotonic()
+        with self.assertRaisesRegex(JobError, "cancelled" if cancel else "timed out"):
+            self.worker.run_scan([sys.executable, "-c", script], workdir, heartbeat)
+        self.assertLess(time.monotonic() - started, 30)
+        self.assertTrue((workdir / "started").exists())
+        return sorted((workdir / "tmp").iterdir())
+
+    @unittest.skipIf(os.name == "nt", "POSIX signals")
+    def test_interrupting_the_grace_period_kills_the_scan(self):
+        import _thread
+        child = subprocess.Popen([sys.executable, "-c", "import signal, time; signal.signal(signal.SIGTERM, "
+                                  "signal.SIG_IGN); print(flush=True); time.sleep(60)"], stdout=subprocess.PIPE)
+        self.addCleanup(child.stdout.close)
+        child.stdout.readline()  # the child ignores SIGTERM from here on
+
+        def interrupt():
+            time.sleep(0.5)
+            if child.poll() is None:
+                _thread.interrupt_main()
+        threading.Thread(target=interrupt, daemon=True).start()
+        with mock.patch.object(worker_module, "STOP_GRACE", 30), self.assertRaises(KeyboardInterrupt):
+            worker_module.stop_scan(child)
+        self.assertIsNotNone(child.poll())
+
+    def test_workspace_left_behind_is_logged_without_failing_the_worker(self):
+        heartbeat = SimpleNamespace(start=lambda: None, stop=lambda: None, cancelled=threading.Event(), lost=False,
+                                    claim_identity={})
+        kept = []
+
+        def keep(folder):
+            kept.append(folder.name)
+        self.addCleanup(lambda: [shutil.rmtree(path, ignore_errors=True) for path in kept])
+        with mock.patch.object(worker_module, "Heartbeat", return_value=heartbeat), \
+                mock.patch.object(worker_module.tempfile.TemporaryDirectory, "cleanup", keep), \
+                mock.patch.object(self.worker, "execute", side_effect=JobError("synthetic failure")), \
+                mock.patch.object(self.worker, "send", return_value=(200, {})):
+            self.assertEqual(self.worker.process({"job": {"id": "job-1", "project": "demo"}}), "failed")
+        self.assertEqual(len(kept), 1)
+        self.assertIn(f"could not remove the workspace of job job-1: {kept[0]}", self.worker.stream.getvalue())
 
     def test_path_sources_reject_unc_and_device_paths_without_resolving(self):
         original = os.path.realpath

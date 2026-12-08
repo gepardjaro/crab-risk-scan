@@ -219,8 +219,15 @@ def build_parser():
     return parser
 
 
+# Commands that run engines: on SIGTERM or SIGINT, stop the running engine and remove temporary workspaces.
+ENGINE_COMMANDS = {"scan", "sbom", "ci", "db", "engines"}
+
+
 def main(argv=None):
     args = build_parser().parse_args(argv)
+    if args.command in ENGINE_COMMANDS:
+        with engines.stop_on_signals():
+            return args.handler(args)
     return args.handler(args)
 
 
