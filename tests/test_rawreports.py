@@ -236,9 +236,9 @@ class KeepTests(Folder):
         self.raw.rmdir()
 
     def test_symlinked_report_is_refused(self):
-        secret = self.base / "outside.txt"
-        secret.write_text(CANARY)
-        body = f"os.symlink({str(secret)!r}, sys.argv[sys.argv.index('-o') + 1])\n"
+        outside = self.base / "outside.txt"
+        outside.write_text(CANARY)
+        body = f"os.symlink({str(outside)!r}, sys.argv[sys.argv.index('-o') + 1])\n"
         result = pipeline.execute(self.options(body))
         self.assertEqual(result.raw_error, "symlink")
         self.assertFalse((self.raw / "01-bandit.json").exists())
@@ -398,9 +398,9 @@ class CommandTests(Folder):
                 if command == "ci":
                     self.assertIsNone(json.loads((out / "crab-run.json").read_text())["raw_error"])
         # A refused copy is exit 2 after the outputs are written; the message is a fixed token.
-        secret = self.base / "outside.txt"
-        secret.write_text(CANARY)
-        body = f"os.symlink({str(secret)!r}, sys.argv[sys.argv.index('-o') + 1])\n"
+        outside = self.base / "outside.txt"
+        outside.write_text(CANARY)
+        body = f"os.symlink({str(outside)!r}, sys.argv[sys.argv.index('-o') + 1])\n"
         for command, message in (("scan", "crab-risk-scan scan: error: cannot keep raw reports: symlink"),
                                  ("ci", "error: keeping raw reports failed: symlink")):
             with self.subTest(command=command, refused=True):
