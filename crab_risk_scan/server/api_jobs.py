@@ -6,7 +6,7 @@ from fastapi.concurrency import run_in_threadpool
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import select
 
-from . import service
+from . import posture, service
 from .api_projects import body_limit, read_json
 from .auth import Paging, Principal, get_db, get_principal, load_project, require_admin, require_worker, visible_projects
 from .db import Job, Project, Scan, Worker, utcnow
@@ -179,9 +179,9 @@ def list_workers(request: Request, paging: Paging = Depends(), db=Depends(get_db
 def dashboard(days: int = Query(30, ge=1, le=365), db=Depends(get_db), principal: Principal = Depends(get_principal)):
     projects = db.scalars(visible_projects(principal).order_by(Project.key)).all()
     data = service.breakdown(db, projects, days)
-    latest = data.pop("latest")
-    data["projects_summary"] = [{"key": project.key, "name": project.name, "latest_scan": latest.get(project.id)}
-                                for project in projects]
+    latest, current = data.pop("latest"), data.pop("posture")
+    data["projects_summary"] = [{"key": project.key, "name": project.name, "latest_scan": latest.get(project.id),
+                                 "posture_scan": current.get(project.id)} for project in projects]
     return data
 
 
@@ -190,10 +190,12 @@ def project_dashboard(key: str, days: int = Query(30, ge=1, le=365), db=Depends(
                       principal: Principal = Depends(get_principal)):
     project = load_project(db, principal, key)
     data = service.breakdown(db, [project], days)
-    latest = data.pop("latest")
+    latest, current = data.pop("latest").get(project.id), data.pop("posture").get(project.id)
     recent = db.scalars(select(Scan).where(Scan.project_id == project.id)
                         .order_by(Scan.created_at.desc(), Scan.id.desc()).limit(10)).all()
-    return {"project": project.key, "latest_scan": latest.get(project.id), "scans": data["scans"],
+    gap = posture.gap(db, project, latest and latest["id"], current and current["id"])
+    return {"project": project.key, "latest_scan": latest, "posture_scan": current, "posture_gap": gap,
+            "scans": data["scans"],
             "counts": data["counts"], "categories": data["categories"], "policy": data["policy"],
             "trend": data["trend"], "top_rules": data["top_rules"], "top_packages": data["top_packages"],
             "recent_scans": service.summaries(db, recent, {project.id: project.key})}

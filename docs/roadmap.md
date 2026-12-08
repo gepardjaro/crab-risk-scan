@@ -131,6 +131,14 @@ of those jobs outside the project boundary, submit it again after upgrading. Set
 `scan_path` stores its canonical directory. Re-save a pre-upgrade project path that
 uses a filesystem alias so workers can compare it to the resolved scan directory.
 
+### Upgrading to posture scans
+
+The server database moves to schema 4 on first start, which adds the nullable `scans.posture` column and the `ix_scans_project_posture` index. Stop every older API instance before starting this release: a release with schema 3 refuses to start on a schema-4 database. Existing scans are decided from the coverage stored with them, oldest first, by the schedule loop and by the next upload of the project; with `--no-scheduler`, scans stored before schema 3 also wait for history processing, which history requests trigger. Until a project's scans are decided its dashboard shows its newest scan, as before.
+
+Scans stored by a schema-3 release did not record how many files they read, and the upgrade does not read their reports to find out. When such a scan is decided, a producer it skipped as `not_applicable` or `no_packages` counts as missing, and the zero-file rule does not apply. A project that dropped its last Terraform or lock file before the upgrade therefore keeps its older posture scan until a scan uploaded after the upgrade replaces it, or a maintainer chooses a scan with `PUT /projects/{key}/posture`. Scans stored before schema 3 are not affected, because history processing rebuilds their coverage from the report.
+
+Dashboard `counts`, `categories`, `policy`, `trend` and top lists now cover each project's posture scan, so they can differ from `latest_scan.counts`. The API changes are additive: `posture_scan` on project items and dashboards, `posture_gap` on the project dashboard and `PUT /projects/{key}/posture`. Scans without a branch, such as worker job scans, count toward the default branch until jobs record their branch (#138). Changing `default_branch` does not rewrite earlier decisions. Posture per history stream is a possible follow-up.
+
 ### Upgrading to finding history and ownership
 
 The server database moves to schema 3 on first start. New columns and the `history_streams` and `finding_history` tables are added without reading stored reports. Existing scans are attached to history in batches afterwards, by the scheduler and by the first history request for a project; until then `GET /projects/{key}/findings` answers `pending: true`. Upgrade every API instance before relying on history; scans stored by an older instance during a rolling upgrade are picked up the same way.

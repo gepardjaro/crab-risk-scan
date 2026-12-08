@@ -248,6 +248,16 @@ def same_target(base, head):
                 and base.get("repository") == head.get("repository"))
 
 
+def builtin_unevaluated(head):
+    """True when a built-in family was skipped for a missing parser or partly unparsed (SQL in
+    another dialect): the scan holds no evidence for that family's findings."""
+    return (any(scope["status"] == "partial"
+                or (scope["status"] == "skipped" and scope["reasons"] != ["not_applicable"])
+                for scope in head.get("parser_coverage", {}).values())
+            or "parser_not_installed" in head.get("container_coverage", {}).get("compose", {})
+            .get("reasons", []))
+
+
 def comparable_scopes(base, head):
     """Comparable (producer, framework) pairs; only Checkov subdivides by framework."""
     if (not same_target(base, head)
@@ -256,14 +266,7 @@ def comparable_scopes(base, head):
         return set()
     blocked = {e.get("producer", "crab") for e in head["errors"]}
     covered = set()
-    # A built-in family skipped for a missing parser, or partly unparsed (SQL in another dialect),
-    # has no evidence that its findings were fixed.
-    unevaluated = (any(scope["status"] == "partial"
-                       or (scope["status"] == "skipped" and scope["reasons"] != ["not_applicable"])
-                       for scope in head.get("parser_coverage", {}).values())
-                   or "parser_not_installed" in head.get("container_coverage", {}).get("compose", {})
-                   .get("reasons", []))
-    if base.get("tool") == head.get("tool") and "crab" not in blocked and not unevaluated:
+    if base.get("tool") == head.get("tool") and "crab" not in blocked and not builtin_unevaluated(head):
         covered.add(("crab", None))
     for producer in {entry["producer"] for entry in head["imports"]} - blocked:
         old = [e for e in base.get("imports", []) if e["producer"] == producer]
