@@ -91,6 +91,10 @@ def package_segments(finding):
 
 def synthetic_uri(finding):
     """Stable pseudo-path; the package segment keeps GitLab and GitHub identities distinct per package."""
+    if rendered := finding.get("rendered_compose"):
+        # A synthetic deployment/service URI, not a path in the scanned checkout.
+        return "/".join(["crab-compose-rendered", quote(rendered["deployment"], safe=""),
+                         quote(finding["resource"], safe="")])
     segments = package_segments(finding)
     if finding.get("image_digest"):
         return "/".join(["crab-image", finding["image_digest"].replace(":", "-"), *segments])
@@ -116,6 +120,12 @@ def build_location(finding):
         return _file_location(path, region), not finding.get("line")
     result = {"physicalLocation": {"artifactLocation": {"uri": synthetic_uri(finding)},
                                    "region": {"startLine": 1}}}
+    if rendered := finding.get("rendered_compose"):
+        result["logicalLocations"] = [{"kind": "module", "name": finding["resource"],
+                                       "fullyQualifiedName": rendered["deployment"] + "/" + finding["resource"]}]
+        # Keep startLine 1 on the synthetic path for code-scanning consumers; the actual
+        # input line is a separate property and never a checkout line.
+        return result, True
     logical = {"kind": "module"}
     reference = summary.package_ref(finding)
     if reference:
@@ -131,6 +141,9 @@ def build_location(finding):
 
 def result_properties(finding, approximate):
     properties = {"category": finding["category"], "kind": finding["kind"]}
+    if rendered := finding.get("rendered_compose"):
+        properties.update(renderedDeployment=rendered["deployment"], renderedService=finding["resource"],
+                          renderedLine=rendered["line"])
     if finding.get("cwe"):
         properties["cwe"] = list(finding["cwe"])
     reference = summary.package_ref(finding)
@@ -219,6 +232,8 @@ def render(report):
             "partialFingerprints": {"crab/v2": finding["fingerprint"]},
             "properties": result_properties(finding, approximate),
         }
+        if finding.get("rendered_compose"):
+            result["message"]["text"] += " (" + summary.location(finding) + ")"
         if finding.get("data_flow"):
             steps = [{"location": _file_location(step["path"], {"startLine": step["line"]})}
                      for step in finding["data_flow"]]

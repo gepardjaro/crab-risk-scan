@@ -8,7 +8,7 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import delete, select
 
-from . import history, service
+from . import history, posture, service
 from .api_scans import choices
 from .auth import (Paging, Principal, get_db, get_principal, load_project, project_role, require_admin,
                    require_session, visible_projects)
@@ -37,6 +37,10 @@ class ProjectPatch(Body):
     repository_url: str | None = None
     default_branch: str | None = Field(None, max_length=256)
     scan_path: str | None = Field(None, max_length=4096)
+
+
+class PostureBody(Body):
+    scan_id: int = Field(ge=1, le=2**31 - 1)
 
 
 class MemberBody(Body):
@@ -70,11 +74,23 @@ class SchedulePatch(Body):
     enabled: bool | None = None
 
 
-def project_item(db, principal, project, latest=None):
+def project_item(db, principal, project, scans=(None, None)):
+    latest, current = scans
     return {"id": project.id, "key": project.key, "name": project.name, "repository_url": project.repository_url,
             "default_branch": project.default_branch, "scan_path": project.scan_path,
             "created_at": iso(project.created_at), "role": project_role(db, principal, project),
-            "latest_scan": latest}
+            "latest_scan": latest, "posture_scan": current}
+
+
+def scan_summaries(db, projects):
+    """{project id: (latest scan summary, posture scan summary)}, one summary query for both."""
+    keys = {project.id: project.key for project in projects}
+    latest = service.latest_scans(db, list(keys))
+    current = service.posture_scans(db, list(keys))
+    unique = {scan.id: scan for scan in [*latest.values(), *current.values()]}
+    items = {item["id"]: item for item in service.summaries(db, list(unique.values()), keys)}
+    return {pid: (items[latest[pid].id] if pid in latest else None, items[current[pid].id] if pid in current else None)
+            for pid in keys}
 
 
 def check_repository(url):
@@ -122,11 +138,8 @@ def body_limit(settings):
 @router.get("/projects")
 def list_projects(paging: Paging = Depends(), db=Depends(get_db), principal: Principal = Depends(get_principal)):
     projects, total = paging.apply(db, visible_projects(principal).order_by(Project.key))
-    keys = {project.id: project.key for project in projects}
-    latest = service.latest_scans(db, list(keys))
-    scans = list(latest.values())
-    by_project = {scan.project_id: item for scan, item in zip(scans, service.summaries(db, scans, keys))}
-    return {"items": [project_item(db, principal, project, by_project.get(project.id)) for project in projects],
+    scans = scan_summaries(db, projects)
+    return {"items": [project_item(db, principal, project, scans[project.id]) for project in projects],
             "total": total}
 
 
@@ -146,15 +159,14 @@ def create_project(body: ProjectCreate, request: Request, db=Depends(get_db),
     return project_item(db, principal, project)
 
 
-def latest_summary(db, project):
-    scan = service.latest_scans(db, [project.id]).get(project.id)
-    return service.scan_summary(db, scan, project.key) if scan else None
+def project_scans(db, project):
+    return scan_summaries(db, [project])[project.id]
 
 
 @router.get("/projects/{key}")
 def get_project(key: str, db=Depends(get_db), principal: Principal = Depends(get_principal)):
     project = load_project(db, principal, key)
-    return project_item(db, principal, project, latest_summary(db, project))
+    return project_item(db, principal, project, project_scans(db, project))
 
 
 @router.patch("/projects/{key}")
@@ -177,7 +189,17 @@ def update_project(key: str, body: ProjectPatch, request: Request, db=Depends(ge
         project.scan_path = service.validate_scan_path(body.scan_path, request.app.state.settings.scan_roots)
     project.updated_at = utcnow()
     db.commit()
-    return project_item(db, principal, project, latest_summary(db, project))
+    return project_item(db, principal, project, project_scans(db, project))
+
+
+@router.put("/projects/{key}/posture")
+def set_posture(key: str, body: PostureBody, db=Depends(get_db), principal: Principal = Depends(get_principal)):
+    """Make a scan the posture scan that dashboards show; later scans are decided against it again."""
+    require_session(principal)
+    project = load_project(db, principal, key, "maintainer")
+    posture.choose(db, project, body.scan_id)
+    db.commit()
+    return project_item(db, principal, project, project_scans(db, project))
 
 
 @router.delete("/projects/{key}", status_code=204)

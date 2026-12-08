@@ -159,6 +159,11 @@ def line_span(finding):
 
 
 def location(finding):
+    runtime = finding.get("runtime_assessment")
+    if runtime:
+        return f'{runtime["target"]} ({runtime["scope"]}, check {runtime["check"]})'
+    if rendered := finding.get("rendered_compose"):
+        return f"rendered {rendered['deployment']}, service {finding.get('resource', '?')}, line {rendered['line']}"
     path = checkout_path(finding)
     if path:
         span = line_span(finding)

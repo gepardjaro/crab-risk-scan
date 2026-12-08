@@ -46,17 +46,18 @@ Token: `{id, name, scopes, project: KEY|null, prefix, created_by, created_at, la
 
 | Method and path | Body | Response | Permission |
 |---|---|---|---|
-| GET /projects | | Project items with `latest_scan` | visible projects |
+| GET /projects | | Project items with `latest_scan` and `posture_scan` | visible projects |
 | POST /projects | `{key, name, repository_url?, default_branch?, scan_path?}` | 201 Project | admin |
 | GET /projects/{key} | | Project | viewer |
 | PATCH /projects/{key} | any of `{name, repository_url, default_branch, scan_path}` | Project | maintainer; `scan_path` admin only (403 otherwise) |
 | DELETE /projects/{key} | | 204 | admin |
+| PUT /projects/{key}/posture | `{scan_id}` | Project | maintainer, signed-in user only |
 | GET /projects/{key}/members | | `{user_id, username, role}` items | maintainer |
 | GET /projects/{key}/candidates?q=TEXT | | `{items: [{id, username}]}`, active users by case-insensitive prefix, at most 20 | maintainer |
 | PUT /projects/{key}/members/{user_id} | `{role: "maintainer"\|"viewer"}` | Member | maintainer |
 | DELETE /projects/{key}/members/{user_id} | | 204 | maintainer |
 
-Project: `{id, key, name, repository_url, default_branch, scan_path, created_at, role, latest_scan}`. `role` is the caller's effective role: `admin`, `maintainer`, `viewer` or null. Keys are 1 to 64 characters of lowercase letters, digits, `.`, `_` and `-`. `scan_path` is an absolute directory inside `CRAB_SCAN_ROOTS`, or null; an empty value clears it.
+Project: `{id, key, name, repository_url, default_branch, scan_path, created_at, role, latest_scan, posture_scan}`. `latest_scan` is the newest stored scan and `posture_scan` the scan dashboards show (see [Dashboards](#dashboards)); both are ScanSummary or null. `PUT /projects/{key}/posture` makes a scan of the project the posture scan and decides every later scan against it again before it answers; it answers 404 for a scan of another project, and 409 while older scans wait for their posture decision or later scans stored before schema 3 wait for history processing. `role` is the caller's effective role: `admin`, `maintainer`, `viewer` or null. Keys are 1 to 64 characters of lowercase letters, digits, `.`, `_` and `-`. `scan_path` is an absolute directory inside `CRAB_SCAN_ROOTS`, or null; an empty value clears it.
 
 ## Scans
 
@@ -149,8 +150,15 @@ Schedule: `{id, project, cron, source, options, enabled, next_run_at, last_run_a
 | GET /dashboard | `days` (1-365, default 30) | Organization dashboard | visible projects |
 | GET /projects/{key}/dashboard | `days` | Project dashboard | viewer |
 
-Organization dashboard: `{projects, scans, counts, categories, policy: {passed, failed, incomplete}, projects_summary: [{key, name, latest_scan}], trend: [{date, counts}], top_rules: [{producer, rule, count}], top_packages: [{name, version, purl, count}]}`. Counts, categories, policy states and the top ten lists cover each visible project's latest scan with current exceptions. `trend` has one entry per day; each day sums the latest scan of every project up to that day.
+Dashboards show each project's **posture scan** rather than its newest scan, so a job that ran fewer engines, or whose engines failed, does not replace the project's figures. A new scan replaces the posture scan when:
 
-Project dashboard: `{project, latest_scan, scans, counts, categories, policy, trend, top_rules, top_packages, recent_scans}` with up to ten recent ScanSummary items.
+- it is on the project's `default_branch`, has no branch, or the project has no default branch; and
+- it evaluated every producer the posture scan evaluated. A producer counts as evaluated when the scan's built-in rules ran without a `crab` error or a missing parser (`crab`), or when its `origin: "engine"` import is `complete` or `partial` (engines in the CRAB registry only; report and manifest imports and `trivy-image` never count). A producer the new scan skipped as `not_applicable` or `no_packages` still counts when the scan read at least one file of the same target, repository and scan root. A scan of zero files evaluates nothing.
+
+A project's first scan always becomes its posture scan, and so does the first eligible scan after the posture scan left the default branch. Equal coverage is enough, so a full scan always replaces an earlier full scan. The decision is made once, when the scan is stored, and kept: changing `default_branch` affects later scans only. Maintainers can choose another posture scan with `PUT /projects/{key}/posture`, for example after an engine was removed from the runner image for good. Coverage is taken from the stored report as uploaded, so anyone who may upload to a project can set a broad posture baseline, for example a report that claims every engine completed; later scans that evaluate less then do not replace it until a maintainer chooses another posture scan.
+
+Organization dashboard: `{projects, scans, counts, categories, policy: {passed, failed, incomplete}, projects_summary: [{key, name, latest_scan, posture_scan}], trend: [{date, counts}], top_rules: [{producer, rule, count}], top_packages: [{name, version, purl, count}]}`. Counts, categories, policy states and the top ten lists cover each visible project's posture scan with current exceptions. `trend` has one entry per day; each day sums the posture scan of every project up to that day.
+
+Project dashboard: `{project, latest_scan, posture_scan, posture_gap, scans, counts, categories, policy, trend, top_rules, top_packages, recent_scans}` with up to ten recent ScanSummary items. `posture_gap` is null when the two scans are the same. Otherwise it is `{reasons, missing_producers}`: `reasons` holds `branch` when the latest scan is off the default branch and `missing_producers` when it did not evaluate the producers listed in `missing_producers`; it can be empty when the posture scan was chosen by a maintainer or the default branch changed since.
 
 [Server deployment](server.md) · [WebUI](webui.md) · [CI runner](ci.md) · [Report schema](reporting.md)

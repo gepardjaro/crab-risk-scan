@@ -9,7 +9,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from . import engines, integrity, netpolicy, ownership, rawreports, reports
+from . import engines, integrity, netpolicy, ownership, rawreports, rendered_compose, reports, runtime_bench
 from .compose import (DEFAULT_ADMIN_PORTS, ComposeSettings, inspect_compose, is_compose, parse_admin_ports,
                       parse_hardening)
 from .evidence import LEVELS, token
@@ -76,9 +76,12 @@ class ScanOptions:
     image_sbom: bool = False
     network_policy: netpolicy.NetworkPolicy | None = None
     compose: ComposeSettings = field(default_factory=ComposeSettings)
+    compose_rendered: Path | None = None
+    compose_metadata: dict | None = None
     engine_manifest: integrity.Manifest | None = None
     ownership: "ownership.Settings | None" = None  # quoted: the field name shadows the module in the class body
     keep_raw: Path | None = None
+    runtime_bench: tuple | None = None
 
 
 @dataclass
@@ -340,6 +343,14 @@ def add_scan_arguments(parser):
     for producer in IMPORT_PRODUCERS:
         imports.add_argument("--" + producer, dest="imports", type=Path, action=_import_action(producer),
                              default=[], metavar="REPORT", help=f"import a saved {producer} report (repeatable)")
+    imports.add_argument("--docker-bench", type=Path, action="append", default=[], metavar="JSON",
+                         help="import saved Docker Bench for Security 1.6.0 evidence (repeatable)")
+    imports.add_argument("--docker-bench-target", metavar="host:ID|workload:ID",
+                         help="operator-supplied stable, nonsecret assessment identity")
+    imports.add_argument("--docker-bench-expect", type=runtime_bench.expected, metavar="CHECKS",
+                         help="explicit comma-separated expected check IDs")
+    imports.add_argument("--docker-bench-max-age", type=int, default=30, metavar="DAYS",
+                         help="maximum assessment age (default 30)")
     imports.add_argument("--run-manifest", type=Path, metavar="FILE", help="versioned scanner inputs and status")
     parser.add_argument("--revision", type=identifier, help="snapshot identity for correlation")
     parser.add_argument("--branch", type=identifier, help="branch name")
@@ -356,6 +367,12 @@ def add_scan_arguments(parser):
                         help="expected immutable manifest digest or Docker config ID of the base")
     parser.add_argument("--discover-images", action="store_true",
                         help="require local archive coverage for all discovered image references")
+    parser.add_argument("--compose-rendered", type=Path, metavar="FILE",
+                        help="explicit pre-rendered Compose deployment outside the scanned checkout")
+    parser.add_argument("--compose-deployment", metavar="ID", help="stable identity of the rendered deployment")
+    parser.add_argument("--compose-profile", action="append", default=[], metavar="NAME",
+                        help="record selected profiles (repeatable); no profile resolution is performed")
+    parser.add_argument("--compose-provenance", metavar="ID", help="optional nonsecret provenance label")
     parser.add_argument("--compose-hardening", type=compose_hardening, default=frozenset(), metavar="CHECKS",
                         help="also check Compose services for missing hardening: all or a comma list of "
                              "no-new-privileges, read-only, memory-limit, cpu-limit (default: off)")
@@ -495,7 +512,13 @@ def options_from_args(args):
         kev=args.kev, offline=args.offline, cache_dir=args.cache_dir, engine_paths=paths,
         engine_timeout=args.engine_timeout, mojo_grammar=grammar, network_policy=policy,
         compose=ComposeSettings(args.compose_hardening, args.compose_admin_ports),
+        compose_rendered=args.compose_rendered,
+        compose_metadata=rendered_compose.settings(args.compose_rendered, args.compose_deployment,
+                                                   args.compose_profile, args.compose_provenance),
         ownership=ownership_settings(args), keep_raw=keep_raw,
+        runtime_bench=runtime_bench.settings(getattr(args, "docker_bench", []),
+            getattr(args, "docker_bench_target", None), getattr(args, "docker_bench_expect", None),
+            getattr(args, "docker_bench_max_age", 30), directory),
         engine_manifest=load_engine_manifest(args.engine_manifest, directory, conflicts=bool(paths)))
 
 
@@ -603,6 +626,11 @@ def execute(options):
     images = Inventory()
     local = scan(root, grammar=options.mojo_grammar, strict=options.engines == "all",
                  compose=options.compose, images=images, discover_images=options.discover_images)
+    if options.compose_rendered is not None:
+        metadata = options.compose_metadata or rendered_compose.settings(options.compose_rendered, None, [], None)
+        rendered_compose.analyze(options.compose_rendered, root, metadata, options.compose, local)
+    if options.runtime_bench:
+        runtime_bench.collect(options.runtime_bench, local)
     sboms = {}
     inventory = options.inventory
     raw_error = None

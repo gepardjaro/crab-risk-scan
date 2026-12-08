@@ -224,6 +224,7 @@ def job_scan_root(source):
 def store_scan(db, project, report, *, sbom=None, source="upload", ci=None, job_id=None, scanned_at=None,
                upload_id=None, scan_root=None, report_sha256=None):
     from .history import coverage_subset, finding_columns, ingest
+    from .posture import decide
     lock_project(db, project.id)
     comparison = report.get("comparison")
     now = utcnow()
@@ -256,6 +257,8 @@ def store_scan(db, project, report, *, sbom=None, source="upload", ci=None, job_
     for batch in chunks(rows):
         db.execute(Finding.__table__.insert(), batch)
     ingest(db, scan)
+    # Decides the new scan unless older undecided scans remain beyond this batch; those wait for the schedule loop.
+    decide(db, project)
     return scan
 
 
@@ -386,6 +389,28 @@ def latest_scans(db, project_ids):
         for scan in db.scalars(select(Scan).where(Scan.id.in_(ids))):
             latest[scan.project_id] = scan
     return latest
+
+
+def not_rejected():
+    """Posture candidates: scans that replaced the posture scan, or are still undecided. Undecided
+    scans follow every decided one, so the newest candidate is the posture scan, or for a short
+    while after an upgrade the newest scan."""
+    return or_(Scan.posture.is_(True), Scan.posture.is_(None))
+
+
+def posture_scans(db, project_ids):
+    """Each project's posture scan: the newest scan that covered what the previous posture scan
+    evaluated (see posture.py). Falls back to the latest scan."""
+    if not project_ids:
+        return {}
+    result = {}
+    for batch in chunks(project_ids):
+        ids = select(func.max(Scan.id)).where(Scan.project_id.in_(batch), not_rejected()).group_by(Scan.project_id)
+        for scan in db.scalars(select(Scan).where(Scan.id.in_(ids))):
+            result[scan.project_id] = scan
+    missing = [project_id for project_id in project_ids if project_id not in result]
+    result.update(latest_scans(db, missing))
+    return result
 
 
 # Exceptions -----------------------------------------------------------------------------------
@@ -887,7 +912,7 @@ def _sum(entries):
 
 
 def trend(db, project_ids, days, day=None):
-    """Daily totals over the window: per day, the latest scan of each project up to that day."""
+    """Daily totals over the window: per day, the posture scan of each project up to that day."""
     end = utcnow().date()
     start = end - timedelta(days=days - 1)
     if not project_ids:
@@ -895,10 +920,10 @@ def trend(db, project_ids, days, day=None):
     window_start = datetime.combine(start, time())
     history = {}
     for batch in chunks(project_ids):
-        before = select(func.max(Scan.id)).where(Scan.project_id.in_(batch), Scan.created_at < window_start) \
-            .group_by(Scan.project_id)
+        before = select(func.max(Scan.id)).where(Scan.project_id.in_(batch), Scan.created_at < window_start,
+                                                 not_rejected()).group_by(Scan.project_id)
         rows = db.execute(select(Scan.id, Scan.project_id, Scan.created_at).where(
-            Scan.project_id.in_(batch), or_(Scan.created_at >= window_start, Scan.id.in_(before)))
+            Scan.project_id.in_(batch), not_rejected(), or_(Scan.created_at >= window_start, Scan.id.in_(before)))
             .order_by(Scan.id)).all()
         for scan_id, project_id, created in rows:
             history.setdefault(project_id, []).append((scan_id, created.date()))
@@ -920,17 +945,20 @@ def trend(db, project_ids, days, day=None):
 
 
 def breakdown(db, projects, days):
-    """Counts, categories, policy states and top lists over each project's latest scan."""
+    """Counts, categories, policy states and top lists over each project's posture scan."""
     day = today()
     keys = {project.id: project.key for project in projects}
     latest = latest_scans(db, list(keys))
-    scans = [latest[pid] for pid in keys if pid in latest]
-    latest_summaries = {scan.project_id: item for scan, item in zip(scans, summaries(db, scans, keys, day))}
-    counts, categories = _sum(latest_summaries.values())
+    posture = posture_scans(db, list(keys))
+    unique = {scan.id: scan for scan in [*latest.values(), *posture.values()]}
+    items = {item["id"]: item for item in summaries(db, list(unique.values()), keys, day)}
+    latest_summaries = {pid: items[scan.id] for pid, scan in latest.items()}
+    posture_summaries = {pid: items[scan.id] for pid, scan in posture.items()}
+    counts, categories = _sum(posture_summaries.values())
     policy = {"passed": 0, "failed": 0, "incomplete": 0}
-    for item in latest_summaries.values():
+    for item in posture_summaries.values():
         policy[item["status"]] += 1
-    scan_ids = [scan.id for scan in scans]
+    scan_ids = [scan.id for scan in posture.values()]
     rules = _top(db, scan_ids, (Finding.producer, Finding.rule), (), day)
     packages = _top(db, scan_ids, (Finding.package_name, Finding.package_version, Finding.package_purl),
                     (Finding.package_name.is_not(None),), day)
@@ -939,7 +967,7 @@ def breakdown(db, projects, days):
         total_scans += db.scalar(select(func.count()).select_from(Scan).where(Scan.project_id.in_(batch))) or 0
     return {
         "projects": len(projects), "scans": total_scans, "counts": counts, "categories": categories,
-        "policy": policy, "latest": latest_summaries,
+        "policy": policy, "latest": latest_summaries, "posture": posture_summaries,
         "trend": trend(db, list(keys), days, day),
         "top_rules": [{"producer": producer, "rule": rule, "count": count} for (producer, rule), count in rules],
         "top_packages": [{"name": name, "version": version, "purl": purl, "count": count}
