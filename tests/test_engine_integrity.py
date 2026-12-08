@@ -251,6 +251,13 @@ class GenerationAndStrictScanTests(Installation):
             dest.rename(moved)
             link(moved, dest, directory=True)
         cases["installation folder replaced by a link"] = relocated
+
+        def bin_relocated(dest):
+            copy = self.base / f"bin-copy-{CANARY}"
+            shutil.copytree(dest / "bin", copy, symlinks=True)
+            shutil.rmtree(dest / "bin")
+            link(copy, dest / "bin", directory=True)
+        cases["bin folder replaced by a link to an identical copy"] = bin_relocated
         for index, (case, tamper) in enumerate(cases.items()):
             with self.subTest(case):
                 dest, manifest, _ = self.install(["gitleaks"], self.base / f"engines-{index}",
@@ -298,6 +305,32 @@ class GenerationAndStrictScanTests(Installation):
         code, report, stderr = self.scan(manifest)
         self.assertEqual((code, self.imported(report, "gitleaks")["reason"]), (2, "manifest_outdated"))
         self.assertEqual(marks(self.markers["gitleaks"]), [])
+        self.assertEqual(marks(self.markers["decoy"]), [])
+
+    @unittest.skipUnless(os.name == "posix", "POSIX ownership and modes")
+    def test_folder_protection_is_rechecked_at_every_launch(self):
+        above = self.base / "above"
+        above.mkdir(mode=0o700)
+        previous = os.umask(0o002)
+        try:
+            # Folders the installer creates stay protected even when the umask grants group write access.
+            dest, manifest, _ = self.install(["gitleaks"], above / "engines", self.base / "protected.json")
+        finally:
+            os.umask(previous)
+        self.assertEqual(self.scan(manifest)[0], 1)
+        for folder, mode in ((dest / "bin", 0o775), (dest / "bin", 0o757), (dest, 0o775), (above, 0o770)):
+            with self.subTest(folder=folder.name, mode=oct(mode)):
+                original = folder.stat().st_mode & 0o7777
+                folder.chmod(mode)
+                try:
+                    self.markers["gitleaks"].unlink(missing_ok=True)
+                    code, report, stderr = self.scan(manifest)
+                    self.assertEqual((code, self.imported(report, "gitleaks")["reason"]), (2, "integrity_failed"))
+                    self.assertIn("can be changed by other users", stderr)
+                    self.assertEqual(marks(self.markers["gitleaks"]), [])
+                finally:
+                    folder.chmod(original)
+                self.assertEqual(self.scan(manifest)[0], 1)
         self.assertEqual(marks(self.markers["decoy"]), [])
 
 
@@ -434,7 +467,7 @@ class SbomTests(Installation):
 
 
 class PowerShellTests(Installation):
-    def test_module_and_runtime_are_recorded_and_verified(self):
+    def module_installation(self):
         nupkg = io.BytesIO()
         with zipfile.ZipFile(nupkg, "w") as bundle:
             bundle.writestr("PSScriptAnalyzer.psd1", "@{ ModuleVersion = '1.24.0' }\n")
@@ -450,6 +483,10 @@ class PowerShellTests(Installation):
         pwsh.write_bytes(executable(program(self.markers["pwsh"], "1.24.0")))
         pwsh.chmod(0o755)
         (runtime / "System.Management.Automation.dll").write_bytes(b"MZ")
+        return runtime, pwsh
+
+    def test_module_and_runtime_are_recorded_and_verified(self):
+        runtime, pwsh = self.module_installation()
         _, manifest, lines = self.install(["psscriptanalyzer"], self.base / "unrecorded", self.base / "none.json")
         self.assertTrue(any("pass --pwsh" in line for line in lines))
         dest, manifest, _ = self.install(["psscriptanalyzer"], pwsh=pwsh)
@@ -472,6 +509,38 @@ class PowerShellTests(Installation):
             self.assertEqual(rows["psscriptanalyzer"], "integrity_failed")
             self.assertNotIn(CANARY, stderr.getvalue())
         self.assertEqual(marks(self.markers["pwsh"]), ["-NoLogo"])
+
+    def test_tree_roots_and_the_folders_above_them_are_rechecked(self):
+        runtime, pwsh = self.module_installation()
+        dest, manifest, _ = self.install(["psscriptanalyzer"], pwsh=pwsh)
+        loaded = integrity.load(manifest, platform=self.platform)
+        engines.verify_engine(loaded, "psscriptanalyzer")
+        module = dest / "modules" / "PSScriptAnalyzer"
+
+        def refused(problem):
+            with self.assertRaises(integrity.IntegrityError) as caught:
+                engines.verify_engine(loaded, "psscriptanalyzer")
+            self.assertEqual(caught.exception.reason, "integrity_failed")
+            self.assertIn(problem, str(caught.exception))
+            self.assertNotIn(CANARY, str(caught.exception))
+
+        if os.name == "posix":
+            for folder in (module / "1.24.0", module, dest / "modules", runtime):
+                with self.subTest(folder=folder.name):
+                    original = folder.stat().st_mode & 0o7777
+                    folder.chmod(0o775)
+                    try:
+                        refused("can be changed by other users")
+                    finally:
+                        folder.chmod(original)
+                    engines.verify_engine(loaded, "psscriptanalyzer")
+        # An identical copy behind a link still moves the files out of the protected installation.
+        copy = self.base / f"module-copy-{CANARY}"
+        shutil.copytree(module, copy)
+        shutil.rmtree(module)
+        link(copy, module, directory=True)
+        refused("was replaced by a link")
+        self.assertEqual(marks(self.markers["pwsh"]), [])
 
 
 class PipEngineTests(Installation):

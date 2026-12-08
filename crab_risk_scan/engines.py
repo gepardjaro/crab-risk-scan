@@ -980,6 +980,17 @@ def _archive_limits(count, size):
         raise EngineError("archive exceeds the member or expanded size limit")
 
 
+def _make_folders(path):
+    """Create missing folders without group or other write access, whatever the umask: strict mode refuses
+    installation folders that others can change."""
+    missing = []
+    while not path.exists():
+        missing.append(path)
+        path = path.parent
+    for folder in reversed(missing):
+        folder.mkdir(mode=0o755, exist_ok=True)
+
+
 def _write_file(path, stream, mode):
     """Write atomically and return the manifest record of the bytes written."""
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -1036,10 +1047,11 @@ def _install_module(tool, entry, asset, dest, opener):
     with tempfile.TemporaryDirectory(dir=dest) as scratch:
         archive = download(asset["url"], asset["sha256"], Path(scratch) / "download", opener=opener)
         staging = Path(scratch) / "module"
+        staging.mkdir(mode=0o755)
         written = extract(archive, asset.get("format", "zip"), None, staging)
         if folder.exists():
             shutil.rmtree(folder)
-        folder.parent.mkdir(parents=True, exist_ok=True)
+        _make_folders(folder.parent)
         shutil.move(str(staging), str(folder))
     tree = dict(written)
     for relative in written:
@@ -1064,7 +1076,7 @@ def _install_pip(tool, entry, dest, opener=urllib.request.urlopen, record=False)
     venv = dest / "venvs" / tool
     if venv.exists():
         shutil.rmtree(venv)
-    venv.parent.mkdir(parents=True, exist_ok=True)
+    _make_folders(venv.parent)
     # On POSIX the venv stays private until it is recorded, so nobody else can add files to it meanwhile.
     venv.mkdir(mode=0o700 if os.name == "posix" else 0o777)
     # -I and a private working directory keep a checkout in the current directory off sys.path,
@@ -1085,7 +1097,7 @@ def _install_pip(tool, entry, dest, opener=urllib.request.urlopen, record=False)
                         *links, "--require-hashes", "--no-deps", "--only-binary", ":all:", "-r", str(requirements)],
                        check=True, stdin=subprocess.DEVNULL, cwd=dest)
     shim = dest / "bin" / executable_name(tool)
-    shim.parent.mkdir(parents=True, exist_ok=True)
+    _make_folders(shim.parent)
     if os.name == "nt":
         launcher = scripts / executable_name(tool)
         if launcher.is_file():
@@ -1150,7 +1162,7 @@ def install(dest, names=None, platform_key=None, *, lock=None, opener=urllib.req
     unknown = [n for n in names if n not in lock]
     if unknown:
         raise EngineError(f"unknown engine {', '.join(unknown)}")
-    (dest / "bin").mkdir(parents=True, exist_ok=True)
+    _make_folders(dest / "bin")
     previous = None
     if manifest is not None:
         manifest = Path(os.path.abspath(manifest))

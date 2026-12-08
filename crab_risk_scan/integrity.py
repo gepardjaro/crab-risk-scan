@@ -207,7 +207,10 @@ class Manifest:
 
         `layout` comes from CRAB's code: the record must cover exactly the files and trees the installer
         writes. The shared bin folder must hold only recorded files, because a planted library next to an
-        executable can be loaded by it. `check_bin=False` skips that listing while a refresh adds engines."""
+        executable can be loaded by it. `check_bin=False` skips that listing while a refresh adds engines.
+        Folder protection is rechecked every time: the installation and runtime folders with every folder
+        above them, and every folder from the installation down to bin and each tree root, which must be
+        real directories. This narrows, but cannot close, the window between this check and the launch."""
         record = self.engines.get(tool)
         if record is None:
             raise IntegrityError("not_in_manifest", f"engine integrity: {tool} is not recorded in the engine manifest; "
@@ -223,10 +226,15 @@ class Manifest:
         if not disjoint(installation, target) or os.path.realpath(installation) != installation \
                 or not os.path.isdir(installation):
             fail("installation folder", "moved, is a link or overlaps the scanned directory")
+        if not protected(installation):
+            fail("installation folder", "or a folder above it can be changed by other users")
         if runtime and (not disjoint(runtime["root"], target) or os.path.realpath(runtime["root"]) != runtime["root"]):
             fail("PowerShell runtime", "moved, is a link or overlaps the scanned directory")
+        if runtime and not protected(runtime["root"]):
+            fail("PowerShell runtime", "folder or a folder above it is missing or can be changed by other users")
         budget = Budget()
         try:
+            _check_folders(fail, installation, record)
             bin_folder = os.path.join(installation, "bin")
             names = set(os.listdir(bin_folder))
             if check_bin and names != set(self.document["bin"]) or any(
@@ -252,6 +260,30 @@ def _role(relative):
     return {"venvs": "virtual environment", "modules": "module"}.get(relative.split("/", 1)[0], "installation")
 
 
+def _check_folders(fail, installation, record):
+    """The folders between the installation and its recorded files and trees, bin included, checked parents
+    first. Each must be a real directory, not a link or junction, so recorded paths cannot be redirected."""
+    folders = {"bin"}
+    for relative in [*record["files"], *record["trees"]]:
+        folders.update(parent.as_posix() for parent in PurePosixPath(relative).parents if parent.parts)
+    for relative in sorted(folders, key=lambda folder: folder.count("/")):
+        _directory(fail, "engine folder" if relative == "bin" else _role(relative) + " folder",
+                   Path(installation, relative))
+
+
+def _directory(fail, role, path):
+    """A real directory that only its owner, root or this user, can change. Checked at every verification:
+    protection granted at installation time can be withdrawn later."""
+    try:
+        info = os.lstat(path)
+    except FileNotFoundError:
+        fail(role, "is missing")
+    if _kind(info) != "dir":
+        fail(role, "was replaced by a link or another file")
+    if os.name == "posix" and (info.st_uid not in (0, os.geteuid()) or info.st_mode & 0o022):
+        fail(role, "can be changed by other users")
+
+
 def _failure(tool):
     def fail(role, problem):
         raise IntegrityError("integrity_failed", f"engine integrity: {tool}: the {role} {problem}; {REMEDY}")
@@ -275,11 +307,7 @@ def _check(fail, role, path, expected, budget):
 
 def _check_tree(fail, role, root, expected, budget):
     """Compare the complete listing first, so unexpected entries are never opened, then the contents."""
-    try:
-        if _kind(os.lstat(root)) != "dir":
-            fail(role, "was replaced by a link or another file")
-    except FileNotFoundError:
-        fail(role, "is missing")
+    _directory(fail, role, root)
     actual = {}
     try:
         for relative, path, info in _walk(root, budget):
