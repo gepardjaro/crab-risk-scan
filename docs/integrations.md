@@ -95,7 +95,7 @@ CRAB validates metadata, stored blob digests where available and decoded layer D
 
 `image_archives` records the input ordinal, identity kind, digest, platform and capability results for each distinct image, or a reason for a rejected input. The configuration check runs with `--engines none`. Select `--engines trivy-image` to require package scanning. Trivy receives `--input` and offline flags, and its reported ImageID must match the verified configuration. The original `--image REF` option still requests a separate reference scan.
 
-`--image-sbom` requires one archive and scopes Syft and package links to that image. Ordinary `--sbom` still inventories the checkout. Image secret scanning is tracked in [#76](https://github.com/jarhu/crab-risk-scan/issues/76) and appears as `unsupported`. Repository Gitleaks findings provide no evidence about image layers.
+`--image-sbom` requires one archive and scopes Syft and package links to that image. Image configuration labels, which Syft copies into CycloneDX metadata as `syft:image:labels:*` properties, are removed like tags. Ordinary `--sbom` still inventories the checkout. Image secret scanning is tracked in [#76](https://github.com/jarhu/crab-risk-scan/issues/76) and appears as `unsupported`. Repository Gitleaks findings provide no evidence about image layers.
 
 ## Installing engines
 
