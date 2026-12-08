@@ -151,6 +151,19 @@ class LiveEngineTests(unittest.TestCase):
             self.assertEqual({f["producer"] for f in report["findings"]}, {"crab", "shellcheck", "bandit"})
             self.assertIn(2, [len(g["observations"]) for g in report["groups"]])
 
+    def test_shellcheck_scans_shebang_only_scripts(self):
+        # Issue #163: extensionless scripts are selected by their shell shebang.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "hooks").mkdir()
+            (root / "hooks" / "pre-commit").write_text("#!/usr/bin/env bash\necho $HOME\n")
+            (root / "envs").write_text("#!/usr/bin/env -S bash -e\necho $HOME\n")
+            (root / "crlf").write_bytes(b"#!/bin/sh\r\necho $HOME\r\n")
+            (root / "tool").write_text("#!/usr/bin/env python3\nprint('ok')\n")
+            report = engine_run(self, root, "shellcheck", 1)
+        hits = {(f["rule"], f["path"]) for f in report["findings"] if f["producer"] == "shellcheck"}
+        self.assertEqual(hits, {("SC2086", "hooks/pre-commit"), ("SC2086", "envs"), ("SC2086", "crlf")})
+
     def test_auto_records_every_engine(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

@@ -20,6 +20,8 @@ Scripts that captured stdout from `admin create-token` must pass `--output-file 
 
 Output paths are now checked before writing ([output files and directories](reporting.md#output-files-and-directories)). These invocations fail with exit 2: an output folder or file reached through a symbolic link or junction inside the scanned directory, the CI workspace or the working directory; an existing destination that is a link, directory or special file; and on POSIX a link owned by another user. Pass a destination outside the checkout instead. New output directories are created with mode 0700, and `sbom --output` now creates a missing parent directory instead of failing. The GitHub Action writes to a new private folder under `$RUNNER_TEMP` unless `output-dir` is set; a chosen `output-dir` must be new or empty. The Azure Pipelines template refuses a non-empty results folder. The Jenkins scan stage fails when `ci` exits 2.
 
+ShellCheck now also receives extensionless files whose first line is a `sh`, `bash`, `dash` or `ksh` shebang, such as Git hooks ([issue #163](https://github.com/jarhu/crab-risk-scan/issues/163)). A target whose only shell scripts lack an extension previously recorded ShellCheck as `skipped/not_applicable`. Such a scan can now report new SC2046, SC2068, SC2086 or SC2294 findings or a `partial` row. Without ShellCheck installed, `auto` records `skipped/not_installed` and keeps the exit status, while `--engines all` or `--engines shellcheck` records `failed/not_installed` and exits 2.
+
 ## Decisions
 
 | Topic | Choice | Reason |

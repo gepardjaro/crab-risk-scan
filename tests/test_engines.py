@@ -1,4 +1,5 @@
 import contextlib
+import errno
 import functools
 import hashlib
 import http.server
@@ -7,6 +8,7 @@ import json
 import os
 import re
 import signal
+import stat
 import subprocess
 import sys
 import tarfile
@@ -176,6 +178,31 @@ class CommandTests(Folder):
         files = [a for c in commands for a in c.argv[c.argv.index("--") + 1:]]
         self.assertEqual(len(files), engines.SHELLCHECK_BATCH + 3)
         self.assertTrue(all(Path(f).is_relative_to(self.target) and f.endswith(".sh") for f in files))
+
+    def test_shellcheck_selects_shebang_only_scripts(self):
+        # Issue #163: extensionless scripts with only a shell shebang reach ShellCheck.
+        selected = {
+            "hooks/pre-commit": b"#!/usr/bin/env bash\necho $HOME\n",
+            "run": b"#!/bin/sh -e\n", "sp": b"#! /bin/sh\n", "d": b"#!/bin/dash\n", "k": b"#!/usr/bin/ksh\n",
+            "envs": b"#!/usr/bin/env -S bash -e\n", "envsp": b"#!/usr/bin/env -Sbash\n",
+            "envu": b"#!/usr/bin/env -u X bash\n", "envv": b"#!/usr/bin/env A=1 bash\n",
+            "nonascii": "#!/bin/bash # \u00e9\n".encode(), "crlf": b"#!/bin/sh\r\necho\r\n",
+            ".hook": b"#!/bin/sh\n", "a.sh": b"echo\n", "b.bats": b"x\n",
+        }
+        rejected = {
+            "py": b"#!/usr/bin/env python3\n", "z": b"#!/bin/zsh\n", "bb": b"#!/bin/busybox sh\n",
+            "plain": b"echo $HOME\n", "empty": b"", "late": b"\n#!/bin/sh\n", "bom": b"\xef\xbb\xbf#!/bin/sh\n",
+            "lead": b" #!/bin/sh\n", "long": b"#!/bin/sh" + b" " * engines.SHEBANG_LIMIT + b"\n",
+            "notes.txt": b"#!/bin/sh\n", "bare": b"#!\n", "envonly": b"#!/usr/bin/env\n",
+        }
+        for name, data in {**selected, **rejected}.items():
+            (self.target / name).parent.mkdir(parents=True, exist_ok=True)
+            (self.target / name).write_bytes(data)
+        ctx, (command,) = self.build("shellcheck")
+        argv = command.argv[command.argv.index("--") + 1:]
+        expected = [p for p in engines.inventory(self.target).paths if p in selected]
+        self.assertEqual(sorted(expected), sorted(selected))
+        self.assertEqual(argv, [str(self.target / p) for p in expected])
 
     def test_psscriptanalyzer(self):
         # Regression (#95): the run must not override the host execution policy on any platform.
@@ -403,6 +430,121 @@ class DiscoveryTests(Folder):
         self.assertTrue(all(meta["origin"] == "engine" for _, _, meta in auto))
         self.assertEqual(named, [("bandit", None, {"origin": "engine", "version": None, "rule_pack": "bandit-default",
                                                    "status": "failed", "reason": "not_installed"})])
+
+
+SHEBANG_CANARY = "CRAB-SHEBANG-CANARY-4d1e"
+
+
+class ShebangSelectionTests(Folder):
+    def write(self, name, data=b"#!/usr/bin/env bash\necho $HOME\n"):
+        path = self.target / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(data)
+        return path
+
+    def missing_engines(self):
+        empty = self.base / "empty"
+        empty.mkdir(exist_ok=True)
+        return mock.patch.dict(os.environ, {"CRAB_ENGINE_DIR": str(empty), "PATH": str(empty)})
+
+    def test_applicable_with_only_extensionless_scripts(self):
+        self.write("hooks/pre-commit")
+        options = ScanOptions(self.target, engines="shellcheck")
+        self.assertTrue(engines.REGISTRY["shellcheck"].applicable(engines.inventory(self.target), options))
+        with self.missing_engines(), tempfile.TemporaryDirectory() as work:
+            named = engines.run_engines(options, Path(work))
+            auto = engines.run_engines(ScanOptions(self.target, engines="auto"), Path(work))
+        self.assertEqual([(m["status"], m["reason"]) for _, _, m in named], [("failed", "not_installed")])
+        statuses = {producer: (meta["status"], meta.get("reason")) for producer, _, meta in auto}
+        self.assertEqual(statuses["shellcheck"], ("skipped", "not_installed"))
+
+    def test_probe_is_lazy_and_cached(self):
+        self.write("hooks/pre-commit")
+        self.write("plain", b"echo\n")
+        with mock.patch.object(engines, "_shell_shebang", wraps=engines._shell_shebang) as probe:
+            files = engines.inventory(self.target)
+            probe.assert_not_called()
+            self.assertEqual(files.paths, ["plain", "hooks/pre-commit"])
+            self.assertEqual(files.suffixes, {""})
+            self.assertEqual(files.names, {"plain", "pre-commit"})
+            for _ in range(3):
+                self.assertEqual(engines._shellcheck_files(files), ["hooks/pre-commit"])
+        self.assertEqual(probe.call_count, 2)
+        # Other engines never trigger the probe.
+        with mock.patch.object(engines, "_shell_shebang") as probe, self.missing_engines(), \
+                tempfile.TemporaryDirectory() as work:
+            engines.run_engines(ScanOptions(self.target, engines="bandit"), Path(work))
+        probe.assert_not_called()
+
+    def test_probe_rejects_special_and_swapped_files(self):
+        path = self.write("hook")
+        files = engines.inventory(self.target)
+        real_lstat, real_open, real_fstat = os.lstat, os.open, os.fstat
+
+        def device(target, *args, **kwargs):
+            result = real_lstat(target, *args, **kwargs)
+            if os.fspath(target) == str(path):
+                return os.stat_result((stat.S_IFCHR | 0o600, *tuple(result)[1:]))
+            return result
+
+        opened = []
+
+        def tracking_open(target, *args, **kwargs):
+            if os.fspath(target) == str(path):
+                opened.append(target)
+            return real_open(target, *args, **kwargs)
+
+        with mock.patch.object(os, "lstat", side_effect=device), mock.patch.object(os, "open", side_effect=tracking_open):
+            self.assertFalse(engines._shell_shebang(path))
+        self.assertEqual(opened, [])
+
+        def loop(target, *args, **kwargs):
+            if os.fspath(target) == str(path):
+                raise OSError(errno.ELOOP, "loop")
+            return real_open(target, *args, **kwargs)
+
+        with mock.patch.object(os, "open", side_effect=loop):
+            self.assertFalse(engines._shell_shebang(path))
+
+        def other_inode(fd):
+            values = list(real_fstat(fd))
+            values[stat.ST_INO] += 1
+            return os.stat_result(values)
+
+        with mock.patch.object(os, "fstat", side_effect=other_inode):
+            self.assertFalse(engines._shell_shebang(path))
+        self.assertTrue(engines._shell_shebang(path))
+        self.assertEqual(engines._shellcheck_files(files), ["hook"])
+
+    @unittest.skipUnless(hasattr(os, "symlink"), "requires symlinks")
+    def test_symlinked_scripts_are_not_selected(self):
+        outside = self.base / "outside"
+        outside.write_bytes(b"#!/bin/sh\n")
+        (self.target / "link").symlink_to(outside)
+        self.assertFalse(engines._shell_shebang(self.target / "link"))
+        self.assertEqual(engines._shellcheck_files(engines.inventory(self.target)), [])
+
+    @unittest.skipUnless(hasattr(os, "mkfifo"), "requires named pipes")
+    def test_fifo_does_not_block(self):
+        os.mkfifo(self.target / "pipe")
+        result = []
+        thread = threading.Thread(target=lambda: result.append(engines._shellcheck_files(engines.inventory(self.target))),
+                                  daemon=True)
+        thread.start()
+        thread.join(timeout=5)
+        self.assertFalse(thread.is_alive(), "shebang probe blocked on a FIFO")
+        self.assertEqual(result, [[]])
+
+    def test_shebang_text_not_in_report(self):
+        self.write("hooks/pre-commit", f"#!/bin/sh # {SHEBANG_CANARY}\necho $HOME\n".encode())
+        with self.missing_engines():
+            result = pipeline.execute(ScanOptions(self.target, engines="shellcheck", cache_dir=self.base / "cache"))
+        entry, = result.report["imports"]
+        self.assertEqual((entry["producer"], entry["status"], entry["reason"]), ("shellcheck", "failed", "not_installed"))
+        self.assertEqual(result.exit_code, 2)
+        summary = "\n".join(runner.summary_lines(result.report, exit_code=result.exit_code))
+        for text in (json.dumps(result.report), summary):
+            self.assertNotIn(SHEBANG_CANARY, text)
 
 
 class IsolationTests(Folder):

@@ -116,7 +116,7 @@ The tables use the exact `findings[].rule` spelling. For a policy key, prefix it
 
 ### ShellCheck 0.11.0 — shell scripts (`shellcheck`)
 
-CRAB passes `.sh`, `.bash`, `.ksh` and `.bats` files to `shellcheck --norc --format=json --` in batches of 200. It does **not** pass a four-code include list: the adapter retains only the four findings below, in live **and** supplied `--shellcheck` JSON. Codes 1009, 1072, 1073 and 1089 mark partial coverage, not findings. No `-x` to follow external sources; dialect, inline directives and quoting context matter. A match is not proof of command injection.
+CRAB passes `.sh`, `.bash`, `.ksh` and `.bats` files to `shellcheck --norc --format=json --` in batches of 200, together with extensionless files whose first line is a `sh`, `bash`, `dash` or `ksh` shebang, directly or through `env` (for example `#!/usr/bin/env -S bash -e`). CRAB reads at most 256 bytes of each extensionless regular file, skips symlinks and special files, and does not select `zsh`, `busybox` or extensionless `bats` scripts. ShellCheck chooses the dialect from the shebang itself; when it does not recognise an `env` form such as `env -u NAME bash`, it reports SC1008, which the adapter drops. It does **not** pass a four-code include list: the adapter retains only the four findings below, in live **and** supplied `--shellcheck` JSON. Codes 1009, 1072, 1073 and 1089 mark partial coverage, not findings. No `-x` to follow external sources; dialect, inline directives and quoting context matter. A match is not proof of command injection.
 
 | Emitted ID | Producer → CRAB | Trigger and boundary | Evidence |
 |---|---|---|---|
