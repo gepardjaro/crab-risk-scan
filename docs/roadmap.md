@@ -140,7 +140,10 @@ The same applies to Compose without the `compose` extra: `container_coverage.com
 `parser_not_installed` instead of one `compose_parser_unavailable` error per file, and `--engines all`,
 `--compose-hardening`, `--discover-images` or a custom `--compose-admin-ports` list (other than `none` or the
 default list) adds one `compose_parser_not_installed` error (exit 2).
-The server scan detail API adds `container_coverage`, and the WebUI lists applicable container scopes under Coverage. Pipelines that relied on exit 2 for a default install without the `pinch`,
+The server scan detail API adds `container_coverage`, and the WebUI lists applicable container scopes under Coverage.
+Server ScanSummary objects (scan lists, latest scans, uploads, compare and dashboards) add `coverage_complete`, computed
+from the stored coverage subset with the reports' rule; no report schema, database schema or CLI change. Many existing
+`auto` scans with a skipped engine or parser now show "coverage incomplete" beside an unchanged `status`. Pipelines that relied on exit 2 for a default install without the `pinch`,
 `templates` or `compose` extras should use `--engines all` or install the extras. Update strict report validators
 and the receiving CRAB server first.
 Checkov resource names outside the supported character set are now normalized instead of rejecting the report;

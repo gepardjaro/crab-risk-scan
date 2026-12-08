@@ -3,6 +3,7 @@ import { Link, useNavigate, useParams } from "react-router";
 import type { ReportFormat, ScanDetail as Scan } from "../api/types";
 import { useAuth } from "../auth/AuthContext";
 import { CategoryBars, SeverityCards } from "../components/charts";
+import { CoverageMarker } from "../components/scans";
 import { DownloadButton, Empty, ErrorMessage, ExternalLink, Loading, SeverityBadge, StatusBadge } from "../components/ui";
 import { formatDate, shortId } from "../lib/format";
 import { useAsync } from "../lib/useAsync";
@@ -34,6 +35,20 @@ function builtinRows(scan: Scan) {
 }
 
 export function Coverage({ scan }: { scan: Scan }) {
+  // Errors already make the scan "incomplete" and have their own section.
+  const notice =
+    scan.coverage_complete === false && scan.status !== "incomplete" ? (
+      <p className="muted">Coverage is incomplete: some inputs or built-in checks did not evaluate all applicable files.</p>
+    ) : null;
+  return (
+    <>
+      {notice}
+      <CoverageTable scan={scan} />
+    </>
+  );
+}
+
+function CoverageTable({ scan }: { scan: Scan }) {
   const builtin = builtinRows(scan);
   if (!scan.imports.length && !builtin.length) return <Empty>No engines or imports were recorded.</Empty>;
   return (
@@ -202,7 +217,7 @@ export default function ScanDetail() {
           <Link to="/projects">Projects</Link> / <Link to={projectPath}>{scan.project}</Link> / <Link to={`${projectPath}/scans`}>Scans</Link>
         </p>
         <h1>
-          Scan #{scan.id} <StatusBadge status={scan.status} />
+          Scan #{scan.id} <StatusBadge status={scan.status} /> <CoverageMarker scan={scan} />
         </h1>
       </div>
       <dl className="facts">

@@ -1,7 +1,7 @@
 import { useState, type FormEvent } from "react";
 import { Link, useNavigate } from "react-router";
 import { useAuth } from "../auth/AuthContext";
-import { SeverityInline } from "../components/scans";
+import { CoverageMarker, SeverityInline } from "../components/scans";
 import { Can, Empty, ErrorMessage, ExternalLink, Loading, Pagination, StatusBadge, useAction } from "../components/ui";
 import { formatDate } from "../lib/format";
 import { useAsync } from "../lib/useAsync";
@@ -105,7 +105,15 @@ export default function Projects() {
                     <td className="mono">{project.key}</td>
                     <td>{project.repository_url ? <ExternalLink href={project.repository_url} /> : "—"}</td>
                     <td>{project.role ?? "—"}</td>
-                    <td>{project.latest_scan ? <StatusBadge status={project.latest_scan.status} /> : <span className="muted">no scans</span>}</td>
+                    <td>
+                      {project.latest_scan ? (
+                        <>
+                          <StatusBadge status={project.latest_scan.status} /> <CoverageMarker scan={project.latest_scan} />
+                        </>
+                      ) : (
+                        <span className="muted">no scans</span>
+                      )}
+                    </td>
                     <td>{project.latest_scan ? <SeverityInline counts={project.latest_scan.counts} /> : "—"}</td>
                     <td>{project.latest_scan ? formatDate(project.latest_scan.created_at) : "—"}</td>
                   </tr>
