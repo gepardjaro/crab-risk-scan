@@ -1,3 +1,4 @@
+import importlib.util
 import json
 import subprocess
 import sys
@@ -181,6 +182,45 @@ class ScanTests(unittest.TestCase):
         head = self.run_without_parsers(0, "--engines", "none", *repo, "--new-since", str(base_path))
         self.assertFalse(head["comparison"]["fixed"])
 
+    @unittest.skipUnless(importlib.util.find_spec("sqlfluff"), "requires the pinch extra")
+    def test_partly_parsed_sql_blocks_fixed_comparison(self):
+        # SQLFluff absorbs the GRANT after the PRAGMA: its absence is not evidence of a fix.
+        repo = ("--repository", "https://example.invalid/repo")
+        (self.root / "perm.sql").write_text("GRANT SELECT ON TABLE a TO PUBLIC;\n")
+        base = self.run_scan(1, *repo)
+        outside = tempfile.TemporaryDirectory()
+        self.addCleanup(outside.cleanup)
+        base_path = Path(outside.name) / "base.json"
+        base_path.write_text(json.dumps(base))
+        (self.root / "perm.sql").write_text("PRAGMA foo = 1;\nGRANT SELECT ON TABLE a TO PUBLIC;\n")
+        head = self.run_scan(0, *repo, "--new-since", str(base_path))
+        self.assertEqual(head["parser_coverage"]["sql"]["status"], "partial")
+        self.assertFalse(head["comparison"]["fixed"])
+
+    @unittest.skipUnless(importlib.util.find_spec("sqlfluff"), "requires the pinch extra")
+    def test_sql_in_another_dialect_is_partial_coverage(self):
+        from crab_risk_scan import pipeline
+        from crab_risk_scan.pinch import postgres
+        # SQLite PRAGMA, a MySQL backtick and a control character; the recovered GRANT is still checked.
+        (self.root / "lite.sql").write_text("CREATE TABLE a (id int);\nPRAGMA journal_mode = WAL;\n")
+        (self.root / "my.sql").write_text("SELECT `private_canary` FROM t;\nGRANT SELECT ON TABLE a TO PUBLIC;\n")
+        (self.root / "lex.sql").write_text("SELECT 1;\nSELECT \x01 FROM t;\n")
+        (self.root / "ok.sql").write_text("SELECT 1;\n")
+        self.assertEqual(postgres("SELECT 1;\n"), ([], None))
+        local = pipeline.scan(self.root)
+        self.assertEqual(local["errors"], [])
+        self.assertEqual(local["parser_coverage"]["sql"], {
+            "status": "partial", "targets": 4, "findings": 1,
+            "reasons": ["ValueError.sql_lexer_error", "ValueError.sql_parser_error"]})
+        self.assertEqual([(f["path"], f["rule"], f["line"]) for f in local["findings"]], [("my.sql", "CRAB-SQL-001", 2)])
+        strict = pipeline.scan(self.root, strict=True)
+        self.assertEqual(strict["errors"], [{"path": "lex.sql", "reason": "ValueError.sql_lexer_error.line-2"},
+                                            {"path": "lite.sql", "reason": "ValueError.sql_parser_error.line-2"},
+                                            {"path": "my.sql", "reason": "ValueError.sql_parser_error.line-1"}])
+        self.assertNotIn("private_canary", json.dumps(strict))
+        # Not an error by default: a SQLite-only repository can reach exit 1 (here, the GRANT finding).
+        self.run_scan(1)
+
     def test_mojo_without_grammar_is_skipped(self):
         (self.root / "a.mojo").write_text("fn main(): pass\n")
         report = self.run_scan(0)
@@ -226,8 +266,7 @@ class ScanTests(unittest.TestCase):
         bad_lines = [SyntaxError("private_canary", ("f", line, 1, "t")) for line in (0, -1, True, "7", None)]
         missing = ModuleNotFoundError("private_canary", name="sqlfluff.core")
         cases = {syntax: "SyntaxError.line-4", **dict.fromkeys(bad_lines, "SyntaxError"),
-                 ValueError("SQL parser error"): "ValueError.sql_parser_error",
-                 ValueError("SQL lexer error"): "ValueError.sql_lexer_error",
+                 ValueError("SQL parser error"): "ValueError",  # SQL reports partial coverage, not raises.
                  ValueError("Mojo syntax unsupported"): "ValueError.mojo_syntax_unsupported",
                  ImportError("Mojo grammar required"): "ImportError.mojo_grammar_required",
                  missing: "ModuleNotFoundError.missing_optional_parser",

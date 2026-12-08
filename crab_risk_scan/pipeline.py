@@ -33,9 +33,7 @@ PARSERS = {"sql": (("sqlfluff",), (".sql",)), "mojo": (("tree_sitter",), (".mojo
            "jinja": (("jinja2",), (".j2", ".jinja", ".jinja2"))}
 FAMILIES = {suffix: family for family, (_, suffixes) in PARSERS.items() for suffix in suffixes}
 # Fixed messages raised by CRAB's own parser checks -> detail token. Looked up by exact type, never copied.
-PARSER_ERRORS = {(ValueError, "SQL lexer error"): "sql_lexer_error",
-                 (ValueError, "SQL parser error"): "sql_parser_error",
-                 (ImportError, "Mojo grammar required"): "mojo_grammar_required",
+PARSER_ERRORS = {(ImportError, "Mojo grammar required"): "mojo_grammar_required",
                  (ValueError, "Mojo syntax unsupported"): "mojo_syntax_unsupported",
                  (ValueError, "invalid template input"): "invalid_template_input",
                  (ValueError, "unsupported template syntax"): "unsupported_template_syntax"}
@@ -174,6 +172,14 @@ def scan(root, *, grammar=None, strict=False):
                                          else inspect_compose(source, path))
                         _record(coverage[scope], len(hits), reasons)
                         errors.extend({"path": rel, "reason": reason} for reason in reasons)
+                    elif check is postgres:
+                        # Another dialect is partial coverage, like a missing parser: an error only when strict.
+                        hits, problem = postgres(source)
+                        reason = None if problem is None else f"ValueError.{problem[0]}"
+                        _record(parsers[family], len(hits), [reason] if reason else [])
+                        if problem and strict:
+                            line = f".line-{problem[1]}" if problem[1] else ""
+                            errors.append({"path": rel, "reason": reason + line})
                     else:
                         hits = list(check(source))
                         if family:
