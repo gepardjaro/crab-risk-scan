@@ -17,7 +17,7 @@ import urllib.request
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
-from . import __version__
+from . import __version__, netpolicy
 from .evidence import LEVELS
 from .reports import markdown, summary
 
@@ -381,19 +381,16 @@ def compact_markdown(report, exit_code):
     return "\n".join(lines)
 
 
-class NoRedirect(urllib.request.HTTPRedirectHandler):
-    """Never follow redirects: a redirect would resend the bearer token to another location."""
-
-    def redirect_request(self, req, fp, code, msg, headers, newurl):
-        return None
-
-
 def _loopback(host):
     return host in ("localhost", "127.0.0.1", "::1") or host.endswith(".localhost")
 
 
-def upload(server, project, token, report, sbom=None, *, platform=None, timeout=UPLOAD_TIMEOUT):
-    """POST the report (and SBOM) to a CRAB server. Returns a JSON-safe result; never raises."""
+def upload(server, project, token, report, sbom=None, *, platform=None, timeout=UPLOAD_TIMEOUT,
+           policy=netpolicy.NO_POLICY):
+    """POST the report (and SBOM) to a CRAB server. Returns a JSON-safe result; never raises.
+
+    The network policy is checked before any connection. Text that came from the server never
+    carries the token back into logs or the run record."""
     result = {"server": safe_url(server or ""), "project": project, "status": "failed",
               "http_status": None, "scan_id": None, "url": None, "reason": None}
     base = result["server"]
@@ -424,12 +421,17 @@ def upload(server, project, token, report, sbom=None, *, platform=None, timeout=
             return result
     data = json.dumps(body, separators=(",", ":")).encode("utf-8")
     endpoint = f"{base.rstrip('/')}/api/v1/projects/{urllib.parse.quote(project, safe='')}/scans"
+    try:
+        endpoint = policy.check(endpoint, "upload")
+    except netpolicy.PolicyDenied as exc:
+        result["reason"] = "network_policy"
+        result["detail"] = plain(str(exc))[:200]
+        return result
     request = urllib.request.Request(endpoint, data=data, method="POST", headers={
         "Authorization": f"Bearer {token}", "Content-Type": "application/json",
         "Accept": "application/json", "User-Agent": f"crab-risk-scan/{__version__}"})
-    opener = urllib.request.build_opener(NoRedirect)
     try:
-        with opener.open(request, timeout=timeout) as response:
+        with policy.open(request, "upload", timeout=timeout) as response:
             result["http_status"] = response.status
             raw = response.read(RESPONSE_LIMIT + 1)
     except urllib.error.HTTPError as exc:
@@ -442,11 +444,12 @@ def upload(server, project, token, report, sbom=None, *, platform=None, timeout=
         finally:
             exc.close()
         if isinstance(detail, str) and detail:
-            result["detail"] = plain(detail)[:200]
+            result["detail"] = plain(detail.replace(token, "[redacted]"))[:200]
         return result
     except urllib.error.URLError as exc:
-        reason = exc.reason
-        result["reason"] = "timeout" if isinstance(reason, TimeoutError) else f"connection_error: {plain(reason)[:200]}"
+        reason = "timeout" if isinstance(exc.reason, TimeoutError) else \
+            f"connection_error: {plain(str(exc.reason).replace(token, '[redacted]'))[:200]}"
+        result["reason"] = reason
         return result
     except (TimeoutError, OSError) as exc:
         result["reason"] = "timeout" if isinstance(exc, TimeoutError) else f"connection_error: {type(exc).__name__}"
@@ -464,8 +467,11 @@ def upload(server, project, token, report, sbom=None, *, platform=None, timeout=
         result["reason"] = "invalid_response"
         return result
     scan_id = summary.get("id")
-    result["scan_id"] = scan_id if isinstance(scan_id, (int, str)) and not isinstance(scan_id, bool) else None
-    result["url"] = safe_url(summary.get("url")) if isinstance(summary.get("url"), str) else None
+    if isinstance(scan_id, int) and not isinstance(scan_id, bool) or \
+            isinstance(scan_id, str) and re.fullmatch(r"[A-Za-z0-9._-]{1,64}", scan_id):
+        result["scan_id"] = scan_id
+    url = safe_url(summary.get("url")) if isinstance(summary.get("url"), str) else None
+    result["url"] = url if url and token not in url else None
     result["status"] = "uploaded"
     return result
 
@@ -511,7 +517,7 @@ def write_artifacts(result, paths, *, template=None, generated_at=None):
 
 def finish(result, *, directory, output_dir, platform, extra_formats=(), extra_outputs=(), template=None,
            server=None, project=None, token=None, annotations=50, no_fail=False, require_upload=False,
-           environ=None, stdout=None, stderr=None, started_at=None):
+           environ=None, stdout=None, stderr=None, started_at=None, network_policy=netpolicy.NO_POLICY):
     """Publish a finished scan: artifacts, upload, run record and platform integration. Returns the exit status."""
     environ = os.environ if environ is None else environ
     stdout = sys.stdout if stdout is None else stdout
@@ -532,7 +538,7 @@ def finish(result, *, directory, output_dir, platform, extra_formats=(), extra_o
     upload_result = None
     if server:
         upload_result = upload(server, project, token, report, (result.sboms or {}).get("cyclonedx-json"),
-                               platform=platform)
+                               platform=platform, policy=network_policy)
         if upload_result["status"] != "uploaded":
             message = f"upload to {upload_result['server'] or 'the CRAB server'} failed: {upload_result['reason']}"
             if upload_result.get("detail"):
@@ -742,7 +748,7 @@ def run_ci(args):
                   extra_formats=[args.format] if args.format else [], extra_outputs=args.output,
                   template=args.template, server=args.server, project=args.project, token=token,
                   annotations=args.annotations, no_fail=args.no_fail, require_upload=args.require_upload,
-                  started_at=started_at)
+                  started_at=started_at, network_policy=options.network_policy)
 
 
 def _write_failed_run(output_dir, platform, started_at, reason):
