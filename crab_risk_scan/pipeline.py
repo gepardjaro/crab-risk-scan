@@ -99,7 +99,7 @@ def missing_parser(family, grammar=None):
     return None
 
 
-def scan(root, *, grammar=None, compose=None, strict=False):
+def scan(root, *, grammar=None, strict=False, compose=None):
     """Run the trusted built-in rules. Target files are read as text and never executed.
 
     A missing optional parser skips its files and is recorded in `parser_coverage` (or, for
@@ -390,8 +390,7 @@ def options_from_args(args):
 def execute(options):
     """Run built-in checks, engines and imports for one snapshot and evaluate the policy."""
     root = options.directory
-    local = scan(root, grammar=options.mojo_grammar, compose=options.compose,
-                 strict=options.engines == "all")
+    local = scan(root, grammar=options.mojo_grammar, strict=options.engines == "all", compose=options.compose)
     scope = local["container_coverage"]["image-config"]
     if options.image_archive is not None:
         digest, root_user, reason = inspect_image(options.image_archive)

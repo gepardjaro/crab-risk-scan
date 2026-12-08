@@ -230,6 +230,28 @@ volumes:
         # One finding per declaration: the Docker socket stays 002 and is never also a sensitive path.
         self.assertEqual(sum(rule == "CRAB-COMPOSE-002" for rule, _, _ in hits), 3)
 
+    def test_lxd_socket_directories(self):
+        source = """services:
+  app:
+    volumes:
+      - /var/lib/lxd:/lxd:ro
+      - /var/lib/lxd/:/lxd-rw
+      - /var/snap/lxd/common/lxd:/snap-lxd:ro
+      - {type: bind, source: /var/snap/lxd/common, target: /snap-common, read_only: true}
+      - /var/snap/lxd:/snap:rw
+      - /var/lib/lxd/unix.socket:/lxd.sock
+      - /var/snap/lxd/common/lxd/unix.socket:/snap.sock:ro
+      - /var/lib/lxd/../docker.sock:/api
+      - /var/lib/lxdx:/x:ro
+      - /var/lib/lxd/storage-pools:/pools:ro
+      - /var/snap:/all-snaps:ro
+"""
+        self.assertEqual(evidence(source), (expected(
+            source, ("006", "app", "/var/lib/lxd:/lxd:ro"), ("005", "app", "/var/lib/lxd/:"),
+            ("006", "app", "common/lxd:/snap-lxd"), ("006", "app", "source: /var/snap/lxd/common,"),
+            ("005", "app", "/var/snap/lxd:/snap:rw"), ("006", "app", "lxd/unix.socket:/lxd.sock"),
+            ("006", "app", "lxd/unix.socket:/snap.sock"), ("002", "app", "docker.sock:/api")), []))
+
     def test_unresolved_mount_mode_keeps_definite_socket_evidence(self):
         source = """services:
   app:
