@@ -80,7 +80,7 @@ Uploads accept up to 32 MiB per report and per SBOM. Larger documents receive 41
 | Schedules | 50 | 422 |
 | Queued jobs | 100 | 422; a due schedule run is recorded as a failed job |
 
-The server creates missing tables at startup and records the schema version in `crab_schema`. It refuses to start on a database written by a newer release. The upgrade to schema 3 adds columns and the finding history tables without reading stored reports. Existing scans then wait for history processing. The schedule loop processes them in bounded batches, and history requests process a batch for their project. The upgrade can run again after an interruption.
+The server creates missing tables at startup and records the schema version in `crab_schema`. It refuses to start on a database written by a newer release. The upgrade to schema 3 adds columns and the finding history tables without reading stored reports. Existing scans then wait for history processing. The schedule loop processes them in bounded batches, and history requests process a batch for their project. The upgrade to schema 4 adds the `scans.posture` column and its index without reading stored reports. Existing scans are then decided from their stored coverage, oldest first, by the next upload of their project and by the schedule loop; dashboards show the newest scan of a project until its scans are decided. Coverage stored by a schema-3 release has no file count, so a producer such a scan skipped as `not_applicable` or `no_packages` counts as missing; see [Upgrading to posture scans](roadmap.md#upgrading-to-posture-scans). The upgrade can run again after an interruption.
 
 ## Users and roles
 
@@ -122,7 +122,7 @@ A token created through the API stays valid only while its creator is active and
 ```sh
 crab-risk-scan worker --server https://crab.example.com --token "$CRAB_WORKER_TOKEN" \
     --scan-root /srv/repos [--allow-git] [--git-host HOST[:PORT] ...] [--name NAME] [--poll-interval 10] \
-    [--timeout 3600] [--once] [--network-policy FILE ...]
+    [--timeout 3600] [--once] [--engine-manifest FILE] [--network-policy FILE ...]
 ```
 
 Under a [network policy](network.md), the server origin needs the `server` purpose and git sources need `git`. A refused server stops the worker at startup with exit 2, and a refused git source fails the job before name resolution. The worker passes its `--network-policy` files to each scan. The Compose worker reaches the API at `http://api:8080`, which a policy refuses: plain http is allowed only for numeric loopback addresses. Under a policy, give the worker an HTTPS endpoint.
@@ -131,8 +131,11 @@ The worker uses only the standard library. Each job runs this command in a priva
 
 ```text
 python -m crab_risk_scan scan <dir> --output <tmp>/report.json [--sbom --output <tmp>/sbom.cdx.json]
-       [--engines E] [--fail-on L] [--revision SHA] [--branch REF] [--repository URL] [--network-policy FILE ...]
+       [--engines E] [--fail-on L] [--revision SHA] [--branch REF] [--repository URL] [--engine-manifest FILE]
+       [--network-policy FILE ...]
 ```
+
+With `--engine-manifest` (default `CRAB_ENGINE_MANIFEST`), the worker refuses to start when the [engine manifest](integrations.md#engine-integrity-manifest) cannot be used and passes its absolute path to every scan. Each scan checks the manifest again against the job's source. A refused engine fails its import, so the stored scan is incomplete (exit 2).
 
 The worker never passes `--keep-raw`. Exit 0, 1 or 2 with a report completes the job and stores a scan. Other outcomes fail the job with a log tail of at most 64 KiB.
 

@@ -151,6 +151,19 @@ class LiveEngineTests(unittest.TestCase):
             self.assertEqual({f["producer"] for f in report["findings"]}, {"crab", "shellcheck", "bandit"})
             self.assertIn(2, [len(g["observations"]) for g in report["groups"]])
 
+    def test_shellcheck_scans_shebang_only_scripts(self):
+        # Issue #163: extensionless scripts are selected by their shell shebang.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "hooks").mkdir()
+            (root / "hooks" / "pre-commit").write_text("#!/usr/bin/env bash\necho $HOME\n")
+            (root / "envs").write_text("#!/usr/bin/env -S bash -e\necho $HOME\n")
+            (root / "crlf").write_bytes(b"#!/bin/sh\r\necho $HOME\r\n")
+            (root / "tool").write_text("#!/usr/bin/env python3\nprint('ok')\n")
+            report = engine_run(self, root, "shellcheck", 1)
+        hits = {(f["rule"], f["path"]) for f in report["findings"] if f["producer"] == "shellcheck"}
+        self.assertEqual(hits, {("SC2086", "hooks/pre-commit"), ("SC2086", "envs"), ("SC2086", "crlf")})
+
     def test_auto_records_every_engine(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -162,3 +175,17 @@ class LiveEngineTests(unittest.TestCase):
             self.assertEqual(statuses["shellcheck"], ("skipped", "not_applicable"))
             self.assertEqual(statuses["trivy-image"], ("skipped", "not_applicable"))
             self.assertTrue(all(i["origin"] == "engine" for i in report["imports"]))
+
+    @unittest.skipUnless(os.getenv("CRAB_TEST_ENGINE_MANIFEST"), "requires engines installed with --manifest")
+    def test_strict_mode_verifies_the_installed_engines(self):
+        manifest = os.environ["CRAB_TEST_ENGINE_MANIFEST"]
+        run = cli("engines", "--engine-manifest", manifest, "--json")
+        self.assertEqual(run.returncode, 0, run.stderr)
+        recorded = json.loads(Path(manifest).read_text(encoding="utf-8"))["engines"]
+        rows = {row["name"]: row["status"] for row in json.loads(run.stdout)}
+        self.assertEqual({tool: rows[tool] for tool in recorded}, {tool: "ok" for tool in recorded})
+        self.assertTrue({"bandit", "checkov", "gitleaks", "syft"} <= set(recorded))
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "client.py").write_text("import ssl\nssl._create_unverified_context()\n")
+            engine_run(self, root, "bandit,gitleaks", 1, "--engine-manifest", manifest)

@@ -31,6 +31,10 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: ${{ matrix.python }}
+      - name: Keep the base interpreter out of other users' reach for the strict-mode pip test
+        # The Ubuntu runner image makes the tool cache and /opt above it writable by everyone.
+        if: runner.os == 'Linux'
+        run: sudo chmod -R go-w "$RUNNER_TOOL_CACHE" && sudo chmod go-w "$(dirname "$RUNNER_TOOL_CACHE")"
       - run: python -m pip install '.[docx,server,dev]'
       - name: Install the pinned PowerShell analyzer for the Windows execution-policy tests
         if: runner.os == 'Windows'
@@ -66,6 +70,7 @@ jobs:
   engines:
     name: Live engines (Ubuntu, Python 3.13)
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -88,16 +93,23 @@ jobs:
           c++ -shared "$RUNNER_TEMP/parser.o" "$RUNNER_TEMP/scanner.o" -o "$RUNNER_TEMP/mojo.so"
           rm -rf .ci
           echo "CRAB_MOJO_GRAMMAR=$RUNNER_TEMP/mojo.so" >> "$GITHUB_ENV"
+      - name: Keep the base interpreter of the pip engines out of other users' reach
+        # The runner image makes the tool cache and /opt above it writable by everyone; strict mode refuses
+        # such an interpreter.
+        run: sudo chmod -R go-w "$RUNNER_TOOL_CACHE" && sudo chmod go-w "$(dirname "$RUNNER_TOOL_CACHE")"
       - name: Install the pinned engines with checksum verification
         run: |
-          crab-risk-scan engines install --dest "$RUNNER_TEMP/engines"
+          crab-risk-scan engines install --dest "$RUNNER_TEMP/engines" --manifest "$RUNNER_TEMP/engines-manifest.json"
           echo "CRAB_ENGINE_DIR=$RUNNER_TEMP/engines/bin" >> "$GITHUB_ENV"
           echo "CRAB_TEST_SYFT=$RUNNER_TEMP/engines/bin/syft" >> "$GITHUB_ENV"
+          echo "CRAB_TEST_ENGINE_MANIFEST=$RUNNER_TEMP/engines-manifest.json" >> "$GITHUB_ENV"
       - name: Prepare the offline vulnerability databases
         run: |
           crab-risk-scan db update --cache-dir "$RUNNER_TEMP/crab-cache"
           echo "CRAB_CACHE_DIR=$RUNNER_TEMP/crab-cache" >> "$GITHUB_ENV"
       - run: crab-risk-scan engines
+      - name: Verify the installed engines against their manifest
+        run: crab-risk-scan engines --engine-manifest "$RUNNER_TEMP/engines-manifest.json"
       - run: python -m unittest discover -s tests -v
       - name: Generate the example inventory with the installed CLI
         run: crab-risk-scan sbom examples/inventory --output "$RUNNER_TEMP/demo.cdx.json"

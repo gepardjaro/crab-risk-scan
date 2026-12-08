@@ -379,7 +379,14 @@ SCRIPT = r"""
     var c = data.comparison;
     if (!c) { para(s, "No base report was given, so new and fixed findings are not computed."); return; }
     para(s, "Base revision: " + (c.base_revision || "not recorded") + ". New: " + c.new + ". Unchanged: " +
-      c.unchanged + ". Fixed: " + c.fixed.length + ".");
+      c.unchanged + ". Fixed: " + c.fixed.length + ". Unverified: " + c.unverified + ".");
+    if (c.images) {
+      ["base", "candidate"].forEach(function (role) {
+        var image = c.images[role];
+        para(s, "Image " + role + ": " + (image ? image.image_digest + " (" + image.identity + ", " + image.platform + ")" : "unknown"));
+      });
+      para(s, "Image comparison: configuration " + c.images.configuration + "; packages " + c.images.packages + ".");
+    }
     if (c.fixed.length) {
       add(s, table(["Severity", "Category", "Rule", "Location", "Fingerprint"], c.fixed.map(function (f) {
         return [badge(f.severity), f.categoryLabel, f.rule, f.location, el("span", "mono", f.fingerprint.slice(0, 12))];
@@ -471,6 +478,8 @@ def finding_view(finding, risk_rank):
         details.append(text)
     if finding.get("image_digest"):
         details.append("Image digest: " + finding["image_digest"])
+        from ..image_provenance import labels
+        details.extend(labels(finding))
     if finding.get("original_severity") and finding["original_severity"] != finding["severity"]:
         details.append("Producer severity: " + finding["original_severity"])
     exception = finding.get("exception")
@@ -530,6 +539,8 @@ def technical_payload(report, model):
             "base_revision": comparison.get("base_revision"),
             "new": comparison["new"],
             "unchanged": comparison["unchanged"],
+            "unverified": len(comparison.get("unverified", [])),
+            "images": comparison.get("images"),
             "fixed": [{"severity": f["severity"],
                        "categoryLabel": summary.CATEGORY_LABELS.get(f["category"], f["category"]),
                        "rule": f"{f['producer']}/{f['rule']}",

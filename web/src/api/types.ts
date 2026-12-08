@@ -69,6 +69,8 @@ export interface ScanSummary {
   branch: string | null;
   source: string | null;
   status: "passed" | "failed" | "incomplete";
+  /** Same rule as the report's coverage summary; null while the server has not processed the scan, absent on older servers. */
+  coverage_complete?: boolean | null;
   created_at: string;
   counts: SeverityCounts;
   categories: CategoryCounts;
@@ -336,6 +338,8 @@ export interface Project {
   /** Admin-set directory that non-admin path jobs and schedules must stay inside. */
   scan_path?: string | null;
   latest_scan?: ScanSummary | null;
+  /** The scan whose figures dashboards show: the newest scan that evaluated what the previous one did. */
+  posture_scan?: ScanSummary | null;
   role?: "admin" | ProjectRole | null;
 }
 
@@ -457,15 +461,23 @@ export interface Dashboard {
   counts: SeverityCounts;
   categories: CategoryCounts;
   policy: { passed: number; failed: number; incomplete: number };
-  projects_summary: { key: string; name: string; latest_scan: ScanSummary | null }[];
+  projects_summary: { key: string; name: string; latest_scan: ScanSummary | null; posture_scan?: ScanSummary | null }[];
   trend: TrendPoint[];
   top_rules: TopRule[];
   top_packages: TopPackage[];
 }
 
+/** Why a project's dashboard shows an older scan than its latest one. */
+export interface PostureGap {
+  reasons: string[];
+  missing_producers: string[];
+}
+
 export interface ProjectDashboard {
   project?: string;
   latest_scan: ScanSummary | null;
+  posture_scan?: ScanSummary | null;
+  posture_gap?: PostureGap | null;
   counts: SeverityCounts;
   categories: CategoryCounts;
   policy: { passed: number; failed: number; incomplete: number };

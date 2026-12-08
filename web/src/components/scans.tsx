@@ -17,6 +17,30 @@ export function SeverityInline({ counts }: { counts: ScanSummary["counts"] | und
   );
 }
 
+/** Marks a row whose figures come from an older posture scan because the newest scan did not replace it. */
+export function NewerScan({ latest, posture }: { latest?: ScanSummary | null; posture?: ScanSummary | null }) {
+  if (!latest || !posture || latest.id === posture.id) return null;
+  return (
+    <div className="muted">
+      Newer <Link to={`/scans/${encodeURIComponent(String(latest.id))}`}>scan #{latest.id}</Link> not counted
+    </div>
+  );
+}
+
+/** Marks a scan whose engines, imports or built-in checks did not evaluate every applicable file. */
+export function CoverageMarker({ scan }: { scan: Pick<ScanSummary, "coverage_complete" | "status"> }) {
+  // Errors already show as "incomplete"; unknown (null) or older servers (undefined) show nothing.
+  if (scan.coverage_complete !== false || scan.status === "incomplete") return null;
+  return (
+    <span
+      className="badge badge-partial"
+      title="Coverage incomplete: some inputs or built-in checks did not evaluate all applicable files"
+    >
+      coverage incomplete
+    </span>
+  );
+}
+
 export interface ScanTableProps {
   scans: ScanSummary[];
   showProject?: boolean;
@@ -71,7 +95,7 @@ export function ScanTable({ scans, showProject = false, selected, onToggle }: Sc
             <td className="mono">{shortId(scan.revision)}</td>
             <td>{scan.branch ?? "—"}</td>
             <td>
-              <StatusBadge status={scan.status} />
+              <StatusBadge status={scan.status} /> <CoverageMarker scan={scan} />
             </td>
             <td>
               <SeverityInline counts={scan.counts} />

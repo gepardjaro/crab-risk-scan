@@ -3,17 +3,51 @@ import { useState } from "react";
 import { useAuth } from "../auth/AuthContext";
 import { CategoryBars, PolicySummary, SeverityCards, TopPackages, TopRules, TrendChart } from "../components/charts";
 import { useProject } from "../components/Layout";
-import { ScanTable } from "../components/scans";
-import { Empty, ErrorMessage, ExternalLink, Loading, StatusBadge } from "../components/ui";
+import { CoverageMarker, ScanTable } from "../components/scans";
+import { Empty, ErrorMessage, ExternalLink, Loading, Notice, StatusBadge } from "../components/ui";
 import { formatDate, shortId } from "../lib/format";
 import { useAsync } from "../lib/useAsync";
+import type { PostureGap, ScanSummary } from "../api/types";
+
+/** Why the latest scan did not replace the posture scan, as plain text (producer names are untrusted). */
+function gapText(gap: PostureGap | null | undefined): string {
+  const parts: string[] = [];
+  if (gap?.reasons.includes("branch")) parts.push("is not on the default branch");
+  if (gap?.missing_producers.length) parts.push(`did not evaluate ${gap.missing_producers.join(", ")}`);
+  return parts.length ? parts.join(" and ") : "did not replace the posture scan";
+}
+
+function ScanLink({ scan }: { scan: ScanSummary }) {
+  return (
+    <>
+      <Link to={`/scans/${encodeURIComponent(String(scan.id))}`}>scan #{scan.id}</Link> ({formatDate(scan.created_at)})
+    </>
+  );
+}
 
 export default function ProjectOverview() {
-  const { project } = useProject();
+  const { project, canMaintain, reloadProject } = useProject();
   const { api } = useAuth();
   const [days, setDays] = useState(30);
-  const { data, error, loading } = useAsync(() => api.projectDashboard(project.key, days), [project.key, days]);
+  const { data, error, loading, reload } = useAsync(() => api.projectDashboard(project.key, days), [project.key, days]);
+  const [choosing, setChoosing] = useState(false);
+  const [chooseError, setChooseError] = useState<unknown>(null);
   const latest = data?.latest_scan ?? project.latest_scan ?? null;
+  const posture = (data ? data.posture_scan : project.posture_scan) ?? latest;
+  const behind = latest && posture && latest.id !== posture.id ? latest : null;
+  const choose = async (scanId: number | string) => {
+    setChoosing(true);
+    setChooseError(null);
+    try {
+      await api.setPosture(project.key, scanId);
+      reload();
+      reloadProject();
+    } catch (reason) {
+      setChooseError(reason);
+    } finally {
+      setChoosing(false);
+    }
+  };
   return (
     <div>
       <dl className="facts">
@@ -31,6 +65,7 @@ export default function ProjectOverview() {
             {latest ? (
               <>
                 <Link to={`/scans/${encodeURIComponent(String(latest.id))}`}>#{latest.id}</Link> <StatusBadge status={latest.status} />{" "}
+                <CoverageMarker scan={latest} />{" "}
                 <span className="mono">{shortId(latest.revision)}</span> {formatDate(latest.created_at)}
               </>
             ) : (
@@ -39,6 +74,17 @@ export default function ProjectOverview() {
           </dd>
         </div>
       </dl>
+      {behind && posture ? (
+        <Notice>
+          The latest <ScanLink scan={behind} /> {gapText(data?.posture_gap)}, so figures come from <ScanLink scan={posture} />.{" "}
+          {canMaintain ? (
+            <button type="button" className="link-button" disabled={choosing} onClick={() => void choose(behind.id)}>
+              Use scan #{behind.id} for figures
+            </button>
+          ) : null}
+        </Notice>
+      ) : null}
+      <ErrorMessage error={chooseError} />
       <ErrorMessage error={error} />
       {loading && !data ? <Loading /> : null}
       {data ? (
@@ -54,11 +100,11 @@ export default function ProjectOverview() {
             </section>
             <section className="card" aria-labelledby="ppol-title">
               <h2 id="ppol-title">Policy status</h2>
-              {latest ? (
+              {posture ? (
                 <p>
-                  Latest scan: <StatusBadge status={latest.status} />
-                  {latest.policy.violations.length ? (
-                    <span className="muted"> ({latest.policy.violations.map((v) => `${v.gate} ${v.count}`).join(", ")})</span>
+                  {behind ? "Posture scan" : "Latest scan"}: <StatusBadge status={posture.status} /> <CoverageMarker scan={posture} />
+                  {posture.policy.violations.length ? (
+                    <span className="muted"> ({posture.policy.violations.map((v) => `${v.gate} ${v.count}`).join(", ")})</span>
                   ) : null}
                 </p>
               ) : null}
