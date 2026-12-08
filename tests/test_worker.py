@@ -121,6 +121,21 @@ class WorkerUnitTests(unittest.TestCase):
         with self.assertRaises(JobError):
             self.worker.command(self.root, output, {"fail_on": "severe"})
 
+    def test_command_checks_engine_names(self):
+        output = Path(self.temp.name) / "out"
+        with self.assertRaisesRegex(JobError, "invalid engines option$"):
+            self.worker.command(self.root, output, {"engines": "auto --policy x"})
+        with self.assertRaisesRegex(JobError, "unknown engine"):
+            self.worker.command(self.root, output, {"engines": "nosuch"})
+        with self.assertRaisesRegex(JobError, "cannot be combined"):
+            self.worker.command(self.root, output, {"engines": "auto,trivy"})
+        with self.assertRaises(JobError) as raised:
+            self.worker.command(self.root, output, {"engines": "trivy-image"})
+        self.assertIn("jobs do not accept", str(raised.exception))
+        self.assertNotIn("--image", str(raised.exception))
+        command = self.worker.command(self.root, output, {"engines": "trivy,osv"})
+        self.assertEqual(command[command.index("--engines") + 1], "trivy,osv-scanner")
+
     def test_scan_child_keeps_its_temporary_files_in_the_job_directory(self):
         workdir = Path(self.temp.name) / "job"
         workdir.mkdir()

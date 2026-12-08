@@ -307,6 +307,22 @@ class ClassificationTests(unittest.TestCase):
             engines.parse_selection("trivy-image")
         self.assertEqual(engines.parse_selection("trivy-image", image="app:1"), "trivy-image")
 
+    def test_selection_aliases_and_keywords(self):
+        self.assertEqual(engines.parse_selection("osv"), "osv-scanner")
+        self.assertEqual(engines.parse_selection("trivy,osv,osv-scanner"), "trivy,osv-scanner")
+        self.assertEqual(engines.parse_selection("osv,trivy"), "osv-scanner,trivy")
+        self.assertEqual(engines.selected(engines.parse_selection("osv")), ["osv-scanner"])
+        with self.assertRaises(ValueError) as raised:
+            engines.parse_selection("semgrep")
+        for name in (*engines.ENGINES, "osv is accepted for osv-scanner"):
+            self.assertIn(name, str(raised.exception))
+        for value in ("auto,trivy", "none,bandit", "bandit,all"):
+            with self.subTest(value=value), self.assertRaisesRegex(ValueError, "cannot be combined"):
+                engines.parse_selection(value)
+        self.assertEqual(engines.normalize_names("trivy-image"), "trivy-image")
+        with self.assertRaisesRegex(ValueError, "requires --image"):
+            engines.parse_selection("trivy-image")
+
 
 class DiscoveryTests(Folder):
     def test_native_and_checkov_discover_each_dockerfile_name(self):

@@ -97,6 +97,8 @@ Successful local archive scans now record `image_archives[].layers`, including v
 | Comparison | New, unchanged, fixed and unverified findings between two scans |
 | Reports | Server downloads render stored scan results; DOCX needs the optional renderer. An SBOM is downloadable only if stored with that scan. |
 
+Job and schedule `options.engines` are checked against the engine registry (#160): unknown names, keywords mixed with names and `trivy-image` now answer 422 instead of creating a job that always failed, and the returned value is normalized (`osv` becomes `osv-scanner`).
+
 ## Phase 4: advanced reporting and centralized runners
 
 | Deliverable | Acceptance |

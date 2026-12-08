@@ -21,6 +21,8 @@ parameters:
   - name: path
     type: string
     default: "."
+  # auto, all, none or a comma-separated list of opengrep, bandit, gitleaks, checkov, shellcheck,
+  # psscriptanalyzer, trivy, trivy-image and osv-scanner; osv is accepted for osv-scanner.
   - name: engines
     type: string
     default: auto

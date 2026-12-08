@@ -173,6 +173,23 @@ class OutputTests(Folder):
         self.assertEqual(run.returncode, 2)
         self.assertIn("unknown engine", run.stderr)
 
+    def test_osv_selects_osv_scanner(self):
+        # The engine path does not exist, so the selected engine fails whatever is installed on the host.
+        target = self.base / "repo"
+        target.mkdir()
+        (target / "requirements.txt").write_text("synthetic-package==1.0.0\n", encoding="utf-8")
+        saved = self.base / "osv.json"
+        run = cli("scan", target, "--engines", "osv", "--engine-path", f"osv-scanner={self.base / 'missing' / 'osv'}",
+                  "--output", saved)
+        self.assertNotIn("unknown engine", run.stderr)
+        imports = json.loads(saved.read_text(encoding="utf-8"))["imports"]
+        self.assertEqual([(item["producer"], item["status"]) for item in imports], [("osv", "failed")])
+        run = cli("scan", target, "--engines", "nosuch", "--output", self.base / "nosuch.json")
+        self.assertEqual(run.returncode, 2)
+        self.assertIn("unknown engine", run.stderr)
+        self.assertIn("osv is accepted for osv-scanner", run.stderr)
+        self.assertFalse((self.base / "nosuch.json").exists())
+
     def test_report_and_gate(self):
         saved = self.base / "demo.json"
         self.assertEqual(cli("scan", DEMO, "--engines", "none", "--output", saved).returncode, 1)
