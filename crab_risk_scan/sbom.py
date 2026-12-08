@@ -57,7 +57,8 @@ def relativize(value, target):
     return clean(value)
 
 
-def generate(directory, executable=None, formats=("cyclonedx-json",), *, timeout=900, revision=None, manifest=None):
+def generate(directory, executable=None, formats=("cyclonedx-json",), *, timeout=900, revision=None, archive=None,
+             manifest=None):
     """Return {format: document} for every requested format from a single Syft run.
 
     With an engine manifest, Syft runs only from its verified installation, checked right before launch."""
@@ -81,7 +82,8 @@ def generate(directory, executable=None, formats=("cyclonedx-json",), *, timeout
             raise SbomError("sbom_" + reason, "install Syft (crab-risk-scan engines install) or pass a trusted "
                                               "absolute Syft path outside the scanned directory")
     with engines.private_workspace(target) as work:
-        command = [str(binary), "scan", "dir:" + str(target), "--quiet", "--source-name", target.name]
+        source = "docker-archive:" + str(archive.archive) if archive else "dir:" + str(target)
+        command = [str(binary), "scan", source, "--quiet", "--source-name", archive.digest if archive else target.name]
         if revision:
             command += ["--source-version", revision]
         outputs = {fmt: work.output / FILE_NAMES[fmt] for fmt in formats}

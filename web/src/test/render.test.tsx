@@ -3,7 +3,9 @@ import { describe, expect, it } from "vitest";
 import { SeverityCards } from "../components/charts";
 import { ExternalLink } from "../components/ui";
 import { safeHref } from "../lib/safe";
+import type { ScanDetail } from "../api/types";
 import Projects from "../pages/Projects";
+import { Coverage } from "../pages/ScanDetail";
 import { ADMIN, MEMBER, fakeClient, jsonResponse, renderRoute } from "./helpers";
 
 describe("severity summary", () => {
@@ -52,5 +54,40 @@ describe("role-gated controls", () => {
     renderRoute(<Projects />, { path: "/projects", url: "/projects", client: projects().client, user: MEMBER });
     await waitFor(() => expect(screen.getByText(/not a member of any project/)).toBeInTheDocument());
     expect(screen.queryByRole("button", { name: "Create project" })).not.toBeInTheDocument();
+  });
+});
+
+describe("scan coverage", () => {
+  const scan = (parser_coverage?: ScanDetail["parser_coverage"]) =>
+    ({ imports: [], tool: { name: "crab-risk-scan", version: "9.9.9" }, parser_coverage }) as unknown as ScanDetail;
+  const skipped = { status: "skipped", targets: 0, findings: 0, reasons: ["not_applicable"] };
+
+  it("lists built-in parser families that skipped applicable files", () => {
+    render(<Coverage scan={scan({ sql: { ...skipped, reasons: ["parser_not_installed"] }, mojo: skipped, jinja: skipped })} />);
+    expect(screen.getByText("crab/sql")).toBeInTheDocument();
+    expect(screen.getByText("parser_not_installed")).toBeInTheDocument();
+    expect(screen.queryByText("crab/mojo")).not.toBeInTheDocument();
+  });
+
+  it("lists a Compose scope skipped for a missing parser beside the families", () => {
+    const view = {
+      ...scan({ sql: skipped, mojo: skipped, jinja: skipped }),
+      container_coverage: {
+        dockerfile: skipped,
+        compose: { ...skipped, reasons: ["parser_not_installed"] },
+        "image-config": { ...skipped, reasons: ["no_image_archive"] },
+      },
+    } as ScanDetail;
+    render(<Coverage scan={view} />);
+    expect(screen.getByText("crab/compose")).toBeInTheDocument();
+    expect(screen.getByText("parser_not_installed")).toBeInTheDocument();
+    expect(screen.queryByText("crab/dockerfile")).not.toBeInTheDocument();
+    expect(screen.queryByText("crab/image-config")).not.toBeInTheDocument();
+    expect(screen.queryByText("No engines or imports were recorded.")).not.toBeInTheDocument();
+  });
+
+  it("stays empty without inputs or applicable built-in families", () => {
+    render(<Coverage scan={scan({ sql: skipped, mojo: skipped, jinja: skipped })} />);
+    expect(screen.getByText("No engines or imports were recorded.")).toBeInTheDocument();
   });
 });

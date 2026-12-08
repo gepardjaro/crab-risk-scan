@@ -65,7 +65,7 @@ Use [CI templates](https://github.com/jarhu/crab-risk-scan/blob/main/docs/ci.md)
 or deploy the [self-hosted server](https://github.com/jarhu/crab-risk-scan/blob/main/docs/server.md)
 to manage projects, scan history and triage.
 
-CRAB is licensed under Apache 2.0. Please [report security vulnerabilities privately](https://github.com/jarhu/crab-risk-scan/security/advisories/new).
+CRAB software is licensed under Apache 2.0. Original project architecture and documentation are licensed under [CC BY 4.0](https://github.com/jarhu/crab-risk-scan/blob/main/docs/LICENSE.md), except where otherwise noted. Copyright 2026 Jarno Hurme. Please [report security vulnerabilities privately](https://github.com/jarhu/crab-risk-scan/security/advisories/new).
 """
 
 [project.optional-dependencies]

@@ -1,0 +1,24 @@
+# Synthetic fixture: the corrected ../unsafe/compose.yaml, also clean with every hardening check enabled.
+services:
+  agent:
+    image: example/agent:1.0
+    user: "1000:1000"
+    read_only: true
+    mem_limit: 512m
+    cpus: "0.5"
+    volumes:
+      - /etc:/host/etc:ro
+      - type: bind
+        source: /var/lib/docker
+        target: /docker-data
+        read_only: true
+    device_cgroup_rules:
+      - "c 189:* r"
+    security_opt:
+      - no-new-privileges:true
+    ports:
+      - "127.0.0.1:2222:22"
+      - target: 3389
+        published: "3389"
+        host_ip: 127.0.0.1
+    expose: ["8080"]
