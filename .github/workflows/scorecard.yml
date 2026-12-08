@@ -44,10 +44,37 @@ jobs:
           if-no-files-found: ignore
           retention-days: 90
 
-  code-scanning:
-    name: Upload Scorecard alerts
+  # Code scanning files the SARIF under the commit given here. The SARIF records no repository commit, so
+  # verify reads the analyzed commit from results.json of the same scan. The upload runs only when that
+  # commit is the workflow commit; a mismatch fails verify and a run without results.json uploads nothing.
+  verify:
+    name: Verify the analyzed commit
     needs: analysis
     if: always() && needs.analysis.result != 'skipped'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      commit: ${{ steps.commit.outputs.commit }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: scorecard-results
+          path: ${{ runner.temp }}/scorecard
+      - name: Compare the analyzed commit with the workflow commit
+        id: commit
+        env:
+          RESULTS: ${{ runner.temp }}/scorecard/results.json
+          PUBLICATION_STATUS: ${{ needs.analysis.outputs.publication-status }}
+        run: python3 tests/deployment/scorecard_commit.py "$RESULTS"
+
+  code-scanning:
+    name: Upload Scorecard alerts
+    needs: [analysis, verify]
+    if: always() && needs.verify.result == 'success' && needs.verify.outputs.commit == github.sha
     runs-on: ubuntu-latest
     permissions:
       security-events: write
@@ -58,6 +85,8 @@ jobs:
       - uses: github/codeql-action/upload-sarif@1bd86f2fdb4b86187fa4059f16f31a3202acc9ea # v4.39.4
         with:
           sarif_file: results.sarif
+          ref: ${{ github.ref }}
+          sha: ${{ needs.verify.outputs.commit }}
 
   summary:
     name: Scorecard checks

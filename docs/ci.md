@@ -197,7 +197,8 @@ The first offline candidate is **0.3.0**. The [release decision and findings led
 | Job | Token permissions | Purpose |
 |---|---|---|
 | `analysis` | `id-token: write` | Runs the only Scorecard scan and signs the result for publication. The Scorecard API receives this job's `GITHUB_TOKEN` with the result, so the job holds no other scope. |
-| `code-scanning` | `security-events: write` | Uploads the same scan's SARIF to code scanning |
+| `verify` | `contents: read` | Checks out the repository without credentials and runs `tests/deployment/scorecard_commit.py`, which confirms that the scan analyzed the workflow commit |
+| `code-scanning` | `security-events: write` | Uploads the same scan's SARIF to code scanning under the verified commit, and only after `verify` confirmed it |
 | `summary` | `contents: read` | Checks out the repository without credentials and runs `tests/deployment/scorecard_summary.py` |
 
 The workflow grants no default permissions, blocks cache access with `cache-mode: none` and uses no secrets or personal access tokens. Every action is pinned to a full commit SHA. The pinned `ossf/scorecard-action` starts the `ghcr.io/ossf/scorecard-action` image by version tag, so review a new Scorecard release before pinning its commit.
@@ -210,12 +211,19 @@ The Scorecard API accepts published results only if `analysis` is the only job t
 |---|---|---|
 | Aggregate and per-check scores | Job summary of **Scorecard checks**: scanned commit, Scorecard version, publication status, and each check's score and reason | Anyone who can view the run |
 | Raw results | Artifact `scorecard-results` (`results.sarif`, `results.json`), kept for 90 days | Signed-in users with read access |
-| Alerts | Code scanning, tool **Scorecard**: one alert per check below Scorecard's threshold | Users with write access |
+| Alerts | Code scanning, tool **Scorecard**: one alert per check below Scorecard's threshold, uploaded only when the analyzed commit is verified | Users with write access |
 | Public result | api.scorecard.dev and the [Scorecard viewer](https://scorecard.dev/viewer/?uri=github.com/jarhu/crab-risk-scan) | Everyone. Only `jarhu/crab-risk-scan` publishes. |
 
-Each result is produced independently. If the Scorecard API rejects publication, the `analysis` job fails (`fail_on_publish_error`). Network errors and HTTP 408, 429 or 5xx responses produce only a warning, so the viewer can show an older result. The job summary shows whether the result was published and the HTTP status; if publication failed, use the artifact. Scorecard writes `results.json` only when it publishes, so the summary of a fork's run has no scores.
+Each result is produced independently. If the Scorecard API rejects publication, the `analysis` job fails (`fail_on_publish_error`). Network errors and HTTP 408, 429 or 5xx responses produce only a warning, so the viewer can show an older result. The job summary shows whether the result was published and the HTTP status; if publication failed, use the artifact. Scorecard writes `results.json` only when it publishes, so the summary of a fork's run has no scores and the run uploads no alerts.
 
-Scorecard scans the head of the default branch when the `analysis` job starts. If a push lands after the run was triggered, the summary warns that the scanned commit differs from the workflow commit; code scanning files the alerts under the workflow commit.
+Scorecard scans the head of the default branch when the `analysis` job starts, which can differ from the workflow commit if a push lands after the run was triggered. Code scanning files an upload under the commit it is given, so the SARIF is uploaded only for the commit Scorecard analyzed. The SARIF itself records no repository commit; its `automationDetails.id` holds the commit of the Scorecard tool. The `verify` job therefore reads `repo.commit` from the `results.json` of the same scan:
+
+| Analyzed commit | `verify` | `code-scanning` |
+|---|---|---|
+| Equals the workflow commit | Succeeds | Uploads the SARIF with that commit as `sha` |
+| Differs from the workflow commit | Fails with both commits in its annotation | Skipped. The summary also warns. Run Scorecard again. |
+| Unknown: publication was skipped, so there is no `results.json` | Succeeds with a warning | Skipped. The SARIF stays in the artifact. |
+| Unknown: `results.json` is missing after an attempted publication, or unreadable | Fails | Skipped |
 
 ### Interpreting results
 
@@ -227,7 +235,17 @@ Scorecard scans the head of the default branch when the `analysis` job starts. I
 
 Branch-Protection reads repository rulesets with the default token. Some classic branch protection settings require administrator access and can be missing from the result. `tests/deployment/release_controls.py` checks only the release environments and `v*` tag rules, not branch protection.
 
-A low score does not fail the workflow; only a failed scan, upload or publication does. Treat each check below 10 as a follow-up, an accepted exception or a false positive.
+A low score does not fail the workflow; only a failed scan, upload or publication, or a scan of a commit other than the workflow commit, does. Treat each check below 10 as a follow-up, an accepted exception or a false positive.
+
+### Validating publication
+
+A fork run cannot publish, so it cannot show that the Scorecard API accepts this workflow. After the workflow first reaches the default branch of `jarhu/crab-risk-scan`, run **Scorecard** from the Actions tab and confirm:
+
+1. The **Scorecard checks** summary shows `Published to api.scorecard.dev: yes (status: 201)` and the merge commit as the scanned commit.
+2. **Verify the analyzed commit** and **Upload Scorecard alerts** succeeded, and code scanning lists the **Scorecard** tool for that commit.
+3. The [Scorecard viewer](https://scorecard.dev/viewer/?uri=github.com/jarhu/crab-risk-scan) shows the result for that commit.
+
+If the API rejects publication, the `analysis` job fails and its annotation contains the API's reason.
 
 ### Accepted exceptions
 

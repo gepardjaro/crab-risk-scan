@@ -35,7 +35,7 @@ def render(data, *, workflow_sha="", published="", status=""):
     warnings = []
     if workflow_sha and commit != workflow_sha:
         warnings.append(f"Scorecard scanned {commit[:12]}, not the workflow commit {workflow_sha[:12]}. "
-                        "Code scanning files the alerts under the workflow commit.")
+                        "The SARIF was not uploaded to code scanning, so no alert is filed under the wrong commit.")
     lines = [
         "## OpenSSF Scorecard",
         "",
@@ -64,8 +64,8 @@ def main(argv=None, environ=None):
     if not path.is_file():
         if status == "skipped":
             text = ("## OpenSSF Scorecard\n\nPublication was skipped, so Scorecard wrote no JSON result. "
-                    "Only the canonical repository publishes. Checks below their threshold appear in code scanning "
-                    "under the Scorecard tool, and the SARIF file is in the scorecard-results artifact.\n")
+                    "Only the canonical repository publishes. Without the JSON the analyzed commit is unknown, so the "
+                    "SARIF was not uploaded to code scanning. It is in the scorecard-results artifact.\n")
             warnings = []
         else:
             print(f"::error title=Scorecard::{path.name} is missing; the Scorecard analysis did not finish")

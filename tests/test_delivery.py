@@ -18,7 +18,7 @@ import unittest
 from pathlib import Path
 
 from crab_risk_scan import __version__
-from deployment import scorecard_summary
+from deployment import scorecard_commit, scorecard_summary
 
 ROOT = Path(__file__).resolve().parents[1]
 DOCKERFILES = sorted((ROOT / "deployments" / "docker").glob("*.Dockerfile"))
@@ -528,6 +528,26 @@ class ScorecardWorkflowTests(unittest.TestCase):
             if other != name:
                 self.assertNotIn("id-token", other_job.get("permissions", {}), other)
 
+    def test_alerts_are_uploaded_only_for_the_verified_analyzed_commit(self):
+        uploads = {name: job for name, job in self.jobs.items()
+                   if any(step.get("uses", "").startswith("github/codeql-action/upload-sarif@") for step in job["steps"])}
+        self.assertEqual(set(uploads), {"code-scanning"})
+        upload = uploads["code-scanning"]
+        for name, job in self.jobs.items():
+            scopes = job.get("permissions", {})
+            self.assertEqual("security-events" in scopes, name == "code-scanning", name)
+        verify = self.jobs["verify"]
+        self.assertEqual(verify["permissions"], {"contents": "read"})
+        self.assertEqual(verify["outputs"], {"commit": "${{ steps.commit.outputs.commit }}"})
+        step, = (step for step in verify["steps"] if step.get("id") == "commit")
+        self.assertEqual(step["run"], 'python3 tests/deployment/scorecard_commit.py "$RESULTS"')
+        self.assertIn("verify", upload["needs"])
+        self.assertIn("needs.verify.result == 'success'", upload["if"])
+        self.assertIn("needs.verify.outputs.commit == github.sha", upload["if"])
+        sarif, = (step for step in upload["steps"] if step["uses"].startswith("github/codeql-action/upload-sarif@"))
+        self.assertEqual(sarif["with"]["sha"], "${{ needs.verify.outputs.commit }}")
+        self.assertEqual(sarif["with"]["ref"], "${{ github.ref }}")
+
 
 class ScorecardSummaryTests(unittest.TestCase):
     COMMIT = "a" * 40
@@ -578,13 +598,14 @@ class ScorecardSummaryTests(unittest.TestCase):
     def test_scan_of_another_commit_is_flagged(self):
         status, text, stdout = self.summarize(self.RESULT, GITHUB_SHA="b" * 40)
         self.assertEqual(status, 0)
-        self.assertIn("not the workflow commit bbbbbbbbbbbb", text)
+        self.assertIn("not the workflow commit bbbbbbbbbbbb. The SARIF was not uploaded to code scanning", text)
         self.assertIn("::warning title=Scorecard::", stdout)
 
     def test_missing_result_fails_unless_publication_was_skipped(self):
         status, text, _ = self.summarize(PUBLICATION_STATUS="skipped")
         self.assertEqual(status, 0)
         self.assertIn("Publication was skipped", text)
+        self.assertIn("SARIF was not uploaded to code scanning", text)
         for environ in ({"PUBLICATION_STATUS": "201"}, {}):
             status, text, stdout = self.summarize(**environ)
             self.assertEqual(status, 1)
@@ -597,6 +618,59 @@ class ScorecardSummaryTests(unittest.TestCase):
             self.assertEqual(status, 1, raw)
             self.assertIn("::error title=Scorecard::cannot read results.json", stdout)
             self.assertEqual(text, "")
+
+
+class ScorecardCommitTests(unittest.TestCase):
+    """The SARIF upload is allowed only when results.json of the same scan names the workflow commit."""
+
+    COMMIT = "a" * 40
+
+    def verify(self, result=None, raw=None, **environ):
+        with tempfile.TemporaryDirectory() as directory:
+            results = Path(directory) / "results.json"
+            if raw is not None or result is not None:
+                results.write_text(raw if raw is not None else json.dumps(result), encoding="utf-8")
+            output = Path(directory) / "output"
+            output.touch()
+            with contextlib.redirect_stdout(io.StringIO()) as stdout:
+                status = scorecard_commit.main([str(results)], {"GITHUB_OUTPUT": str(output), **environ})
+            return status, output.read_text(encoding="utf-8"), stdout.getvalue()
+
+    def result(self, commit):
+        return {"repo": {"name": "github.com/jarhu/crab-risk-scan", "commit": commit}, "score": 5, "checks": []}
+
+    def test_matching_commit_allows_the_upload(self):
+        status, output, stdout = self.verify(self.result(self.COMMIT), GITHUB_SHA=self.COMMIT)
+        self.assertEqual(status, 0)
+        self.assertEqual(output, f"commit={self.COMMIT}\n")
+        self.assertNotIn("::error", stdout)
+
+    def test_scan_of_another_commit_refuses_the_upload(self):
+        for status_code in ("201", "500", "skipped", ""):
+            status, output, stdout = self.verify(self.result("b" * 40), GITHUB_SHA=self.COMMIT,
+                                                 PUBLICATION_STATUS=status_code)
+            self.assertEqual(status, 1, status_code)
+            self.assertEqual(output, "", status_code)
+            self.assertIn("::error title=Scorecard upload::Scorecard analyzed bbbbbbbbbbbb, not the workflow commit "
+                          "aaaaaaaaaaaa. The SARIF is not uploaded", stdout)
+
+    def test_unknown_commit_never_allows_the_upload(self):
+        # Without results.json only the SARIF remains, and it records no repository commit.
+        status, output, stdout = self.verify(GITHUB_SHA=self.COMMIT, PUBLICATION_STATUS="skipped")
+        self.assertEqual((status, output), (0, ""))
+        self.assertIn("::warning title=Scorecard upload::Publication was skipped", stdout)
+        for status_code in ("201", "error", ""):
+            status, output, stdout = self.verify(GITHUB_SHA=self.COMMIT, PUBLICATION_STATUS=status_code)
+            self.assertEqual((status, output), (1, ""), status_code)
+            self.assertIn("::error title=Scorecard upload::results.json is missing", stdout)
+        for raw in ("{", json.dumps({"repo": {}}), json.dumps(self.result(self.COMMIT[:12])),
+                    json.dumps(self.result(self.COMMIT.upper())), json.dumps(self.result(None))):
+            status, output, stdout = self.verify(raw=raw, GITHUB_SHA=self.COMMIT)
+            self.assertEqual((status, output), (1, ""), raw)
+            self.assertIn("::error title=Scorecard upload::cannot read results.json", stdout)
+        for workflow_sha in ("", "HEAD", self.COMMIT[:12]):
+            status, output, _ = self.verify(self.result(self.COMMIT), GITHUB_SHA=workflow_sha)
+            self.assertEqual((status, output), (1, ""), workflow_sha)
 
 
 if __name__ == "__main__":
