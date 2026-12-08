@@ -54,6 +54,8 @@ services:
       dockerfile: deployments/docker/scanner.Dockerfile
     image: crab-risk-scan:local
     restart: unless-stopped
+    # The worker is PID 1 otherwise: processes orphaned by a killed scan would stay zombies.
+    init: true
     command: ["worker", "--server", "http://api:8080", "--scan-root", "/scan"]
     environment:
       CRAB_WORKER_TOKEN: ${CRAB_WORKER_TOKEN:-}

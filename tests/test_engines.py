@@ -1,3 +1,4 @@
+import contextlib
 import functools
 import hashlib
 import http.server
@@ -30,6 +31,35 @@ def context(engine, target, work, **overrides):
                   image=None, version="1.0.0")
     values.update(overrides)
     return engines.Context(**values)
+
+
+def alive(pid):
+    """Whether `pid` runs; a zombie waiting to be reaped counts as gone."""
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    with contextlib.suppress(OSError, IndexError):
+        stat_line = Path(f"/proc/{pid}/stat").read_text()
+        return stat_line.rsplit(")", 1)[1].split()[0] != "Z"
+    return True
+
+
+def gone_within(pid, seconds=10):
+    deadline = time.monotonic() + seconds
+    while alive(pid):
+        if time.monotonic() > deadline:
+            return False
+        time.sleep(0.05)
+    return True
+
+
+def kill_quietly(*pids):
+    for pid in pids:
+        with contextlib.suppress(OSError):
+            os.kill(pid, signal.SIGKILL)
 
 
 class Folder(unittest.TestCase):
@@ -398,12 +428,132 @@ class IsolationTests(Folder):
 
     def test_timeout(self):
         work = self.workspace()
-        outcome = engines.run_isolated([sys.executable, "-c", "import time; time.sleep(30)"], work, timeout=1)
+        pid_file = self.base / "engine.pid"
+        engine = "import os, sys, time; open(sys.argv[1], 'w').write(str(os.getpid())); time.sleep(30)"
+        outcome = engines.run_isolated([sys.executable, "-c", engine, str(pid_file)], work, timeout=2)
         self.assertTrue(outcome.timed_out)
         self.assertIsNone(outcome.returncode)
+        if os.name != "nt":  # the guard has killed and reaped the engine before run_isolated returns
+            self.assertFalse(alive(int(pid_file.read_text())))
 
-    def run_driver(self, body, ready):
-        """Run `body` in a child with TMPDIR inside the test folder, SIGTERM it once `ready` exists."""
+    @unittest.skipIf(os.name == "nt", "POSIX engine guard")
+    def test_exit_status_passes_through_the_guard(self):
+        work = self.workspace()
+        for script, code in (("pass", 0), ("raise SystemExit(3)", 3),
+                             ("import os, signal; os.kill(os.getpid(), signal.SIGKILL)", -signal.SIGKILL),
+                             ("import os, signal; os.kill(os.getpid(), signal.SIGXCPU)", -signal.SIGXCPU)):
+            with self.subTest(code=code):
+                outcome = engines.run_isolated([sys.executable, "-c", script], work, timeout=60)
+                self.assertEqual((outcome.returncode, outcome.timed_out), (code, False))
+
+    @unittest.skipIf(os.name == "nt", "POSIX engine guard")
+    def test_launch_failure_raises_oserror(self):
+        work = self.workspace()
+        with self.assertRaises(FileNotFoundError):
+            engines.run_isolated([str(self.base / "missing")], work, timeout=60)
+        plain = self.base / "plain"
+        plain.write_text("#!/bin/sh\n")
+        plain.chmod(0o644)
+        with self.assertRaises(PermissionError):
+            engines.run_isolated([str(plain)], work, timeout=60)
+        with self.assertRaises(OSError) as caught:  # a guard that reports nothing is not an engine exit status
+            with mock.patch.object(engines, "GUARD", self.base / "absent_guard.py"):
+                engines.run_isolated(["/bin/true"], work, timeout=60)
+        self.assertNotIsInstance(caught.exception, FileNotFoundError)
+
+    @unittest.skipIf(os.name == "nt" or not Path("/usr/bin/env").is_file(), "POSIX engine guard")
+    def test_guard_keeps_the_engine_environment(self):
+        work = self.workspace()
+        out = work.output / "env.txt"
+
+        def engine_env(**kwargs):
+            engines.run_isolated(["/usr/bin/env"], work, timeout=60, stdout=out, **kwargs)
+            return dict(line.split("=", 1) for line in out.read_text().splitlines() if "=" in line)
+        # No locale at all: the guard's own Python coerces LC_CTYPE, which must not reach the engine.
+        # A loader variable lets CRAB's interpreter start; the engine must not see it either.
+        with mock.patch.dict(os.environ, {"LD_LIBRARY_PATH": str(self.base / "lib")}):
+            for name in ("LANG", "LC_ALL", "LC_CTYPE"):
+                os.environ.pop(name, None)
+            self.assertEqual(engine_env(), engines.isolated_env(work))
+            self.assertEqual(engine_env(env={"LC_CTYPE": "C", "EXTRA": "1"}),
+                             engines.isolated_env(work, extra={"LC_CTYPE": "C", "EXTRA": "1"}))
+            # The guard itself sees CRAB's environment: record it, then hand over to the real guard.
+            seen = self.base / "guard-env.txt"
+            stand_in = self.base / "recording_guard.py"
+            stand_in.write_text(f"import os, sys\nopen({str(seen)!r}, 'w').write(os.environ['LD_LIBRARY_PATH'])\n"
+                                f"os.execv(sys.executable, [sys.executable, '-I', '-S', {str(engines.GUARD)!r},"
+                                " *sys.argv[1:]])\n")
+            with mock.patch.object(engines, "GUARD", stand_in):
+                self.assertEqual(engine_env(), engines.isolated_env(work))
+            self.assertEqual(seen.read_text(), str(self.base / "lib"))
+
+    @unittest.skipIf(os.name == "nt", "POSIX engine guard")
+    def test_closed_standard_descriptors_do_not_break_the_guard(self):
+        result = self.base / "result.txt"
+        driver = ("import os, sys\n"
+                  "for fd in (0, 1, 2):\n"
+                  "    os.close(fd)\n"
+                  "from crab_risk_scan import engines\n"
+                  "with engines.private_workspace() as work:\n"
+                  "    outcome = engines.run_isolated(['/bin/sh', '-c', 'exit 3'], work, timeout=60)\n"
+                  "open(sys.argv[1], 'w').write(str(outcome.returncode))\n")
+        subprocess.run([sys.executable, "-c", driver, str(result)], cwd=self.base, timeout=60, check=True,
+                       stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self.assertEqual(result.read_text(), "3")
+
+    @unittest.skipIf(os.name == "nt", "POSIX engine guard")
+    def test_a_guard_that_does_not_stop_is_killed(self):
+        work = self.workspace()
+        pid_file = self.base / "guard.pid"
+        stand_in = self.base / "stuck_guard.py"
+        stand_in.write_text(f"import os, time\nopen({str(pid_file)!r}, 'w').write(str(os.getpid()))\n"
+                            "time.sleep(60)\n")
+        with mock.patch.object(engines, "GUARD", stand_in), mock.patch.object(engines, "GUARD_STOP_WAIT", 1):
+            outcome = engines.run_isolated(["/bin/true"], work, timeout=2)
+        self.assertTrue(outcome.timed_out)
+        self.assertFalse(alive(int(pid_file.read_text())))
+
+    @unittest.skipIf(os.name == "nt", "POSIX engine guard")
+    def test_a_killed_guard_reports_its_signal(self):
+        work = self.workspace()
+        stand_in = self.base / "killed_guard.py"
+        stand_in.write_text("import os, signal\nos.kill(os.getpid(), signal.SIGKILL)\n")
+        with mock.patch.object(engines, "GUARD", stand_in):
+            outcome = engines.run_isolated(["/bin/true"], work, timeout=60)
+        self.assertEqual((outcome.returncode, outcome.timed_out), (-signal.SIGKILL, False))
+
+    @unittest.skipUnless(os.name != "nt" and hasattr(os, "waitid"), "POSIX engine guard with os.waitid")
+    def test_processes_left_in_the_engine_group_are_killed(self):
+        work = self.workspace()
+        pid_file = self.base / "left.pid"
+        outcome = engines.run_isolated(["/bin/sh", "-c", f"sleep 60 & echo $! > '{pid_file}'; exit 0"], work,
+                                       timeout=60)
+        self.assertEqual(outcome.returncode, 0)
+        pid = int(pid_file.read_text())
+        self.addCleanup(kill_quietly, pid)
+        self.assertTrue(gone_within(pid))
+
+    @unittest.skipIf(os.name == "nt", "POSIX signals")
+    def test_killing_the_scan_kills_the_engine_and_its_children(self):
+        pids = self.base / "engine.pids"
+        engine = ("import os, sys, time\n"
+                  "child = os.fork()\n"
+                  "if child == 0:\n"
+                  "    time.sleep(60); os._exit(0)\n"
+                  "open(sys.argv[1] + '.tmp', 'w').write(f'{os.getpid()} {child}')\n"
+                  "os.replace(sys.argv[1] + '.tmp', sys.argv[1])\n"
+                  "time.sleep(60)\n")
+        self.run_driver(
+            "with engines.private_workspace() as work:\n"
+            f"    engines.run_isolated([sys.executable, '-c', {engine!r}, sys.argv[1] + '/engine.pids'], work,\n"
+            "                         timeout=120)\n", pids, signum=signal.SIGKILL)
+        engine_pid, child = map(int, pids.read_text().split())
+        self.addCleanup(kill_quietly, engine_pid, child)
+        self.assertTrue(gone_within(engine_pid), "the engine survived the scan")
+        self.assertTrue(gone_within(child), "the engine's child survived the scan")
+
+    def run_driver(self, body, ready, signum=signal.SIGTERM):
+        """Run `body` in a child with TMPDIR inside the test folder; send `signum` once `ready` exists."""
         temp = self.base / "tmp"
         temp.mkdir()
         driver = "import sys, tempfile, time\nfrom crab_risk_scan import engines\n" + body
@@ -415,8 +565,9 @@ class IsolationTests(Folder):
                 self.assertLess(time.monotonic(), deadline, "the driver did not get ready")
                 self.assertIsNone(process.poll())
                 time.sleep(0.05)
-            process.send_signal(signal.SIGTERM)
-            self.assertEqual(process.wait(timeout=30), 128 + signal.SIGTERM)
+            process.send_signal(signum)
+            expected = -signal.SIGKILL if signum == signal.SIGKILL else 128 + signum
+            self.assertEqual(process.wait(timeout=30), expected)
         finally:
             if process.poll() is None:
                 process.kill()

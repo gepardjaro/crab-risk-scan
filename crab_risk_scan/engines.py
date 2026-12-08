@@ -5,6 +5,7 @@ working directory and HOME, closed stdin, a timeout, POSIX resource limits where
 and writes its report to a private directory outside the scanned tree.
 """
 import contextlib
+import errno
 import functools
 import io
 import hashlib
@@ -14,6 +15,7 @@ import platform
 import re
 import shutil
 import signal
+import socket
 import stat
 import subprocess
 import sys
@@ -57,6 +59,10 @@ DOWNLOAD_LIMIT = 2 * 1024 * 1024 * 1024
 WRITE_LIMIT = 4 * 1024 * 1024 * 1024
 ARCHIVE_MEMBERS = 100_000
 STOP_SIGNALS = frozenset({signal.SIGTERM, signal.SIGINT})
+GUARD = Path(__file__).with_name("engine_guard.py")
+# Seconds a guard gets to kill and reap its engine once the scan asks it to stop.
+GUARD_STOP_WAIT = 10
+GUARD_STATUS = re.compile(rb"([XE])(-?[0-9]{1,6})\n")
 SHELLCHECK_BATCH = 200
 
 PASS_ENV = {"PATH", "PATHEXT", "SYSTEMROOT", "SYSTEMDRIVE", "WINDIR", "COMSPEC", "LANG", "LC_ALL", "TZ",
@@ -383,8 +389,8 @@ def _limits(cpu_seconds, write_limit):
 def kill_tree(process):
     """Kill a process and its process group; on Windows, its whole process tree.
 
-    On POSIX, engines that the process started with run_isolated run in their own sessions and
-    are not reached: the scan stops them itself (see stop_on_signals)."""
+    On POSIX, run_isolated uses this only as a last resort on an engine guard that does not stop:
+    the engine runs in a process group of its own under the guard and is not reached."""
     if os.name == "nt":
         taskkill = Path(os.environ.get("SYSTEMROOT", r"C:\Windows")) / "System32" / "taskkill.exe"
         with contextlib.suppress(OSError, subprocess.SubprocessError):
@@ -401,36 +407,92 @@ def run_isolated(command, work, *, timeout, target=None, env=None, stdout=None, 
                  write_limit=WRITE_LIMIT, guard=None):
     """Run one engine command. Diagnostics are discarded because they can quote target source.
 
-    `guard` runs immediately before the launch; in strict mode it verifies the engine's installation
-    and raises integrity.IntegrityError, so a changed component never starts."""
-    options = {"cwd": work.cwd, "env": isolated_env(work, target=target, online=online, extra=env),
-               "stdin": subprocess.DEVNULL, "stderr": subprocess.DEVNULL}
-    if os.name == "nt":
-        options["creationflags"] = subprocess.CREATE_NO_WINDOW
-    else:
-        options["start_new_session"] = True
-        options["preexec_fn"] = _limits(timeout + 30, write_limit)
+    In strict mode, `guard` verifies the installation before any child is started.
+
+    On POSIX the engine runs under engine_guard.py, which holds a socket whose other end only
+    this process holds. Closing it, on a stop or because this process died by any route,
+    makes the guard kill the engine's process group. The engine survives the scan only if the
+    guard itself is killed, or if the engine moves processes out of its group."""
+    engine_env = isolated_env(work, target=target, online=online, extra=env)
+    options = {"cwd": work.cwd, "env": engine_env, "stdin": subprocess.DEVNULL, "stderr": subprocess.DEVNULL}
+    link = end = None
     with contextlib.ExitStack() as stack:
         options["stdout"] = stack.enter_context(open(stdout, "wb")) if stdout else subprocess.DEVNULL
         if guard is not None:
             guard()
+        if os.name == "nt":
+            options["creationflags"] = subprocess.CREATE_NO_WINDOW
+        else:
+            import fcntl
+
+            link, guard_end = socket.socketpair()
+            stack.callback(link.close)
+            # Above the standard descriptors: with them closed, the child's stdio set-up would
+            # otherwise overwrite the guard's end of the link.
+            with guard_end:
+                end = fcntl.fcntl(guard_end.fileno(), fcntl.F_DUPFD_CLOEXEC, 3)
+            # The guard starts with CRAB's own environment, so its interpreter starts wherever CRAB
+            # does; it receives the engine's environment over the link.
+            command = [sys.executable, "-I", "-S", str(GUARD), str(end), *command]
+            options.update(env=None, start_new_session=True, pass_fds=(end,),
+                           preexec_fn=_limits(timeout + 30, write_limit))
         # A stop signal during the spawn would leave a started engine that nothing kills.
         held = stack.enter_context(contextlib.ExitStack())
         held.enter_context(deferred_stop())
-        process = subprocess.Popen(command, **options)
+        try:
+            process = subprocess.Popen(command, **options)
+        finally:
+            if end is not None:
+                os.close(end)  # the guard must see end of file once this process lets go of `link`
         try:
             held.close()  # a stop signal that arrived during the spawn is raised here
-            return Outcome(process.wait(timeout=timeout))
+            if link is not None:
+                link.settimeout(timeout)
+                with contextlib.suppress(OSError):  # a guard that is gone reports nothing below
+                    link.sendall(json.dumps(engine_env).encode() + b"\n")
+            process.wait(timeout=timeout)
         except subprocess.TimeoutExpired:
-            kill_tree(process)
-            process.wait()
+            _stop(process, link)
             return Outcome(None, timed_out=True)
         except BaseException:
             # SIGTERM or SIGINT (see stop_on_signals): the engine runs in its own session and would
             # not see the signal, so stop it before its workspace is removed under it.
-            kill_tree(process)
-            process.wait()
+            _stop(process, link)
             raise
+        return _guard_outcome(process, link)
+
+
+def _stop(process, link):
+    """Have the guard kill and reap the engine; kill the guard if it does not stop."""
+    if link is not None:
+        with contextlib.suppress(OSError):
+            link.shutdown(socket.SHUT_WR)
+        with contextlib.suppress(subprocess.TimeoutExpired):
+            process.wait(timeout=GUARD_STOP_WAIT)
+            return
+    kill_tree(process)
+    process.wait()
+
+
+def _guard_outcome(process, link):
+    """The engine's return code as the guard reported it; the guard's own on Windows."""
+    if link is None:
+        return Outcome(process.returncode)
+    try:
+        link.setblocking(False)
+        message = link.recv(64)
+    except OSError:
+        message = b""
+    match = GUARD_STATUS.fullmatch(message)
+    if match and match[1] == b"X":
+        return Outcome(int(match[2]))
+    if match:
+        code = int(match[2])
+        raise OSError(code, os.strerror(code))
+    if process.returncode < 0:
+        return Outcome(process.returncode)  # the guard itself was killed, for example by RLIMIT_CPU
+    # A guard that failed must not pass for an engine exit status: 1 would mean "findings".
+    raise OSError(errno.ECHILD, f"the engine guard exited with status {process.returncode} without reporting")
 
 
 @contextlib.contextmanager
