@@ -1,12 +1,13 @@
 import { render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { MemoryRouter, Outlet, Route, Routes } from "react-router";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import type { Dashboard as DashboardData, PostureGap, Project, ProjectDashboard, ScanSummary, User } from "../api/types";
 import { AuthProvider } from "../auth/AuthContext";
 import type { ProjectContext } from "../components/Layout";
 import Dashboard from "../pages/Dashboard";
 import ProjectOverview from "../pages/ProjectOverview";
+import Projects from "../pages/Projects";
 import { ADMIN, MAINTAINER, MEMBER, fakeClient, jsonResponse, renderRoute } from "./helpers";
 
 const ZERO = { critical: 0, high: 0, medium: 0, low: 0, info: 0, unknown: 0 };
@@ -48,12 +49,20 @@ function projectDashboard(gap: PostureGap | null, posture: ScanSummary = FULL): 
   } as unknown as ProjectDashboard;
 }
 
-function renderOverview(user: User, gap: PostureGap | null, canMaintain = false) {
-  const { client, fetchSpy } = fakeClient((_url, init) =>
-    init.method === "PUT" ? jsonResponse({ key: "demo", name: "Demo" }) : jsonResponse(projectDashboard(gap)),
-  );
+function renderOverview(user: User, gap: PostureGap | null, canMaintain = false, putResponse?: () => Response) {
+  // Once a PUT succeeded, the chosen scan is the posture scan, as the server would answer.
+  let chosen = false;
+  const { client, fetchSpy } = fakeClient((_url, init) => {
+    if (init.method === "PUT") {
+      const response = putResponse ? putResponse() : jsonResponse({ key: "demo", name: "Demo" });
+      chosen = response.ok;
+      return response;
+    }
+    return jsonResponse(chosen ? projectDashboard(null, NARROW) : projectDashboard(gap));
+  });
   const project: Project = { key: "demo", name: "Demo", latest_scan: NARROW, posture_scan: FULL };
-  const context: ProjectContext = { project, canMaintain, reloadProject: () => undefined };
+  const reloadProject = vi.fn();
+  const context: ProjectContext = { project, canMaintain, reloadProject };
   const view = render(
     <MemoryRouter initialEntries={["/projects/demo"]}>
       <AuthProvider client={client} initialUser={user}>
@@ -65,7 +74,7 @@ function renderOverview(user: User, gap: PostureGap | null, canMaintain = false)
       </AuthProvider>
     </MemoryRouter>,
   );
-  return { ...view, fetchSpy };
+  return { ...view, fetchSpy, reloadProject };
 }
 
 describe("posture scan", () => {
@@ -104,12 +113,39 @@ describe("posture scan", () => {
   });
 
   it("lets maintainers use the latest scan for figures", async () => {
-    const { fetchSpy } = renderOverview(MAINTAINER, { reasons: ["branch"], missing_producers: [] }, true);
+    const { fetchSpy, reloadProject } = renderOverview(MAINTAINER, { reasons: ["branch"], missing_producers: [] }, true);
     expect(await screen.findByRole("status")).toHaveTextContent("is not on the default branch");
     await userEvent.click(screen.getByRole("button", { name: "Use scan #2 for figures" }));
     await waitFor(() => expect(fetchSpy.mock.calls.some(([, init]) => init?.method === "PUT")).toBe(true));
     const [url, init] = fetchSpy.mock.calls.find(([, init]) => init?.method === "PUT")!;
     expect(String(url)).toContain("/projects/demo/posture");
     expect(JSON.parse(String(init?.body))).toEqual({ scan_id: 2 });
+    // The page reloads its figures and the project after the choice.
+    await waitFor(() => expect(screen.queryByRole("status")).not.toBeInTheDocument());
+    expect(screen.getByTestId("severity-critical")).toHaveTextContent("0");
+    expect(reloadProject).toHaveBeenCalledTimes(1);
+  });
+
+  it("shows a refused choice and keeps the button usable", async () => {
+    const { reloadProject } = renderOverview(MAINTAINER, { reasons: ["branch"], missing_producers: [] }, true, () =>
+      jsonResponse({ detail: "older scans are still waiting for a posture decision; try again later" }, 409),
+    );
+    await userEvent.click(await screen.findByRole("button", { name: "Use scan #2 for figures" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("still waiting for a posture decision");
+    expect(screen.getByRole("button", { name: "Use scan #2 for figures" })).toBeEnabled();
+    expect(screen.getByRole("status")).toHaveTextContent("figures come from scan #1");
+    expect(screen.getByTestId("severity-critical")).toHaveTextContent("7");
+    expect(reloadProject).not.toHaveBeenCalled();
+  });
+
+  it("lists each project with its posture scan's figures and marks the newer scan", async () => {
+    const { client } = fakeClient(() =>
+      jsonResponse({ items: [{ key: "demo", name: "Demo", role: "viewer", latest_scan: NARROW, posture_scan: FULL }], total: 1 }),
+    );
+    renderRoute(<Projects />, { path: "/projects", url: "/projects", client, user: MEMBER });
+    expect(await screen.findByRole("columnheader", { name: "Posture scan" })).toBeInTheDocument();
+    expect(screen.getByTitle("critical")).toHaveTextContent("C7");
+    expect(screen.getByText(/not counted/)).toHaveTextContent("Newer scan #2 not counted");
+    expect(screen.getByRole("link", { name: "scan #2" })).toHaveAttribute("href", "/scans/2");
   });
 });

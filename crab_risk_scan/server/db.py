@@ -96,7 +96,9 @@ class Membership(Base):
 class Scan(Base):
     __tablename__ = "scans"
     __table_args__ = (Index("uq_scans_job", "job_id", unique=True),
-                      Index("uq_scans_upload", "project_id", "upload_id", unique=True))
+                      Index("uq_scans_upload", "project_id", "upload_id", unique=True),
+                      # Schema 4: posture lookups read this index only, never the rows behind the report blobs.
+                      Index("ix_scans_project_posture", "project_id", "posture", "id"))
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
     project_id: Mapped[int] = mapped_column(ForeignKey("projects.id", ondelete="CASCADE"), index=True)
     revision: Mapped[str | None] = mapped_column(String(256), nullable=True)
@@ -359,6 +361,7 @@ V3_COLUMNS = {"scans": ("scanned_at", "upload_id", "report_sha256", "scan_root",
                         "coverage"),
               "findings": ("ownership", "services", "owners", "framework", "image_digest")}
 V3_INDEXES = ("uq_scans_upload", "ix_scans_stream_id")
+V4_INDEXES = ("ix_scans_project_posture",)
 
 
 def migrate_v3(connection):
@@ -380,11 +383,15 @@ def migrate_v3(connection):
 
 def migrate_v4(connection):
     """Idempotent schema 3 -> 4 upgrade. Existing scans stay undecided (posture NULL) until decided
-    from their stored coverage; no report is read."""
+    from their stored coverage; no report is read. Scans stored at schema 3 have no `files_scanned`
+    in that coverage, so their not-applicable producers count as missing (see posture.missing)."""
     present = {column["name"] for column in inspect(connection).get_columns("scans")}
     if "posture" not in present:
         kind = Base.metadata.tables["scans"].c.posture.type.compile(dialect=connection.dialect)
         connection.exec_driver_sql(f"ALTER TABLE scans ADD COLUMN posture {kind}")
+    for index in Base.metadata.tables["scans"].indexes:
+        if index.name in V4_INDEXES:
+            connection.execute(CreateIndex(index, if_not_exists=True))
 
 
 def schema_version(factory):

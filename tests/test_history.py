@@ -4,7 +4,7 @@ from datetime import timedelta
 from urllib.parse import quote
 
 try:
-    from sqlalchemy import select, update
+    from sqlalchemy import inspect, select, update
 
     from crab_risk_scan.ownership import summarize
     from crab_risk_scan.server import history, posture
@@ -318,6 +318,7 @@ class MigrationTests(HistoryCase):
             conn.exec_driver_sql("DROP TABLE history_streams")
             conn.exec_driver_sql("DROP INDEX uq_scans_upload")
             conn.exec_driver_sql("DROP INDEX ix_scans_stream_id")
+            conn.exec_driver_sql("DROP INDEX ix_scans_project_posture")
             for table, columns in (("scans", ("scanned_at", "upload_id", "report_sha256", "scan_root", "repository",
                                               "stream_id", "coverage", "posture")),
                                    ("findings", ("ownership", "services", "owners", "framework", "image_digest"))):
@@ -335,6 +336,8 @@ class MigrationTests(HistoryCase):
         sessions = initialize(self.app.state.engine)
         self.assertEqual(schema_version(sessions), 4)
         self.assertEqual(schema_version(initialize(self.app.state.engine)), 4)
+        indexes = {index["name"]: index["column_names"] for index in inspect(self.app.state.engine).get_indexes("scans")}
+        self.assertEqual(indexes["ix_scans_project_posture"], ["project_id", "posture", "id"])
         with sessions() as db:
             scans = db.execute(select(Scan.id, Scan.stream_id, Scan.scanned_at, Scan.created_at, Scan.posture)).all()
             self.assertEqual(len(scans), 2)

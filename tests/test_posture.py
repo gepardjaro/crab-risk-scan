@@ -1,6 +1,7 @@
 """Posture scan (#162): a narrower or failed scan must not replace the figures of a project's dashboard."""
 import unittest
 from types import SimpleNamespace
+from unittest import mock
 
 try:
     from sqlalchemy import select, update
@@ -225,6 +226,30 @@ class PostureApiTests(ServerCase):
         third = self.upload(report=narrow())["id"]
         self.assertEqual(self.flags(), {first: True, second: False, third: False})
 
+    def test_schema_3_scans_lack_file_count(self):
+        """Scans stored at schema 3 have no files_scanned: a producer they skipped as not applicable
+        counts as missing, while the same scan stored after the upgrade replaces the posture."""
+        def dropped():
+            document = full()
+            document["imports"] = [entry if entry["producer"] != "checkov" else
+                                   engine(entry["input"], "checkov", "skipped", "not_applicable")
+                                   for entry in document["imports"]]
+            return document
+        first = self.upload(report=full())["id"]
+        second = self.upload(report=dropped())["id"]
+        self.assertEqual(self.flags(), {first: True, second: True})
+        with self.app.state.sessions() as db:
+            stored = db.scalar(select(Scan.coverage).where(Scan.id == second))
+            stored = {key: value for key, value in stored.items() if key != "files_scanned"}
+            db.execute(update(Scan).values(posture=None))
+            db.execute(update(Scan).where(Scan.id == second).values(coverage=stored))
+            db.commit()
+            self.assertEqual(posture.process_pending(db), 2)
+        self.assertEqual(self.flags(), {first: True, second: False})
+        self.assertEqual(self.ok("GET", "/projects/demo/dashboard")["posture_gap"]["missing_producers"], ["checkov"])
+        third = self.upload(report=dropped())["id"]
+        self.assertEqual(self.flags()[third], True)
+
     def test_pending_scan_behind_undecided_rows(self):
         first = self.upload(report=full())["id"]
         with self.app.state.sessions() as db:
@@ -269,6 +294,28 @@ class PostureApiTests(ServerCase):
         self.assertEqual(self.choose(second, self.admin).status_code, 409)
         self.assertEqual(self.choose(0, self.admin).status_code, 422)
         self.assertEqual(self.flags(), {first: None, second: None})
+
+    def test_choice_waits_for_later_unprepared_scans(self):
+        first = self.upload(report=full())["id"]
+        second = self.upload(report=narrow())["id"]
+        with self.app.state.sessions() as db:
+            db.execute(update(Scan).where(Scan.id == second).values(posture=None, coverage=None))
+            db.commit()
+        self.assertEqual(self.choose(first, self.admin).status_code, 409)
+        self.assertEqual(self.flags(), {first: True, second: None})
+
+    def test_choice_decides_every_later_scan(self):
+        first = self.upload(report=full())["id"]
+        later = [self.upload(report=narrow())["id"] for _ in range(4)]
+        self.assertEqual(self.ok("GET", "/projects/demo/dashboard")["posture_scan"]["id"], first)
+        with mock.patch.object(posture, "BATCH", 2):
+            item = self.ok("PUT", "/projects/demo/posture", json={"scan_id": later[0]})
+            self.assertEqual(item["posture_scan"]["id"], later[-1])
+            self.assertEqual(set(self.flags().values()), {True})
+            # Back to the full scan: the narrow scans after it are all rejected, beyond one batch.
+            item = self.ok("PUT", "/projects/demo/posture", json={"scan_id": first})
+        self.assertEqual(item["posture_scan"]["id"], first)
+        self.assertEqual(self.flags(), {first: True, **{scan: False for scan in later}})
 
     def test_trend_keeps_posture_scan_per_day(self):
         first = self.upload(report=full())

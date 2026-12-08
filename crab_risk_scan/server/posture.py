@@ -68,7 +68,8 @@ def eligible(branch, default_branch):
 def missing(row, current):
     """Producers the posture scan `current` evaluated that `row` did not. A producer the newer scan
     skipped as not applicable still counts as covered when the scan read files in the same scope,
-    so a repository can drop its last Terraform or lock file without freezing posture."""
+    so a repository can drop its last Terraform or lock file without freezing posture. Scans stored
+    at schema 3 did not record `files_scanned`, so for them such a producer counts as missing."""
     evaluated, neutral, files = signature(row.coverage)
     required = signature(current.coverage)[0]
     same_scope = (row.target, row.repository, row.scan_root) == (current.target, current.repository,
@@ -88,10 +89,11 @@ def qualifies(row, current, default_branch):
     return not missing(row, current)
 
 
-def decide(db, project, limit=BATCH):
-    """Decide up to `limit` undecided scans of a project in id order; the caller holds the project lock.
-    Stops at a scan stored before schema 3 that history processing has not prepared yet. Returns the
-    number of scans decided."""
+def decide(db, project, limit=None):
+    """Decide up to `limit` (default BATCH) undecided scans of a project in id order; the caller holds
+    the project lock. Stops at a scan stored before schema 3 that history processing has not prepared
+    yet. Returns the number of scans decided."""
+    limit = BATCH if limit is None else limit
     rows = db.execute(select(*COLUMNS).where(Scan.project_id == project.id, Scan.posture.is_(None))
                       .order_by(Scan.id).limit(limit)).all()
     if not rows:
@@ -144,7 +146,13 @@ def choose(db, project, scan_id):
                .execution_options(synchronize_session=False))
     db.execute(update(Scan).where(Scan.project_id == project.id, Scan.id > scan_id).values(posture=None)
                .execution_options(synchronize_session=False))
-    decide(db, project)
+    # Decide every later scan now, so no undecided later scan stands in for the choice on dashboards.
+    while decide(db, project) == BATCH:
+        pass
+    if db.scalar(select(Scan.id).where(Scan.project_id == project.id, Scan.posture.is_(None)).limit(1)) is not None:
+        # A later scan stored before schema 3 still waits for history processing to prepare its coverage.
+        db.rollback()
+        raise ApiError(409, "later scans are still waiting for history processing; try again later")
 
 
 def gap(db, project, latest_id, posture_id):
