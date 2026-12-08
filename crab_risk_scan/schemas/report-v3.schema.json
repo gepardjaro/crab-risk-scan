@@ -138,6 +138,16 @@
         }
       }
     },
+    "comparisonImage": {
+      "anyOf": [{"type": "null"}, {
+        "type": "object", "additionalProperties": false, "required": ["image_digest", "identity", "platform"],
+        "properties": {
+          "image_digest": {"$ref": "#/$defs/imageDigest"},
+          "identity": {"enum": ["manifest", "config"]},
+          "platform": {"type": "string", "maxLength": 100}
+        }
+      }]
+    },
     "verifiedLayer": {
       "type": "object", "additionalProperties": false,
       "required": ["index", "stored_digest", "diff_id"],
@@ -201,6 +211,8 @@
         "identity": {"enum": ["manifest", "config"]},
         "platform": {"type": "string", "maxLength": 100},
         "configuration": {"enum": ["complete", "image_user_unknown", "image_platform_unsupported"]},
+        "repository_names": {"type": "array", "maxItems": 64, "uniqueItems": true, "items": {"type": "string", "maxLength": 544}},
+        "advisory_db": {"$ref": "#/$defs/imageDigest"},
         "layers": {"type": "array", "maxItems": 256, "items": {"$ref": "#/$defs/verifiedLayer"}},
         "base": {"$ref": "#/$defs/imageBase"},
         "package_input": {"$ref": "#/$defs/position"},
@@ -437,6 +449,16 @@
       "required": ["base_revision", "new", "unchanged", "fixed"],
       "properties": {
         "base_revision": {"$ref": "#/$defs/nullableIdentifier"},
+        "images": {
+          "type": "object", "additionalProperties": false,
+          "required": ["base", "candidate", "configuration", "packages"],
+          "properties": {
+            "base": {"$ref": "#/$defs/comparisonImage"},
+            "candidate": {"$ref": "#/$defs/comparisonImage"},
+            "configuration": {"enum": ["comparable", "unverified"]},
+            "packages": {"enum": ["comparable", "unverified"]}
+          }
+        },
         "new": {"type": "integer", "minimum": 0},
         "unchanged": {"type": "integer", "minimum": 0},
         "unverified": {"$ref": "#/$defs/comparison/properties/fixed"},

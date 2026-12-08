@@ -14,6 +14,7 @@ from .compose import (DEFAULT_ADMIN_PORTS, ComposeSettings, inspect_compose, is_
                       parse_hardening)
 from .evidence import LEVELS, token
 from .image_config import prepare_image
+from . import image_comparison
 from .image_provenance import DIGEST as IMAGE_DIGEST, base_evidence
 from .image_targets import Inventory
 from .jinja import inspect_jinja
@@ -535,6 +536,9 @@ def _archives(options, work, local, images, inputs):
         key = image.digest, image.platform
         if key in unique:
             unique[key].tags.update(image.tags)
+            for previous in local.get("image_archives", []):
+                if previous.get("image_digest") == image.digest and previous.get("platform") == image.platform:
+                    previous["repository_names"] = image_comparison.names(unique[key].tags)
             if output:
                 output.unlink()
             continue
@@ -542,6 +546,7 @@ def _archives(options, work, local, images, inputs):
         row = {"input": ordinal, "image_digest": image.digest, "identity": image.kind, "platform": image.platform,
                "configuration": image.reason or "complete", "packages": "skipped", "secrets": "unsupported",
                "sbom": "skipped"}
+        row["repository_names"] = image_comparison.names(image.tags)
         row["layers"] = list(image.layers)
         if options.base_image is not None:
             base, base_error = prepare_image(options.base_image, selector=options.base_image_digest)
@@ -562,7 +567,11 @@ def _archives(options, work, local, images, inputs):
         if packages and image.reason != "image_platform_unsupported":
             # Never inherit --online or route an archive to a registry or daemon.
             selection = replace(options, engines="trivy-image", image=image.digest, offline=True)
+            cache = options.cache_dir or engines.default_cache_dir()
+            before = image_comparison.database_identity(cache, options.directory)
             (producer, report, meta), = engines.run_engines(selection, work, archive=image.archive)
+            if before and meta.get("status") == "complete" and before == image_comparison.database_identity(cache, options.directory):
+                row["advisory_db"] = before
             # Under auto, an engine that is not installed, or not recorded in a strict manifest, is skipped.
             if options.engines == "auto" and meta.get("reason") in ("not_installed", "not_in_manifest"):
                 meta["status"] = "skipped"
