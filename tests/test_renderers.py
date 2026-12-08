@@ -40,34 +40,57 @@ def framework_report():
 
 EXECUTIVE_KEYS = {"variant", "meta", "metaRows", "policy", "posture", "metrics", "frameworkHeaders", "frameworks",
                   "recommendations", "findings", "top", "executiveTop", "labels"}
+TECHNICAL_KEYS = {"variant", "meta", "metaRows", "policy", "posture", "metrics", "frameworkHeaders", "frameworks",
+                  "recommendations", "executiveTop", "counts", "coverage", "coverage_complete", "comparison",
+                  "exceptions", "errors", "inventory", "findings", "top", "priorityLimit", "labels"}
 
 
 def crab_data(page):
     return json.loads(re.search(r'id="crab-data">(.*?)</script>', page, re.S).group(1))
 
 
-def js_block(script, start):
-    """The text from ``start`` to its matching closing brace."""
+def js_span(script, start):
+    """The start and end offsets of the brace block that opens at or after ``start``."""
     begin = script.index("{", start)
     depth = 0
     for index in range(begin, len(script)):
         depth += {"{": 1, "}": -1}.get(script[index], 0)
         if depth == 0:
-            return script[begin:index + 1]
+            return begin, index + 1
     raise AssertionError("unbalanced script")
 
 
-def executive_script_reads():
-    """Map each top-level ``data`` key the executive path reads to the nested keys it reads."""
+ARRAY_MEMBERS = ("length", "slice", "forEach", "map", "filter")
+
+
+def script_reads(variant):
+    """Map each top-level ``data`` key the page script reads for ``variant`` to the nested keys it reads.
+
+    The trace starts from every top-level statement of the script, that is the script without its named
+    function bodies and without the variant branch not taken, and follows calls into named functions.
+    """
     script = reports.html.SCRIPT
-    functions = {name: js_block(script, match.end())
-                 for match in re.finditer(r"function (\w+)\(", script) for name in [match.group(1)]}
-    branch_start = script.index('if (data.variant === "executive")')
-    branch = js_block(script, branch_start)
-    footer = script[script.index('add(root, el("footer"'):script.index('window.addEventListener("beforeprint"')]
-    prelude = script[:script.index("function el(")]
-    pending = [branch, footer, functions["header"], functions["banner"]]
-    bodies, seen = [prelude, *pending], {"header", "banner"}
+    functions, spans = {}, []
+    for match in re.finditer(r"function (\w+)\(", script):
+        begin, end = js_span(script, match.end())
+        functions[match.group(1)] = script[begin:end]
+        spans.append((match.start(), end))
+    pieces, cursor = [], 0
+    for begin, end in sorted(spans):
+        if begin >= cursor:
+            pieces.append(script[cursor:begin])
+            cursor = end
+    pieces.append(script[cursor:])
+    top = "".join(pieces)
+    branch_begin, branch_end = js_span(top, top.index('if (data.variant === "executive")'))
+    other = re.match(r"\s*else\s*(?=\{)", top[branch_end:])
+    assert other, "the variant branch has no else block"
+    else_begin, else_end = js_span(top, branch_end + other.end())
+    if variant == "executive":
+        top = top[:else_begin] + top[else_end:]
+    else:
+        top = top[:branch_begin] + top[branch_end:]
+    pending, bodies, seen = [top], [top], set()
     while pending:
         for name in re.findall(r"\b(\w+)\(", pending.pop()):
             if name in functions and name not in seen:
@@ -78,14 +101,14 @@ def executive_script_reads():
     for body in bodies:
         for key, nested in re.findall(r"\bdata\.(\w+)(?:\.(\w+))?", body):
             reads.setdefault(key, set())
-            if nested and nested not in ("length", "slice", "forEach", "map"):
+            if nested and nested not in ARRAY_MEMBERS:
                 reads[key].add(nested)
         aliases = dict(re.findall(r"var (\w+) = data\.(\w+)(?:;|\[)", body))
         for key, alias in re.findall(r"data\.(\w+)\.forEach\(function \((\w+)\)", body):
             aliases[alias] = key
         for alias, key in aliases.items():
             for nested in re.findall(rf"\b{alias}\.(\w+)", body):
-                if nested not in ("length", "slice", "forEach", "map"):
+                if nested not in ARRAY_MEMBERS:
                     reads.setdefault(key, set()).add(nested)
     reads["labels"] |= set(re.findall(r"\bL\.(\w+)", "".join(bodies)))
     return reads
@@ -377,7 +400,7 @@ class HtmlTests(unittest.TestCase):
         self.assertEqual(set(data["meta"]), {"target", "tool", "tool_version"})
 
     def test_executive_payload_covers_what_the_script_reads(self):
-        reads = executive_script_reads()
+        reads = script_reads("executive")
         data = crab_data(reports.render(load(), "html", template="executive").decode("utf-8"))
         self.assertTrue({"findings", "top", "policy", "metrics", "labels"} <= set(reads))
         self.assertEqual(set(reads), set(data))
@@ -391,6 +414,24 @@ class HtmlTests(unittest.TestCase):
                 elif isinstance(data[key], list) and nested:
                     for item in data[key]:
                         self.assertEqual(set(item), nested)
+
+    def test_technical_payload_covers_what_the_script_reads(self):
+        reads = script_reads("technical")
+        data = crab_data(reports.render(load(), "html").decode("utf-8"))
+        self.assertEqual(data["variant"], "technical")
+        self.assertEqual(set(data), TECHNICAL_KEYS)
+        self.assertEqual(data["priorityLimit"], reports.html.PRIORITY_LIMIT)
+        self.assertIsNotNone(data["inventory"])
+        self.assertTrue({"findings", "top", "priorityLimit", "counts", "coverage", "comparison", "exceptions",
+                         "errors", "inventory", "labels"} <= set(reads))
+        self.assertLessEqual(set(reads), set(data))
+        for key, nested in reads.items():
+            with self.subTest(key=key):
+                value = data[key]
+                items = value if isinstance(value, list) else [value]
+                for item in items:
+                    if isinstance(item, dict):
+                        self.assertLessEqual(nested, set(item))
 
     def test_executive_html_embeds_no_finding_locations(self):
         report = load()
