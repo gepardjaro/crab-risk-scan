@@ -120,12 +120,16 @@ A token created through the API stays valid only while its creator is active and
 ## Workers
 
 ```sh
-crab-risk-scan worker --server https://crab.example.com --token "$CRAB_WORKER_TOKEN" \
+crab-risk-scan worker --server https://crab.example.com \
     --scan-root /srv/repos [--allow-git] [--git-host HOST[:PORT] ...] [--name NAME] [--poll-interval 10] \
-    [--timeout 3600] [--once] [--network-policy FILE ...]
+    [--timeout 3600] [--once] [--network-policy FILE ...] [--allow-insecure-server]
 ```
 
-Under a [network policy](network.md), the server origin needs the `server` purpose and git sources need `git`. A refused server stops the worker at startup with exit 2, and a refused git source fails the job before name resolution. The worker passes its `--network-policy` files to each scan. The Compose worker reaches the API at `http://api:8080`, which a policy refuses: plain http is allowed only for numeric loopback addresses. Under a policy, give the worker an HTTPS endpoint.
+The worker reads its token from the `CRAB_WORKER_TOKEN` environment variable, which keeps it out of process listings; `--token` exists but exposes the token on the command line.
+
+`--server` must use https unless it is a loopback address (`localhost`, `127.0.0.1`, `::1` or a `*.localhost` name) and must not contain credentials; otherwise the worker exits 2 at startup without contacting the server. `--allow-insecure-server` lifts the https rule for a trusted private network and prints a warning, but it does not bypass a network policy.
+
+Under a [network policy](network.md), the server origin needs the `server` purpose and git sources need `git`. A refused server stops the worker at startup with exit 2, and a refused git source fails the job before name resolution. The worker passes its `--network-policy` files to each scan. The Compose worker reaches the API at `http://api:8080` on the internal `workers` network and passes `--allow-insecure-server` for it. A policy still refuses that URL: plain http is allowed only for numeric loopback addresses. Under a policy, give the worker an HTTPS endpoint.
 
 The worker uses only the standard library. Each job runs this command in a private temporary directory, so the target never lands on the Python import path:
 

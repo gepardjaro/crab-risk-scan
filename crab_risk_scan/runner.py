@@ -429,7 +429,7 @@ def compact_markdown(report, exit_code):
 
 
 def _loopback(host):
-    return host in ("localhost", "127.0.0.1", "::1") or host.endswith(".localhost")
+    return netpolicy.loopback_host(host)
 
 
 def upload(server, project, token, report, sbom=None, *, platform=None, timeout=UPLOAD_TIMEOUT,
@@ -687,10 +687,7 @@ def finish(result, *, directory, output_dir, platform, extra_formats=(), extra_o
 
 
 def base_is_insecure(base):
-    if not base:
-        return False
-    parts = urllib.parse.urlsplit(base)
-    return parts.scheme == "http" and not _loopback(parts.hostname or "")
+    return netpolicy.plaintext_remote(base)
 
 
 def _output_name(path, output_dir):

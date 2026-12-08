@@ -16,6 +16,8 @@ flowchart TD
 
 ## CLI migration
 
+`worker` now exits 2 at startup when `--server` is plain http to a host that is not loopback (`localhost`, `127.0.0.1`, `::1`, `*.localhost`) or contains credentials, because the instance-wide worker token would otherwise travel unencrypted. Use https, or pass the new `--allow-insecure-server` flag for a trusted private network. The bundled `compose.yaml` passes it; custom Compose overrides, Kubernetes manifests or systemd units that copied the old worker command need the flag too. See [server administration](server.md#workers).
+
 Scripts that captured stdout from `admin create-token` must pass `--output-file FILE` and read the token from that new file in a private directory. See [server administration](server.md).
 
 Output paths are now checked before writing ([output files and directories](reporting.md#output-files-and-directories)). These invocations fail with exit 2: an output folder or file reached through a symbolic link or junction inside the scanned directory, the CI workspace or the working directory; an existing destination that is a link, directory or special file; and on POSIX a link owned by another user. Pass a destination outside the checkout instead. New output directories are created with mode 0700, and `sbom --output` now creates a missing parent directory instead of failing. The GitHub Action writes to a new private folder under `$RUNNER_TEMP` unless `output-dir` is set; a chosen `output-dir` must be new or empty. The Azure Pipelines template refuses a non-empty results folder. The Jenkins scan stage fails when `ci` exits 2.

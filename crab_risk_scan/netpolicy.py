@@ -51,6 +51,20 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
+def loopback_host(host):
+    """True for a host name that names the local machine: localhost, 127.0.0.1, ::1 or *.localhost."""
+    return host in ("localhost", "127.0.0.1", "::1") or host.endswith(".localhost")
+
+
+def plaintext_remote(url):
+    """True when `url` is plain http to a host that is not loopback: a bearer token sent there
+    would cross a network unencrypted. Independent of any network policy."""
+    if not url:
+        return False
+    parts = urllib.parse.urlsplit(url)
+    return parts.scheme == "http" and not loopback_host(parts.hostname or "")
+
+
 def origin(url, *, entry=False):
     """Return (`scheme://host:port`, URL rebuilt on that host) or raise ValueError.
 
