@@ -126,6 +126,31 @@ class RedirectTests(Fixture):
             atomic_write(alias / "out" / "report.json", b"x", untrusted=(self.root,))
         self.assert_untouched()
 
+    def test_alias_into_a_checkout_subdirectory_counts_as_inside_the_checkout(self):
+        # An operator's link to checkout/sub/deeper never names the checkout itself.
+        deeper = self.root / "sub" / "deeper"
+        (deeper / "real").mkdir(parents=True)
+        alias = self.outside.parent / "alias"
+        symlink(deeper, alias, directory=True)
+        # A chain of operator links ending inside the checkout is recognized too.
+        hop = self.outside.parent / "hop"
+        hop.mkdir()
+        symlink(alias, hop / "inner", directory=True)
+        symlink(self.outside, deeper / "results", directory=True)
+        symlink(self.outside, deeper / "real" / "results", directory=True)
+        for target in (alias / "results" / "report.json", alias / "real" / "results" / "report.json",
+                       hop / "inner" / "results" / "report.json"):
+            with self.subTest(target=target), self.assertRaisesRegex(UnsafeOutputError, "link"):
+                atomic_write(target, b"x", untrusted=(self.root,))
+        os.chdir(self.root)
+        with self.assertRaisesRegex(UnsafeOutputError, "link"), \
+                exclusive_file(alias / "results" / "token") as stream:
+            stream.write(b"secret")
+        self.assert_untouched()
+        # Writing into the checkout through the alias, past no planted link, still works.
+        atomic_write(alias / "new" / "report.json", b"x", untrusted=(self.root,))
+        self.assertEqual((deeper / "new" / "report.json").read_bytes(), b"x")
+
     @unittest.skipUnless(os.name == "nt", "junctions are a Windows feature")
     def test_junction_inside_the_scan_is_refused(self):
         import _winapi

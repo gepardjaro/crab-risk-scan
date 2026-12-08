@@ -3,10 +3,11 @@
 CRAB treats the scanned directory, the CI workspace and the current working directory as untrusted: a
 checkout can ship `crab-results -> ~/.ssh`. Below those roots no output component may be a symbolic link,
 junction or other reparse point. Above them, links belong to the operator's environment (macOS reaches
-/var through /private/var) and are followed, except a POSIX symlink owned by another user. New
-directories are created private (0700) and files owner-only (0600); existing directories keep their
-permissions. On POSIX every step after the check is relative to an open directory descriptor, so renaming
-a checked directory cannot redirect the write.
+/var through /private/var) and are followed, except a POSIX symlink owned by another user. A followed link
+that leads into an untrusted root or any directory below it counts as inside that root, so the links after
+it are refused. New directories are created private (0700) and files mode 0600 on POSIX; on Windows files
+inherit the directory's ACL, and existing directories keep their permissions. On POSIX every step after the
+check is relative to an open directory descriptor, so renaming a checked directory cannot redirect the write.
 """
 import contextlib
 import os
@@ -81,6 +82,33 @@ def normalize(path):
     return target
 
 
+def _posix_below(fd, path, roots):
+    """Whether an open directory is an untrusted root or lies below one, found through its real parents.
+
+    A link outside the roots can lead into a checkout subdirectory without naming the checkout itself, so
+    the walk climbs `..` from the directory reached instead of trusting the spelling that led there.
+    """
+    st, up = os.fstat(fd), ".."
+    try:
+        while _identity(st) not in roots.identities:
+            above = os.stat(up, dir_fd=fd)
+            if _identity(above) == _identity(st):
+                return False
+            st, up = above, up + "/.."
+    except OSError:
+        raise UnsafeOutputError(f"{_shown(path)}: is a link whose real location cannot be checked") from None
+    return True
+
+
+def _path_below(path, roots):
+    """Whether a directory reached through a link is an untrusted root or lies below one (no descriptors)."""
+    try:
+        real = Path(os.path.realpath(path, strict=True))
+        return any(roots.match(ancestor, os.stat(ancestor)) for ancestor in (real, *real.parents))
+    except OSError:
+        raise UnsafeOutputError(f"{_shown(path)}: is a link whose real location cannot be checked") from None
+
+
 class _Parent:
     """A checked output directory. POSIX operations are relative to its descriptor."""
 
@@ -148,6 +176,11 @@ def _posix_parent(directory, roots, create):
                 if st.st_uid not in (0, os.geteuid()):
                     raise UnsafeOutputError(f"{_shown(path)}: is a symbolic link owned by another user")
                 child = os.open(name, flags, dir_fd=fd)
+                try:
+                    inside = _posix_below(child, path, roots)
+                except BaseException:
+                    os.close(child)
+                    raise
             elif stat.S_ISDIR(st.st_mode):
                 child = os.open(name, flags | os.O_NOFOLLOW, dir_fd=fd)
                 if _identity(os.fstat(child)) != _identity(st):
@@ -182,6 +215,7 @@ def _path_parent(directory, roots, create):
                 raise UnsafeOutputError(f"{_shown(path)}: is a link, junction or reparse point inside the scanned or "
                                         "working directory")
             st = os.stat(path)
+            inside = _path_below(path, roots)
         if not stat.S_ISDIR(st.st_mode):
             raise UnsafeOutputError(f"{_shown(path)}: is not a directory")
         inside = inside or roots.match(path, st)
@@ -229,7 +263,9 @@ def atomic_write(path, data, *, untrusted=()):
 
 @contextlib.contextmanager
 def exclusive_file(path, *, untrusted=()):
-    """Create a new owner-only file in an existing, checked directory and yield its binary stream.
+    """Create a new file (mode 0600 on POSIX) in an existing, checked directory and yield its binary stream.
+
+    On Windows the file inherits the directory's ACL, so it is only as private as that directory.
 
     The file is removed again if the block raises, so a caller can commit work inside it.
     """

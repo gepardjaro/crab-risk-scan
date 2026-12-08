@@ -228,7 +228,7 @@ jobs:
 | `engines`, `fail-on`, `policy`, `exceptions`, `new-since`, `sbom` | scan defaults | Passed to `ci` |
 | `annotations` | 50 | Annotation limit |
 | `no-fail` | `false` | Pass the job when the policy fails |
-| `output-dir` | a new private folder under `$RUNNER_TEMP` | Results folder. A chosen folder must be new or empty and must not pass through a symbolic link below the workspace or `$RUNNER_TEMP`. `args` cannot override it. |
+| `output-dir` | a new private folder under `$RUNNER_TEMP` | Results folder. A chosen folder must be new or empty and must not pass through a symbolic link that is really below the workspace or `$RUNNER_TEMP`, including one reached through a link from elsewhere. `args` cannot override it. |
 | `cache-dir`, `update-db` | none, `false` | Database cache outside the workspace. Relative paths resolve against `$RUNNER_TEMP`. |
 | `upload-sarif`, `sarif-category` | `true`, `crab-risk-scan` | Code scanning upload. Needs `security-events: write`. |
 | `artifact-name` | `crab-results` | Workflow artifact. Empty disables it. |

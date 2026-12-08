@@ -178,7 +178,7 @@ class ActionShellTests(unittest.TestCase):
                        INPUT_IMAGE_TAG=__version__)
             env.update(extra_env or {})
             if prepare:
-                prepare(tmp_path)
+                env.update(prepare(tmp_path) or {})
             result = subprocess.run([self.bash, "-c", script], env=env, capture_output=True, text=True, timeout=60)
             calls = log.read_text().split("--end--\n")[:-1] if log.exists() else []
             return result, [call.splitlines() for call in calls], shell_path(workspace), shell_path(runner_temp)
@@ -241,6 +241,35 @@ class ActionShellTests(unittest.TestCase):
         result, calls, workspace, _ = self.run_action({"INPUT_OUTPUT_DIR": "results"})
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(calls[0][-2:], ["--output-dir", f"{workspace}/results"])
+
+    def test_link_check_follows_aliases_into_the_workspace(self):
+        # A link outside the workspace that leads into it must not hide a link planted below the workspace.
+        def aliased(tmp):
+            (tmp / "ws" / "sub").mkdir()
+            (tmp / "elsewhere").mkdir()
+            try:
+                os.symlink(tmp / "ws" / "sub", tmp / "alias", target_is_directory=True)
+                os.symlink(tmp / "elsewhere", tmp / "ws" / "sub" / "results", target_is_directory=True)
+            except OSError:
+                self.skipTest("cannot create symbolic links here")
+            return {"INPUT_OUTPUT_DIR": shell_path(tmp) + "/alias/results"}
+
+        result, calls, _, _ = self.run_action(prepare=aliased)
+        self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+        self.assertIn("must not pass through a symbolic link", result.stdout)
+        self.assertEqual(calls, [])
+
+        def operator_link(tmp):
+            (tmp / "elsewhere").mkdir()
+            try:
+                os.symlink(tmp / "elsewhere", tmp / "alias", target_is_directory=True)
+            except OSError:
+                self.skipTest("cannot create symbolic links here")
+            return {"INPUT_OUTPUT_DIR": shell_path(tmp) + "/alias/results"}
+
+        result, calls, _, _ = self.run_action(prepare=operator_link)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(len(calls), 1)
 
 
 class AzureTemplateTests(unittest.TestCase):

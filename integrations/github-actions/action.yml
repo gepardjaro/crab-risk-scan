@@ -139,25 +139,32 @@ runs:
         # The results folder is bind-mounted, so CRAB cannot see a link in its host path: check it here.
         # Without output-dir every run gets a fresh private folder. A chosen folder must be new or empty
         # and must not pass through a symbolic link below the workspace or RUNNER_TEMP, where the checkout
-        # and earlier steps can create files. The artifact then holds only this run's results.
+        # and earlier steps can create files. The artifact then holds only this run's results. Locations
+        # are compared after resolving links, because a link elsewhere can lead below either folder.
         if [ -n "$INPUT_OUTPUT_DIR" ]; then
           out="$(absolute "$INPUT_OUTPUT_DIR")"
           case "$out/" in
             */./*|*/../*|*//*) echo "::error title=Unsafe output-dir::use a path without . or .. components"; exit 2 ;;
           esac
+          roots=()
           for root in "$GITHUB_WORKSPACE" "$RUNNER_TEMP"; do
-            case "$out/" in
-              "$root"/*)
-                path="$root"
-                IFS=/ read -r -a parts <<< "${out#"$root"/}"
-                for part in "${parts[@]}"; do
-                  path="$path/$part"
-                  if [ -L "$path" ]; then
+            if real="$(realpath -- "$root")"; then roots+=("$real"); fi
+          done
+          path=""
+          IFS=/ read -r -a parts <<< "${out#/}"
+          for part in "${parts[@]}"; do
+            if [ -L "$path/$part" ]; then
+              # Every earlier component passed this check, so the real parent is where the link really is.
+              parent="$(realpath -- "${path:-/}")"
+              for root in "${roots[@]}"; do
+                case "$parent/" in
+                  "$root"/*)
                     echo "::error title=Unsafe output-dir::output-dir must not pass through a symbolic link"
-                    exit 2
-                  fi
-                done ;;
-            esac
+                    exit 2 ;;
+                esac
+              done
+            fi
+            path="$path/$part"
           done
           if [ -e "$out" ] && { [ ! -d "$out" ] || [ -n "$(ls -A -- "$out")" ]; }; then
             echo "::error title=Unsafe output-dir::output-dir must be a new or empty directory"
