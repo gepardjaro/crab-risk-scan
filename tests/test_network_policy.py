@@ -287,6 +287,10 @@ class LoadingTests(Folder):
         system.write_text(json.dumps(restricted(ca_file=str(trusted / "linked" / "ca.pem"))), encoding="utf-8")
         policy = netpolicy.load(environ={}, system_path=trusted / "linked" / "system.json")
         self.assertIn("BEGIN CERTIFICATE", policy.ca_data)
+        # A missing policy behind trusted links only (macOS /etc -> private/etc) means no policy.
+        for path in (trusted / "linked" / "absent.json", trusted / "linked" / "missing" / "absent.json"):
+            with self.subTest(absent=str(path)):
+                self.assertFalse(netpolicy.load(environ={}, system_path=path).active)
         sticky = self.tree("sticky", 0o1777)
         (sticky / "system.json").write_text(offline, encoding="utf-8")
         self.assertEqual(netpolicy.load(environ={}, system_path=sticky / "system.json").mode, "offline")

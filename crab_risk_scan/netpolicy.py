@@ -319,8 +319,8 @@ def _open_posix(path, source):
     a directory, and its target is walked by the same rules, so /etc -> private/etc on macOS works while
     a link that another account could change is refused. The file is opened with O_NOFOLLOW and checked
     again through its descriptor. A missing component means "absent" only in a directory that nobody else
-    can write to and only before any link: otherwise it is an error, because another account could create
-    the policy later or the link is dangling."""
+    can write to and only when it comes from the given path: a missing component of a link's target is an
+    error, because the link is dangling. So /etc -> private/etc on macOS without a policy means "absent"."""
     def fail(message):
         raise PolicyError(f"{source}: {message}")
 
@@ -336,10 +336,11 @@ def _open_posix(path, source):
     stack = []
     try:
         shared = enter(os.open("/", directory))
-        pending = path.split("/")[::-1]
+        # Each pending component records whether it came from a link's target rather than the given path.
+        pending = [(name, False) for name in path.split("/")[::-1]]
         links = 0
         while pending:
-            name = pending.pop()
+            name, linked = pending.pop()
             if name in ("", "."):
                 continue
             if name == "..":
@@ -352,7 +353,7 @@ def _open_posix(path, source):
             except FileNotFoundError:
                 if shared:
                     fail("it is missing from a directory that others can write to")
-                if links:
+                if linked:
                     fail("the file does not exist or is a dangling link")
                 return None
             if stat.S_ISLNK(info.st_mode):
@@ -366,9 +367,9 @@ def _open_posix(path, source):
                     while len(stack) > 1:
                         os.close(stack.pop())
                     shared = bool(os.fstat(stack[0]).st_mode & 0o022)
-                pending.extend(target.split("/")[::-1])
+                pending.extend((item, True) for item in target.split("/")[::-1])
                 continue
-            if any(item not in ("", ".") for item in pending):
+            if any(item not in ("", ".") for item, _ in pending):
                 shared = enter(os.open(name, directory, dir_fd=stack[-1]))
                 continue
             fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=stack[-1])
