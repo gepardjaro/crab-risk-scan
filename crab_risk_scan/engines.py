@@ -565,12 +565,33 @@ def _first_version(text):
 # Target inventory and applicability
 
 
+# ShellCheck input selection. Files without a shell suffix are probed for a shell shebang (issue #163),
+# except for extensions that name another language, data, documents, media or archives.
+SHELL_SUFFIXES = (".sh", ".bash", ".ksh", ".bats")
+NOT_SHELL_SUFFIXES = frozenset({
+    ".py", ".pyw", ".pyi", ".rb", ".pl", ".pm", ".php", ".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx", ".lua",
+    ".java", ".kt", ".scala", ".go", ".rs", ".c", ".h", ".cc", ".cpp", ".hpp", ".cs", ".swift", ".r",
+    ".ps1", ".psm1", ".psd1", ".bat", ".cmd", ".zsh", ".fish", ".csh", ".tcsh",
+    ".json", ".yaml", ".yml", ".toml", ".xml", ".ini", ".cfg", ".conf", ".lock", ".csv", ".tsv", ".sql",
+    ".md", ".rst", ".txt", ".adoc", ".html", ".htm", ".css", ".scss", ".svg", ".pdf", ".doc", ".docx",
+    ".png", ".jpg", ".jpeg", ".gif", ".ico", ".bmp", ".webp", ".mp3", ".mp4", ".woff", ".woff2", ".ttf",
+    ".zip", ".gz", ".tgz", ".bz2", ".xz", ".zst", ".tar", ".jar", ".whl", ".so", ".dll", ".exe", ".bin",
+    ".o", ".a", ".class", ".pyc", ".map", ".7z", ".rar", ".wasm", ".dylib", ".tif", ".tiff", ".wav", ".mov",
+    ".otf", ".xls", ".xlsx", ".sqlite", ".db", ".parquet",
+} | {suffix for suffixes in LANGUAGE_SUFFIXES.values() for suffix in suffixes if suffix.startswith(".")}) - set(SHELL_SUFFIXES)
+SHELL_INTERPRETERS = frozenset({"sh", "bash", "dash", "ksh"})
+SHEBANG_LIMIT = 256  # CRAB policy: a first line longer than this is not treated as a shebang
+_HEAD_READ = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)
+
+
 @dataclass
 class Files:
     paths: list = field(default_factory=list)
     names: set = field(default_factory=set)
     suffixes: set = field(default_factory=set)
     truncated: bool = False
+    root: Path | None = None
+    _shell: list | None = field(default=None, init=False, repr=False, compare=False)
 
     def has_suffix(self, *suffixes):
         return any(s in self.suffixes for s in suffixes)
@@ -580,7 +601,7 @@ class Files:
 
 
 def inventory(root):
-    files = Files()
+    files = Files(root=Path(root))
     for folder, dirs, names in os.walk(root):
         dirs[:] = sorted(d for d in dirs if d not in EXCLUDE and not (Path(folder) / d).is_symlink())
         for name in sorted(names):
@@ -676,8 +697,106 @@ class Command:
     stdout: Path | None = None
 
 
+def _read_head(path, limit):
+    """Up to `limit` leading bytes of a regular, non-symlink file, or None.
+
+    Special files are never opened; a file swapped after lstat is caught by O_NOFOLLOW,
+    O_NONBLOCK and the fstat type and inode check. Only the final path component is
+    protected against symlinks."""
+    try:
+        info = os.lstat(path)
+    except OSError:
+        return None
+    if not stat.S_ISREG(info.st_mode):
+        return None
+    try:
+        fd = os.open(path, _HEAD_READ)
+    except OSError:
+        return None
+    try:
+        opened = os.fstat(fd)
+        if not stat.S_ISREG(opened.st_mode) or (opened.st_dev, opened.st_ino) != (info.st_dev, info.st_ino):
+            return None
+        chunks, size = [], 0
+        while size < limit:
+            chunk = os.read(fd, limit - size)
+            if not chunk:
+                break
+            chunks.append(chunk)
+            size += len(chunk)
+        return b"".join(chunks)
+    except OSError:
+        return None
+    finally:
+        os.close(fd)
+
+
+def _env_command(tokens):
+    """The command name `env` would run for its argument tokens, or None."""
+    index = 0
+    while index < len(tokens):
+        token = tokens[index]
+        index += 1
+        if token == "--":
+            break
+        if token in ("--unset", "--chdir"):
+            index += 1
+        elif token == "--split-string":
+            continue
+        elif token.startswith("--split-string="):
+            tokens = [*token.partition("=")[2].split(), *tokens[index:]]
+            index = 0
+        elif token == "-" or token.startswith("--"):
+            continue
+        elif token.startswith("-") and len(token) > 1:
+            cluster = token[1:]
+            for position, option in enumerate(cluster):
+                rest = cluster[position + 1:]
+                if option in "uCP":
+                    if not rest:
+                        index += 1
+                    break
+                if option == "S":
+                    if rest:
+                        tokens = [*rest.split(), *tokens[index:]]
+                        index = 0
+                    break
+        elif "=" in token:
+            continue
+        else:
+            return token.rsplit("/", 1)[-1]
+    return tokens[index].rsplit("/", 1)[-1] if index < len(tokens) else None
+
+
+def _shell_shebang(path):
+    """Whether the first line of `path` is a sh, bash, dash or ksh shebang, directly or via env.
+
+    The line is never logged, stored or returned."""
+    head = _read_head(path, SHEBANG_LIMIT)
+    if not head or not head.startswith(b"#!"):
+        return False
+    line, newline, _ = head.partition(b"\n")
+    if not newline and len(head) >= SHEBANG_LIMIT:
+        return False
+    tokens = line[2:].decode("latin-1").split()
+    if not tokens:
+        return False
+    name = tokens[0].rsplit("/", 1)[-1]
+    if name == "env":
+        name = _env_command(tokens[1:])
+    return name in SHELL_INTERPRETERS
+
+
 def _shellcheck_files(files):
-    return files.matching(".sh", ".bash", ".ksh", ".bats")
+    """ShellCheck inputs in inventory order: shell suffixes plus shell-shebang files without a shell suffix.
+
+    The probe runs lazily, once per inventory, so scans that never evaluate ShellCheck read no content."""
+    if files._shell is None:
+        files._shell = [p for p in files.paths
+                        if (suffix := PurePosixPath(p).suffix.lower()) in SHELL_SUFFIXES
+                        or (suffix not in NOT_SHELL_SUFFIXES and files.root is not None
+                            and _shell_shebang(files.root / p))]
+    return files._shell
 
 
 def _powershell_files(files):
@@ -843,7 +962,7 @@ REGISTRY = {
                        lambda files, options: bool(files.paths)),
     "checkov": Engine("checkov", "checkov", "checkov", "checkov-default", build_checkov, exit_zero,
                       lambda files, options: checkov_frameworks(files, online=not options.offline)),
-    "shellcheck": Engine("shellcheck", "shellcheck", "shellcheck", "shellcheck-default", build_shellcheck,
+    "shellcheck": Engine("shellcheck", "shellcheck", "shellcheck", "crab-shellcheck-v2", build_shellcheck,
                          exit_shellcheck, lambda files, options: bool(_shellcheck_files(files))),
     "psscriptanalyzer": Engine("psscriptanalyzer", "psscriptanalyzer", "psscriptanalyzer", "crab-pssa-v1",
                                build_psscriptanalyzer, exit_zero,
