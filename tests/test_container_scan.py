@@ -202,6 +202,22 @@ class ContainerScanTests(unittest.TestCase):
             self.assertEqual(report["image_archives"][0]["packages"], "skipped")
             self.assertEqual(report["container_coverage"]["image-config"]["targets"], 1)
 
+    def test_merged_anchor_image_is_discovered_and_hardened(self):
+        digest = write_image_archive(self.archive, "1000")
+        ref = "example/app@" + digest
+        self.dockerfile.write_text("FROM scratch\nUSER 1000\n")
+        self.compose.write_text(f"x-image: &image {ref}\nx-base: &base\n  image: *image\n  read_only: true\n"
+                                "services:\n  app:\n    <<: *base\n  web: *base\n")
+        for report in self.commands(1, "--discover-images", "--image-archive", self.archive,
+                                    "--compose-hardening", "read-only,no-new-privileges"):
+            target, = report["image_targets"]
+            self.assertEqual((target["reference"], target["status"]), (ref, "matched"))
+            self.assertEqual(target["sources"], [{"path": "compose.yaml", "service": "app", "line": 1},
+                                                  {"path": "compose.yaml", "service": "web", "line": 1}])
+            self.assertEqual(sorted((f["rule"], f["resource"], f["line"]) for f in report["findings"]),
+                             [("CRAB-COMPOSE-012", "app", 6), ("CRAB-COMPOSE-012", "web", 8)])
+            self.assertEqual(report["container_coverage"]["compose"]["status"], "complete")
+
     def test_malformed_image_and_platform_nodes_retain_findings(self):
         # Explicit string tags do not turn YAML sequences or mappings into scalar nodes.
         self.dockerfile.write_text("FROM scratch\nUSER root\n")
@@ -218,9 +234,9 @@ class ContainerScanTests(unittest.TestCase):
                                              {"CRAB-CTR-001", "CRAB-COMPOSE-001"})
                             scope = report["container_coverage"]["compose"]
                             self.assertEqual(scope["status"], "partial")
-                            self.assertIn("compose_invalid", scope["reasons"])
-                            self.assertIn({"path": "compose.yaml", "reason": "compose_invalid"},
-                                          report["errors"])
+                            reason = f"compose_invalid.wrong_type.line-{3 if field == 'image' else 4}"
+                            self.assertEqual(scope["reasons"], [reason])
+                            self.assertIn({"path": "compose.yaml", "reason": reason}, report["errors"])
                             target, = report["image_targets"]
                             self.assertEqual(target["status"], "unresolved")
                             self.assertEqual(target["sources"],

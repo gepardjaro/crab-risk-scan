@@ -413,4 +413,7 @@ class ArchitectureTests(unittest.TestCase):
         self.assertEqual({f["rule"] for f in doc["findings"]}, {"CRAB-SQL-001", "CRAB-MOJO-001"})
         sql.write_text("GRANT SELECT ON TABLE")
         mojo.write_text("fn main(:\n")
-        self.assertEqual(len(self.collect(2, *flags)["errors"]), 2)
+        # Unparsable SQL is partial coverage, an error only with --engines all; Mojo stays an error.
+        doc = self.collect(2, *flags)
+        self.assertEqual([e["path"] for e in doc["errors"]], ["demo.mojo"])
+        self.assertEqual(doc["parser_coverage"]["sql"]["reasons"], ["ValueError.sql_parser_error"])

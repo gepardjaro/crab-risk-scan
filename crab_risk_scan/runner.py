@@ -36,6 +36,11 @@ AZURE_LEVELS = {"critical": "error", "high": "error"}
 IDENTIFIER = re.compile(r"[\w@.+:/~^!-]{1,256}", re.ASCII)
 CONTROL = re.compile(r"[\x00-\x1f\x7f-\x9f]")
 CI_COMMAND_PREFIX = re.compile(r"##(?=(?:vso)?\[)", re.ASCII | re.IGNORECASE)
+# GitHub runs `::command::` lines from stdout and stderr even after leading whitespace.
+LINE_COMMAND = re.compile(r"^(\s*):(?=:)")
+ERROR_LIMIT = 20  # error lines in console summaries
+IDENTIFIER = re.compile(r"[\w@.+:/~^!-]{1,256}", re.ASCII)
+FIELD_LIMIT = 256  # characters per error field in console summaries
 
 
 @dataclass(frozen=True)
@@ -162,6 +167,34 @@ def plain(value):
 
 def _position(value):
     return value if type(value) is int and value > 0 else None
+
+
+def _token(value):
+    # A saved report is untrusted: only identifier-shaped reasons and producers are echoed.
+    return value if isinstance(value, str) and IDENTIFIER.fullmatch(value) else None
+
+
+def error_location(error):
+    """Where a report error happened: its path, its input ordinal and producer, or its producer."""
+    if isinstance(error.get("path"), str) and error["path"]:
+        return error["path"]
+    ordinal, producer = _position(error.get("input")), _token(error.get("producer"))
+    if ordinal:
+        return f"input {ordinal}" + (f" ({producer})" if producer else "")
+    return producer
+
+
+def error_lines(errors, limit=ERROR_LIMIT):
+    """Indented `location: reason` lines for at most `limit` report errors, then a remainder line."""
+    lines = []
+    for error in errors[:limit]:
+        error = error if isinstance(error, dict) else {}
+        location, reason = error_location(error), _token(error.get("reason")) or "invalid_reason"
+        body = f"{plain(location)[:FIELD_LIMIT]}: {reason}" if location else reason
+        lines.append("  " + LINE_COMMAND.sub(r"\1: ", body))
+    if len(errors) > limit:
+        lines.append(f"  ... and {len(errors) - limit} more")
+    return lines
 
 
 def top_findings(report, limit):
@@ -314,6 +347,7 @@ def summary_lines(report, *, exit_code, output_dir=None, upload=None):
     if errors:
         reasons = sorted({plain(error.get("reason")) for error in errors})
         lines.append(f"Errors: {len(errors)} ({', '.join(reasons)})")
+        lines += error_lines(errors)
     for item in policy.get("expired_exceptions", []):
         lines.append(f"Expired exception: {plain(item.get('fingerprint'))} ({plain(item.get('expires'))})")
     if output_dir is not None:

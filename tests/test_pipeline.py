@@ -192,6 +192,68 @@ class OutputTests(Folder):
         self.assertEqual(cli("gate", legacy).returncode, 2)
         self.assertEqual(cli("report", legacy, "--format", "json").returncode, 2)
 
+    def broken_compose(self, name="repo"):
+        repo = self.base / name
+        repo.mkdir(parents=True)
+        (repo / "docker-compose.yml").write_text("services:\n  web: [\n", encoding="utf-8")
+        return self.base / name.split("/")[0]
+
+    def test_incomplete_scan_and_gate_explain_exit_2_on_stderr(self):
+        saved = self.base / "report.json"
+        run = cli("scan", self.broken_compose(), "--engines", "none", "--output", saved,
+                  "--output-dir", self.base / "out")
+        self.assertEqual((run.returncode, run.stdout), (2, ""))
+        errors = json.loads(saved.read_text(encoding="utf-8"))["errors"]
+        self.assertEqual([e["path"] for e in errors], ["docker-compose.yml"])
+        self.assertTrue(errors[0]["reason"].startswith("compose_invalid"))
+        expected = ["crab-risk-scan scan: incomplete: 1 error", f"  docker-compose.yml: {errors[0]['reason']}"]
+        self.assertEqual(run.stderr.splitlines(), expected)
+        gate = cli("gate", saved)
+        self.assertEqual(gate.returncode, 2)
+        self.assertIn("passed", json.loads(gate.stdout))
+        self.assertEqual(gate.stderr.splitlines(), ["crab-risk-scan gate: incomplete: 1 error", expected[1]])
+        gate = cli("gate", saved, "--fail-on", "none")
+        self.assertEqual(gate.returncode, 2)
+        self.assertIn("gate: incomplete", gate.stderr)
+
+    def test_complete_scan_prints_no_error_summary(self):
+        run = cli("scan", DEMO, "--engines", "none", "--output", self.base / "r.json")
+        self.assertEqual(run.returncode, 1)
+        self.assertNotIn("incomplete", run.stderr)
+
+    def test_error_summary_sanitises_hostile_paths(self):
+        # Windows file names cannot hold C0 controls such as ESC or a newline, but can hold C1 CSI.
+        names = {"x\x9b31m##[error]y": "  x?31m# #[error]y/docker-compose.yml: compose_invalid"}
+        if os.name != "nt":
+            names["x\x1b[31m\n##[error]y"] = "  x?[31m?# #[error]y/docker-compose.yml: compose_invalid"
+        for index, (name, expected) in enumerate(names.items()):
+            with self.subTest(expected=expected):
+                run = cli("scan", self.broken_compose(f"repo{index}/{name}"), "--engines", "none",
+                          "--output", self.base / f"r{index}.json")
+                self.assertEqual((run.returncode, run.stdout), (2, ""))
+                self.assertFalse({"\x1b", "\x9b"} & set(run.stderr))
+                lines = run.stderr.splitlines()
+                self.assertEqual(len(lines), 2)
+                self.assertTrue(lines[1].startswith(expected), lines)
+
+    def test_error_lines_locations_and_cap(self):
+        from crab_risk_scan.runner import error_lines
+        errors = [{"path": "a\x9bb", "reason": "walk_error"}, {"input": 2, "producer": "trivy", "reason": "x"},
+                  {"input": True, "producer": "syft", "reason": "y"}, {"reason": "invalid_policy"}, "junk",
+                  *({"producer": "crab", "reason": f"r{i}"} for i in range(20))]
+        lines = error_lines(errors)
+        self.assertEqual(lines[:5], ["  a?b: walk_error", "  input 2 (trivy): x", "  syft: y",
+                                     "  invalid_policy", "  invalid_reason"])
+        self.assertEqual(len(lines), 21)
+        self.assertEqual(lines[-1], "  ... and 5 more")
+        self.assertEqual(error_lines([{"path": "p" * 5000, "reason": "r"}]), ["  " + "p" * 256 + ": r"])
+        # A saved report is untrusted: free text, non-strings and non-identifier producers are never echoed.
+        hostile = [{"reason": "SECRET CANARY"}, {"producer": "CANARY prod", "reason": {"x": "CANARY"}},
+                   {"input": 3, "producer": "CANARY x", "reason": "ok"}, {"path": ["CANARY"], "reason": "r"}]
+        self.assertEqual(error_lines(hostile), ["  invalid_reason", "  invalid_reason", "  input 3: ok", "  r"])
+        self.assertEqual(error_lines([{"path": " ::stop-commands::t/a", "reason": "r"}, {"reason": "::error::x"}]),
+                         ["   : :stop-commands::t/a: r", "  : :error::x"])
+
     def test_rules_and_engines_listing(self):
         run = cli("rules")
         self.assertEqual(run.returncode, 0)

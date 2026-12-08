@@ -18,6 +18,17 @@ def fail(command, message):
     return 2
 
 
+def incomplete(command, report):
+    """Bounded stderr summary of the report errors behind exit status 2; stdout stays unchanged."""
+    errors = report.get("errors")
+    if not isinstance(errors, list) or not errors:
+        return
+    print(f"crab-risk-scan {command}: incomplete: {len(errors)} error{'s' * (len(errors) != 1)}",
+          file=sys.stderr)
+    for line in runner.error_lines(errors):
+        print(line, file=sys.stderr)
+
+
 def run_rules(args):
     print(engines.RULE_PACK)
     return 0
@@ -33,6 +44,8 @@ def run_scan(args):
         pipeline.write_scan_outputs(result, args)
     except (OSError, ValueError) as exc:
         return fail("scan", f"cannot write outputs: {exc}")
+    if result.exit_code == 2:
+        incomplete("scan", result.report)
     return result.exit_code
 
 
@@ -66,7 +79,11 @@ def run_gate(args):
     report = reevaluate(report, policy=args.policy, exceptions=args.exceptions, fail_on=args.fail_on,
                         new_since=args.new_since, epss=args.epss, kev=args.kev)
     print(json.dumps(report["policy"], indent=2))
-    return exit_status(report)
+    status = exit_status(report)
+    if status == 2:
+        sys.stdout.flush()
+        incomplete("gate", report)
+    return status
 
 
 def run_engines_list(args):
