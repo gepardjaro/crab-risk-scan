@@ -390,6 +390,8 @@ class AzureTemplateTests(unittest.TestCase):
                 self.assertEqual(sum(value.endswith(":/etc/crab-risk-scan/network-policy.json:ro")
                                      for value in args), 1)
             log.unlink()
+            # Each run needs a new or empty results folder, as a fresh agent temp folder provides.
+            shutil.rmtree(root / "results")
             env["CRAB_NETWORK_POLICY_FILE"] = shell_path(inside)
             run = subprocess.run([bash, "-c", script], cwd=sources, env=env, capture_output=True, text=True,
                                  timeout=60)
