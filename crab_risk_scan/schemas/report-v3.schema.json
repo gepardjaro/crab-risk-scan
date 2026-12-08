@@ -138,6 +138,16 @@
         }
       }
     },
+    "comparisonImage": {
+      "anyOf": [{"type": "null"}, {
+        "type": "object", "additionalProperties": false, "required": ["image_digest", "identity", "platform"],
+        "properties": {
+          "image_digest": {"$ref": "#/$defs/imageDigest"},
+          "identity": {"enum": ["manifest", "config"]},
+          "platform": {"type": "string", "maxLength": 100}
+        }
+      }]
+    },
     "imageArchive": {
       "type": "object", "additionalProperties": false, "required": ["input"],
       "oneOf": [{"required": ["error"]}, {"required": ["image_digest", "identity", "platform", "configuration", "packages", "secrets", "sbom"]}],
@@ -148,6 +158,8 @@
         "identity": {"enum": ["manifest", "config"]},
         "platform": {"type": "string", "maxLength": 100},
         "configuration": {"enum": ["complete", "image_user_unknown", "image_platform_unsupported"]},
+        "repository_names": {"type": "array", "maxItems": 64, "uniqueItems": true, "items": {"type": "string", "maxLength": 544}},
+        "advisory_db": {"$ref": "#/$defs/imageDigest"},
         "package_input": {"$ref": "#/$defs/position"},
         "packages": {"enum": ["skipped", "complete", "failed", "partial"]},
         "secrets": {"const": "unsupported"},
@@ -380,6 +392,16 @@
       "required": ["base_revision", "new", "unchanged", "fixed"],
       "properties": {
         "base_revision": {"$ref": "#/$defs/nullableIdentifier"},
+        "images": {
+          "type": "object", "additionalProperties": false,
+          "required": ["base", "candidate", "configuration", "packages"],
+          "properties": {
+            "base": {"$ref": "#/$defs/comparisonImage"},
+            "candidate": {"$ref": "#/$defs/comparisonImage"},
+            "configuration": {"enum": ["comparable", "unverified"]},
+            "packages": {"enum": ["comparable", "unverified"]}
+          }
+        },
         "new": {"type": "integer", "minimum": 0},
         "unchanged": {"type": "integer", "minimum": 0},
         "unverified": {"$ref": "#/$defs/comparison/properties/fixed"},

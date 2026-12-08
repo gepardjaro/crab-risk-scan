@@ -6,7 +6,7 @@ from dataclasses import dataclass, field
 from datetime import date
 from pathlib import Path
 
-from . import __version__, enrich, ownership as owners
+from . import __version__, enrich, image_comparison, ownership as owners
 from .compose import unevaluated_rules
 from .evidence import CATEGORIES, INVALID, LEVELS, exception_eligible, fingerprint, load_json, purl_key, text, token
 from .triage import groups, relink
@@ -538,20 +538,38 @@ def evaluate(report, *, policy=None, exceptions=None, fail_on=None, new_since=No
         covered = comparable_scopes(base_report, report) if identified else set()
         stable = stable_ids(base_report["findings"])
         same = stable & stable_ids(kept) if identified else set()
+        old_same, new_same, image_fixed, comparison_images = set(same), set(same), set(), None
+        if base_report.get("image_archives") or report.get("image_archives"):
+            old_same -= {f["fingerprint"] for f in base_report["findings"] if f.get("image_digest")}
+            new_same -= {f["fingerprint"] for f in kept if f.get("image_digest")}
+            comparison_images, matched_old, matched_new, image_fixed = image_comparison.compare(
+                base_report, report, kept, identified)
+            old_same.update(matched_old)
+            new_same.update(matched_new)
         for hit in kept:
-            hit["new"] = hit["fingerprint"] not in same
-        missing = sorted((e for k, e in base.items() if k not in same), key=sort_key)
+            hit["new"] = hit["fingerprint"] not in new_same
+        missing = sorted((e for k, e in base.items() if k not in old_same), key=sort_key)
         fixed, unverified = [], []
         # A configurable Compose rule that the head did not run cannot show that its finding was fixed.
         skipped = disabled_rules | unevaluated_rules(base_report, report)
         for entry in missing:
-            bucket = fixed if verified_absence(entry, covered, stable, skipped) else unverified
+            image = entry["fingerprint"] in image_fixed and f"{entry['producer']}/{entry['rule']}" not in skipped
+            bucket = fixed if image or verified_absence(entry, covered, stable, skipped) else unverified
             bucket.append(entry)
         report["comparison"] = {"base_revision": base_revision, "new": sum(f["new"] for f in kept),
                                 "unchanged": sum(not f["new"] for f in kept), "fixed": fixed, "unverified": unverified}
+        if comparison_images is not None:
+            report["comparison"]["images"] = comparison_images
     elif "comparison" in report:
         report["comparison"]["new"] = sum(bool(f.get("new")) for f in kept)
         report["comparison"]["unchanged"] = sum(not f.get("new") for f in kept)
+
+    # New-only image gates require both comparable scopes, even when the candidate reports zero findings.
+    image_evidence = report.get("comparison", {}).get("images")
+    if rules.new_only and image_evidence is not None and any(
+            image_evidence.get(scope) != "comparable" for scope in ("configuration", "packages")):
+        if not any(e.get("reason") == "image_baseline_unverified" for e in errors):
+            errors.append({"reason": "image_baseline_unverified"})
 
     # 5. Gates.
     considered = [f for f in kept if not f["suppressed"]
