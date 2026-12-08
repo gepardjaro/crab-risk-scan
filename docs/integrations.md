@@ -17,7 +17,7 @@ crab-risk-scan scan "$TARGET" --engines none --bandit bandit.json --sarif codeql
 | `auto` (default) | Runs installed engines whose file types are present. A missing engine is recorded as `skipped` with reason `not_installed`. |
 | `all` | Same selection. A missing engine is recorded as `failed`, which makes the exit status 2. |
 | `none` | Built-in rules and saved-report imports only. |
-| `NAME[,NAME]` | Runs only the named engines. A missing engine is `failed`. `trivy-image` requires `--image`. |
+| `NAME[,NAME]` | Runs only the named engines. A missing engine is `failed`. `trivy-image` requires `--image` or `--image-archive`. |
 
 An engine without matching files is `skipped` with reason `not_applicable` in every mode.
 
@@ -39,7 +39,7 @@ An engine without matching files is `skipped` with reason `not_applicable` in ev
 | shellcheck | shellcheck | 0.11.0 | `.sh`, `.bash`, `.ksh`, `.bats` | `--norc`, explicit file list in batches of 200, no `-x` | 0 or 1 complete, 2 partial, other failed |
 | psscriptanalyzer | psscriptanalyzer | 1.24.0 (module) | `.ps1`, `.psm1`, `.psd1` | `pwsh -NoProfile -NonInteractive` runs the packaged [`engines/psscriptanalyzer.ps1`](../crab_risk_scan/engines/psscriptanalyzer.ps1) with explicit settings (ignores the target `PSScriptAnalyzerSettings.psd1`) | 0 complete, other failed |
 | trivy | trivy | 0.76.2 | A lockfile or manifest | `filesystem --scanners vuln --pkg-types library --skip-db-update --skip-java-db-update --offline-scan --skip-version-check --disable-telemetry --cache-dir CACHE/trivy`, empty private `--config` and `--ignorefile` | 0 complete, other failed |
-| trivy-image | trivy-image | 0.76.2 | `--image REF` | `image --pkg-types os,library` with the same offline flags plus `--image-src docker,containerd,podman` (no registry pulls) | 0 complete, other failed |
+| trivy-image | trivy-image | 0.76.2 | `--image REF` or `--image-archive PATH` | `image --pkg-types os,library` with local runtime sources for offline references or `--input` for verified archives | 0 complete, other failed |
 | osv-scanner | osv | 2.7.1 | A lockfile or manifest | `scan source --recursive --offline-vulnerabilities --no-resolve`, empty private `--config` (ignores the target `osv-scanner.toml`), `OSV_SCANNER_LOCAL_DB_CACHE_DIRECTORY=CACHE/osv` | 0 to 126 complete, 128 skipped (no packages), other failed |
 | syft | (inventory) | 1.32.0 | `--sbom`, or a `.cdx.json` or `.spdx.json` output | `--source-name` set to the folder name, `SYFT_CHECK_FOR_APP_UPDATE=false` | 0 complete, other failed |
 
@@ -56,6 +56,46 @@ Every engine run uses these controls:
 | Limits | `--engine-timeout` (default 900 seconds) is one deadline for all of an engine's commands, including ShellCheck batches. Expiry kills the process tree. On POSIX, CPU time, core dumps (0) and file size (4 GiB) are also limited. |
 
 `crab-risk-scan engines` lists each engine with its pinned version, resolved path, detected version and status (`ok`, `version_mismatch`, `not_installed`). `--json` prints the same records. Check the detected versions on the offline host: a successful version probe during `scan` does not enforce the lock against other executables discovered on `PATH`.
+
+## Offline image discovery and archive scanning
+
+Run these commands from a trusted directory with CRAB installed. Put the exports, cache and output outside the checkout. Install the Compose extra to read service definitions. Stage the pinned Trivy database and Syft before going offline.
+
+```sh
+# Inventory references without requiring the referenced images.
+crab-risk-scan scan ./checkout --engines none --output inventory.json
+
+# Require local matches for every reference. Repeat --image-archive for separate exports.
+crab-risk-scan ci ./checkout --offline --engines trivy-image --discover-images \
+  --image-archive ./base.oci.tar --image-archive ./service.tar --output-dir results
+
+# Check one OCI directory and emit the image inventory as sbom.cdx.json.
+crab-risk-scan scan ./checkout --offline --engines trivy-image \
+  --image-archive ./layout --image-sbom --output-dir image-results
+```
+
+Both commands record `image_targets` in JSON when they find references. Each row records the file, line and zero-based stage or Compose service for every occurrence. Discovery handles global literal Dockerfile ARG defaults, FROM, external COPY --from and Compose image values with simple defaults. It ignores scratch bases and local stages. It never executes builds, reads ambient variables or pulls images. Supply additional images explicitly if a heredoc, override or dynamic expression prevents static resolution.
+
+| Target status | Interpretation |
+|---|---|
+| `matched` | A single local image matched the manifest digest or declared tag and requested platform. Check the separate capability results. |
+| `unavailable` | No supplied export matched the reference and platform. |
+| `unresolved` | CRAB could not determine a literal reference or platform. |
+| `ambiguous` | More than one image matched. Select the intended platform or supply only the relevant export. |
+
+By default, missing image inputs do not fail a source-only scan. With `--discover-images`, any unmatched target gives exit 2, even when findings also exist. Compose files require PyYAML in this mode; an archive match is not proof of package scanning. A tag match uses local metadata and cannot establish what a registry would serve now. Pin a manifest digest when that distinction matters.
+
+### Accepted inputs and identity
+
+Use an uncompressed OCI layout tar, a local OCI layout directory, or an uncompressed Docker save tar. For multiple direct manifests or Docker entries, pass one archive with `--image-select sha256:…` using the full OCI manifest digest or Docker configuration digest. A Docker configuration ID cannot satisfy a manifest pin. Nested indexes, zstd layers and unsupported platforms produce incomplete coverage. Image scans are deduplicated by digest and platform.
+
+CRAB validates metadata, stored blob digests where available and decoded layer DiffIDs. Only selected bytes enter a private Docker archive for engine use. Regular and gzip layers are supported. CRAB rejects unsafe paths, archive links and special files. Limits are 16 inputs, 4,096 source occurrences, 8,192 outer tar members, 1 MiB per metadata document, 256 layers, and 8 GiB each for the outer tar, cumulative stored layers and decoded layers per image. Allow temporary disk space for the private archive and largest layer.
+
+### Reading image coverage
+
+`image_archives` records the input ordinal, identity kind, digest, platform and capability results for each distinct image, or a reason for a rejected input. The configuration check runs with `--engines none`. Select `--engines trivy-image` to require package scanning. Trivy receives `--input` and offline flags, and its reported ImageID must match the verified configuration. The original `--image REF` option still requests a separate reference scan.
+
+`--image-sbom` requires one archive and scopes Syft and package links to that image. Ordinary `--sbom` still inventories the checkout. Image secret scanning is tracked in [#76](https://github.com/jarhu/crab-risk-scan/issues/76) and appears as `unsupported`. Repository Gitleaks findings provide no evidence about image layers.
 
 ## Installing engines
 
@@ -168,7 +208,7 @@ A rejected report gives `invalid_report.DETAIL` in `imports[].reason` and `error
 | `invalid_trace_path`, `incomplete_data_flow`, `invalid_data_flow_location`, `unsupported_trace_step`, `invalid_trace_endpoints`, `missing_trace_sink` | Malformed trace |
 | `version_mismatch` | The declared producer version differs from the report's |
 | `invalid_checkov_summary`, `invalid_checkov_framework`, `unexpected_checkov_framework`, `unexpected_unattributed_checks`, `invalid_dockerfile_resource`, `invalid_resource_address` | Checkov report rejected; `unexpected_checkov_framework` is a framework that was not selected |
-| `unsupported_trivy_document`, `ambiguous_manifest_digest`, `expected_vulnerability_report`, `invalid_package_url`, `expected_osv_lockfile` | Trivy or OSV-Scanner report rejected |
+| `unsupported_trivy_document`, `unexpected_archive_image_id`, `ambiguous_manifest_digest`, `expected_vulnerability_report`, `invalid_package_url`, `expected_osv_lockfile` | Trivy or OSV-Scanner report rejected |
 | `unsupported_sarif_version`, `invalid_tool_component`, `invalid_rule_index`, `invalid_artifact_index`, `sarif_result_limit` | SARIF report rejected |
 | `unsupported_manifest`, `invalid_producer_metadata`, `outside_manifest_folder`, `missing_report_file`, `snapshot_mismatch` | Run manifest version or keys unsupported, an invalid entry, a report outside the manifest folder, a missing file, or `--revision` differs |
 

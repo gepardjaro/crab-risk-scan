@@ -2,7 +2,25 @@ import sys
 import unittest
 from unittest.mock import patch
 
-from crab_risk_scan.compose import inspect_compose, is_compose
+from crab_risk_scan.compose import (ComposeSettings, inspect_compose, is_compose, parse_admin_ports,
+                                    parse_hardening, unevaluated_rules)
+from crab_risk_scan.image_targets import Inventory
+
+ALL = ComposeSettings(hardening=parse_hardening("all"))
+
+
+def line_of(source, marker):
+    return next(number for number, text in enumerate(source.splitlines(), 1) if marker in text)
+
+
+def evidence(source, path="compose.yml", settings=None):
+    hits, reasons = inspect_compose(source, path, settings)
+    return sorted((h.rule, h.resource, h.line) for h in hits), reasons
+
+
+def expected(source, *rows):
+    return sorted((f"CRAB-COMPOSE-{rule}", service, marker if isinstance(marker, int) else line_of(source, marker))
+                  for rule, service, marker in rows)
 
 
 class ComposeTests(unittest.TestCase):
@@ -219,6 +237,73 @@ services:
                 hits, reasons = inspect_compose(text, "compose.yml")
                 self.assertEqual(([(h.resource, h.line) for h in hits], reasons), ([("web", 3)], ["compose_override.tagged_merge.line-5"]))
 
+    def test_merge_tags_must_match_the_node_kind(self):
+        # A standard tag that contradicts the merge node's kind leaves the merge unresolved: the service is not a
+        # complete mapping, so hardening reports nothing for it, while the other service is still checked.
+        web = [(f"CRAB-COMPOSE-{rule}", "web", 3) for rule in ("001", "012", "013", "014", "015")]
+        for source in ("!!str {privileged: true}", "!!seq {privileged: true}", "!!map [*a]", "!!str [*a]",
+                       "[*a, !!str {x: 1}]", "[*a, !!seq {x: 1}]"):
+            with self.subTest(source=source):
+                text = f"x-a: &a {{read_only: true}}\nservices:\n  web: {{privileged: true}}\n  app:\n    <<: {source}\n"
+                self.assertEqual(evidence(text, settings=ALL), (web, ["compose_invalid.wrong_type.line-5"]))
+        # Matching standard tags are ordinary merges.
+        for source, rows in (("!!map {privileged: true}", [("001", 5), ("012", 4), ("013", 4), ("014", 4), ("015", 4)]),
+                             ("!!seq [*a]", [("012", 4), ("014", 4), ("015", 4)]),
+                             ("[*a, !!map {cap_add: [NET_ADMIN]}]", [("004", 5), ("012", 4), ("014", 4), ("015", 4)])):
+            with self.subTest(source=source):
+                text = f"x-a: &a {{read_only: true}}\nservices:\n  web: {{privileged: true}}\n  app:\n    <<: {source}\n"
+                self.assertEqual(evidence(text, settings=ALL),
+                                 (sorted(web + [(f"CRAB-COMPOSE-{rule}", "app", line) for rule, line in rows]), []))
+        # A custom tag on the merge node or a member stays a Compose directive.
+        for source in ("!reset {privileged: true}", "[*a, !override {x: 1}]"):
+            with self.subTest(source=source):
+                text = f"x-a: &a {{read_only: true}}\nservices:\n  web: {{privileged: true}}\n  app:\n    <<: {source}\n"
+                self.assertEqual(evidence(text, settings=ALL), (web, ["compose_override.tagged_merge.line-5"]))
+
+    def test_anchors_feed_hardening_and_image_discovery(self):
+        source = """x-image: &image example/app:1
+x-platform: &platform linux/arm64
+x-hardened: &hardened
+  image: *image
+  platform: *platform
+  security_opt: [no-new-privileges]
+  read_only: true
+  mem_limit: 512m
+  cpus: "0.5"
+services:
+  merged:
+    <<: *hardened
+  overridden:
+    <<: *hardened
+    read_only: false
+    image: example/other:2
+  aliased: *hardened
+  first:
+    <<: [{image: *image}, *hardened]
+    privileged: true
+  bare:
+    image: *image
+  partly:
+    <<: *hardened
+    security_opt: ['${OPT}']
+"""
+        inventory = Inventory()
+        hits, reasons = inspect_compose(source, "compose.yaml", ALL, inventory=inventory)
+        self.assertEqual(sorted((h.rule, h.resource, h.line) for h in hits), expected(
+            source, ("001", "first", "privileged: true"), ("013", "overridden", "read_only: false"),
+            *((rule, "bare", "bare:") for rule in ("012", "013", "014", "015"))))
+        self.assertEqual(reasons, ["compose_interpolation.line-25"])
+        self.assertEqual(sorted(((t["reference"], t["platform"] or "", [(s["service"], s["line"]) for s in t["sources"]])
+                                 for t in inventory.targets.values())), [
+            ("example/app:1", "", [("bare", 1)]),
+            ("example/app:1", "linux/arm64", [("merged", 1), ("aliased", 1), ("first", 1), ("partly", 1)]),
+            ("example/other:2", "linux/arm64", [("overridden", 16)])])
+        # Without hardening, the merged values still feed the default checks.
+        self.assertEqual(evidence(source.replace("security_opt: [no-new-privileges]", "privileged: true")), (expected(
+            source, ("001", "first", "privileged: true"), *(("001", service, 6) for service in
+                                                            ("merged", "overridden", "aliased", "partly"))), [
+            "compose_interpolation.line-25"]))
+
     def test_repeated_aliases_report_each_declaration_once(self):
         source = ("x-s: &s /var/run/docker.sock:/s\nx-c: &c SYS_ADMIN\nx-v: &v [" + ", ".join(["*s"] * 500) + "]\n"
                   "services:\n" + "".join(f"  s{i}: {{volumes: *v, cap_add: [*c, *c]}}\n" for i in range(20)))
@@ -314,3 +399,385 @@ services:
         self.assertEqual(inspect_compose(nested, "compose.yml"), ([], ["compose_limit"]))
         with patch.dict(sys.modules, {"yaml": None}):
             self.assertEqual(inspect_compose("services: {}", "compose.yml"), ([], ["compose_parser_unavailable"]))
+
+    def test_host_paths_and_runtime_sockets(self):
+        source = r"""services:
+  host:
+    volumes:
+      - /etc:/host/etc
+      - /etc:/host/etc-ro:ro
+      - /var/lib:/host/lib:rw
+      - /:/host:ro
+      - /var/run:/var/run:ro,rw
+      - /run/containerd/containerd.sock:/c.sock:ro
+      - /var/run/docker.sock:/api:rw
+      - /etcetera:/x1
+      - ./etc:/x2
+      - ../../etc:/x3
+      - /home/app:/app
+      - 'C:\Windows\System32:C:\host:rw'
+      - data:/var/run/docker.sock
+      - /run/podman/podman.sock
+      - /run:/run:rw,ro
+      - ./runtime/crio.sock:/crio.sock
+  long:
+    use_api_socket: true
+    volumes:
+      - type: bind
+        source: /var/lib/docker
+        target: /docker
+      - type: bind
+        source: /proc
+        target: /host/proc
+        read_only: true
+      - type: npipe
+        source: '\\.\pipe\containerd-containerd'
+        target: '\\.\pipe\containerd-containerd'
+      - {type: bind, source: /run/user/1000, target: /xdg, read_only: true}
+      - {type: bind, source: /run/docker.sock, target: /var/run/docker.sock}
+  quiet:
+    use_api_socket: false
+    volumes: [/opt/data:/data, /var/log:/logs:ro, '/dev/shm:/dev/shm:ro']
+volumes:
+  data:
+"""
+        hits, reasons = evidence(source)
+        self.assertEqual(reasons, [])
+        self.assertEqual(hits, expected(
+            source, ("005", "host", "/etc:/host/etc\n"[:-1] + "\n" if False else 4), ("005", "host", "/var/lib:"),
+            ("006", "host", "/:/host:ro"), ("005", "host", "/var/run:/var/run"), ("006", "host", "containerd.sock:/c"),
+            ("002", "host", "docker.sock:/api"), ("005", "host", "System32"), ("006", "host", "/run:/run:rw,ro"),
+            ("006", "host", "./runtime/crio.sock"), ("002", "long", "use_api_socket: true"),
+            ("005", "long", "source: /var/lib/docker"), ("006", "long", "source: '\\\\.\\pipe"),
+            ("006", "long", "/run/user/1000"), ("002", "long", "source: /run/docker.sock")))
+        # One finding per declaration: the Docker socket stays 002 and is never also a sensitive path.
+        self.assertEqual(sum(rule == "CRAB-COMPOSE-002" for rule, _, _ in hits), 3)
+
+    def test_lxd_socket_directories(self):
+        source = """services:
+  app:
+    volumes:
+      - /var/lib/lxd:/lxd:ro
+      - /var/lib/lxd/:/lxd-rw
+      - /var/snap/lxd/common/lxd:/snap-lxd:ro
+      - {type: bind, source: /var/snap/lxd/common, target: /snap-common, read_only: true}
+      - /var/snap/lxd:/snap:rw
+      - /var/lib/lxd/unix.socket:/lxd.sock
+      - /var/snap/lxd/common/lxd/unix.socket:/snap.sock:ro
+      - /var/lib/lxd/../docker.sock:/api
+      - /var/lib/lxdx:/x:ro
+      - /var/lib/lxd/storage-pools:/pools:ro
+      - /var/snap:/all-snaps:ro
+"""
+        self.assertEqual(evidence(source), (expected(
+            source, ("006", "app", "/var/lib/lxd:/lxd:ro"), ("005", "app", "/var/lib/lxd/:"),
+            ("006", "app", "common/lxd:/snap-lxd"), ("006", "app", "source: /var/snap/lxd/common,"),
+            ("005", "app", "/var/snap/lxd:/snap:rw"), ("006", "app", "lxd/unix.socket:/lxd.sock"),
+            ("006", "app", "lxd/unix.socket:/snap.sock"), ("002", "app", "docker.sock:/api")), []))
+
+    def test_unresolved_mount_mode_keeps_definite_socket_evidence(self):
+        source = """services:
+  app:
+    volumes:
+      - {type: bind, source: /etc, target: /e, read_only: '${RO}'}
+      - {type: bind, source: /run/crio/crio.sock, target: /c, read_only: '${RO}'}
+      - {type: bind, source: /run, target: /r, read_only: '${RO}'}
+"""
+        self.assertEqual(evidence(source), (expected(source, ("006", "app", "crio.sock")), [
+            "compose_interpolation.line-4", "compose_interpolation.line-5", "compose_interpolation.line-6"]))
+
+    def test_devices_and_cgroup_rules(self):
+        source = """services:
+  dev:
+    devices:
+      - /dev/ttyUSB0:/dev/ttyUSB0
+      - /dev/sda:/dev/xvda:r
+      - /dev/fuse
+      - vendor.com/device=gpu
+      - {source: /dev/kvm}
+      - source: /dev/net/tun
+        target: /dev/net/tun
+        permissions: rwm
+      - '${DEVICE}:/dev/serial'
+    device_cgroup_rules:
+      - 'a *:* rwm'
+      - 'c *:* r'
+      - 'b 8:* rw'
+      - 'c 189:* r'
+      - 'c 189:2 rw'
+      - 'c 1:3 mr'
+  none:
+    devices: []
+    device_cgroup_rules: []
+"""
+        self.assertEqual(evidence(source), (expected(
+            source, ("007", "dev", "ttyUSB0"), ("007", "dev", "xvda"), ("007", "dev", "/dev/fuse"),
+            ("007", "dev", "vendor.com"), ("007", "dev", "/dev/kvm"), ("007", "dev", "source: /dev/net/tun"),
+            ("007", "dev", "DEVICE"), ("008", "dev", "a *:*"), ("008", "dev", "c *:*"), ("008", "dev", "b 8:*")), []))
+        for invalid, reason in (("devices: [/dev/sda:/dev/sda:rwx]", "invalid_device"), ("devices: [dev/sda]", "invalid_device"),
+                                ("devices: [{target: /dev/x}]", "invalid_device"),
+                                ("devices: [{source: /dev/x, mode: rw}]", "invalid_device"), ("devices: /dev/sda", "wrong_type"),
+                                ("device_cgroup_rules: ['x 1:1 r']", "invalid_cgroup_rule"),
+                                ("device_cgroup_rules: ['c 1:1']", "invalid_cgroup_rule")):
+            with self.subTest(invalid=invalid):
+                self.assertEqual(evidence("services:\n  app:\n    " + invalid), ([], [f"compose_invalid.{reason}.line-3"]))
+
+    def test_disabled_isolation(self):
+        source = """services:
+  app:
+    security_opt:
+      - seccomp:unconfined
+      - apparmor=unconfined
+      - label:disable
+      - label=disable
+      - seccomp=profile.json
+      - label=user:USER
+      - label:type:spc_t
+      - apparmor=docker-default
+      - no-new-privileges:true
+      - systempaths=unconfined
+"""
+        hits, reasons = inspect_compose(source, "compose.yml")
+        self.assertEqual(reasons, [])
+        self.assertEqual([(h.rule, h.line, h.severity) for h in hits], [("CRAB-COMPOSE-009", n, "medium") for n in (4, 5, 6, 7)])
+        self.assertEqual([h.message.split()[3] for h in hits], ["seccomp", "AppArmor", "SELinux", "SELinux"])
+        for invalid, reason in (("seccomp=", "invalid_security_opt"), ("disable", "invalid_security_opt"),
+                                ("no-new-privileges:maybe", "invalid_boolean"), ("=unconfined", "invalid_security_opt")):
+            with self.subTest(invalid=invalid):
+                self.assertEqual(evidence(f"services: {{app: {{security_opt: ['{invalid}']}}}}"),
+                                 ([], [f"compose_invalid.{reason}.line-1"]))
+
+    def test_explicit_root_user(self):
+        for user in ("root", "0", "'0:0'", "root:root", "'00'", "'0:${GID}'"):
+            with self.subTest(user=user):
+                self.assertEqual(evidence(f"services:\n  app:\n    user: {user}\n"), ([("CRAB-COMPOSE-010", "app", 3)], []))
+        for user in ("'1000:0'", "app", "1000", "'1000:${GID}'", "nobody:nogroup"):
+            with self.subTest(user=user):
+                self.assertEqual(evidence(f"services:\n  app:\n    user: {user}\n"), ([], []))
+        for user, reason in (("'${UID}'", "compose_interpolation.line-3"), ("'${UID}:0'", "compose_interpolation.line-3"),
+                             ("'root:'", "compose_invalid.invalid_user.line-3"), ("':0'", "compose_invalid.invalid_user.line-3"),
+                             ("a:b:c", "compose_invalid.invalid_user.line-3")):
+            with self.subTest(user=user):
+                self.assertEqual(evidence(f"services:\n  app:\n    user: {user}\n"), ([], [reason]))
+
+    def test_admin_ports_by_interface(self):
+        source = """services:
+  ssh:
+    ports:
+      - "2222:22"
+      - "22"
+      - "0.0.0.0:2223:22"
+      - "[::]:2224:22/tcp"
+      - ":::2225:22"
+      - "127.0.0.1:2226:22"
+      - "::1:2227:22"
+      - "[::1]:2228:22"
+      - "192.0.2.10:2229:22"
+      - "127.0.0.1::22"
+      - "8080:80"
+      - "22:8080"
+      - "20-25:20-25"
+      - "8000-9000:5900"
+      - 6443
+      - target: 3389
+        published: "3389"
+      - target: 3389
+        host_ip: 127.0.0.1
+      - {name: winrm, target: 5985, host_ip: "::"}
+    expose: ["22", "2375"]
+  hostnet:
+    network_mode: host
+    ports: ["22:22"]
+  hostnet_reversed:
+    ports: ["22:22"]
+    network_mode: host
+"""
+        self.assertEqual(evidence(source), (expected(
+            source, ("011", "ssh", '"2222:22"'), ("011", "ssh", '"22"'), ("011", "ssh", "0.0.0.0"),
+            ("011", "ssh", "[::]:2224"), ("011", "ssh", ":::2225"), ("011", "ssh", "20-25"), ("011", "ssh", "8000-9000"),
+            ("011", "ssh", "6443"), ("011", "ssh", "target: 3389"), ("011", "ssh", "winrm"),
+            ("003", "hostnet", "network_mode: host"), ("003", "hostnet_reversed", 30)), []))
+
+    def test_in_file_default_binding(self):
+        source = """services:
+  local:
+    ports: ["22:22"]
+  mixed:
+    ports: ["2222:22"]
+    networks: [default, public]
+  public_only:
+    ports: ["2223:22"]
+    networks: {public: {}}
+  bridged:
+    ports: ["2224:22"]
+    network_mode: bridge
+networks:
+  default:
+    driver_opts:
+      com.docker.network.bridge.host_binding_ipv4: "127.0.0.1"
+  public: {}
+"""
+        self.assertEqual(evidence(source), (expected(
+            source, ("011", "public_only", "2223"), ("011", "bridged", "2224")), ["compose_port_binding"]))
+        # An unresolved binding leaves every service on that network unknown; it is not reported as mixed.
+        interpolated = source.replace('"127.0.0.1"', "${BIND}")
+        self.assertEqual(evidence(interpolated), (expected(
+            interpolated, ("011", "public_only", "2223"), ("011", "bridged", "2224")), ["compose_interpolation.line-16"]))
+
+    def test_admin_port_list_is_configurable(self):
+        self.assertEqual(parse_admin_ports(" 8080, 9000-9001,22,23"), ((22, 23), (8080, 8080), (9000, 9001)))
+        self.assertEqual(parse_admin_ports("none"), ())
+        for invalid in ("", "0", "70000", "5-3", "x", "22,", "1-2-3"):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                parse_admin_ports(invalid)
+        source = 'services: {app: {ports: ["8080:8080", "2222:22", "${HOST}:22", "1-65535:1-65535"]}}'
+        custom = ComposeSettings(admin_ports=parse_admin_ports("8080,9000-9001"))
+        self.assertEqual(evidence(source, settings=custom),
+                         ([("CRAB-COMPOSE-011", "app", 1)] * 2, []))
+        self.assertEqual(evidence(source, settings=ComposeSettings(admin_ports=())), ([], []))
+        self.assertEqual(evidence(source), ([("CRAB-COMPOSE-011", "app", 1)] * 2, ["compose_interpolation.line-1"]))
+        self.assertEqual(custom.recorded(), {"hardening": [], "admin_ports": ["8080", "9000-9001"]})
+        self.assertIsNone(ComposeSettings().recorded())
+
+    def test_unresolved_and_invalid_ports(self):
+        for port, reasons in (('"${HOST}:80"', []), ('"${HOST}:22"', ["compose_interpolation.line-3"]),
+                              ('"${P:-2222:22}"', ["compose_interpolation.line-3"]),
+                              ('"8080:${TARGET}"', ["compose_interpolation.line-3"]),
+                              ('"${IP}:2222:22"', ["compose_interpolation.line-3"]),
+                              ("{target: '${T}'}", ["compose_interpolation.line-3"]),
+                              ("{target: 22, host_ip: '${IP}'}", ["compose_interpolation.line-3"]),
+                              ('"22/icmp"', ["compose_invalid.invalid_port.line-3"]),
+                              ('"70000:22"', ["compose_invalid.invalid_port.line-3"]),
+                              ('"2222-2223:22-24"', ["compose_invalid.invalid_port.line-3"]),
+                              ('"localhost:22:22"', ["compose_invalid.invalid_address.line-3"]),
+                              ('"99999999999999999999:22"', ["compose_invalid.invalid_port.line-3"]),
+                              ("{target: 20-25}", ["compose_invalid.invalid_port.line-3"]),
+                              ("{published: 22}", ["compose_invalid.missing_value.line-3"])):
+            with self.subTest(port=port):
+                source = f"x-port: &port '22:22'\nservices:\n  app: {{privileged: true, ports: [{port}]}}\n"
+                self.assertEqual(evidence(source), ([("CRAB-COMPOSE-001", "app", 3)], reasons))
+        # An aliased port is resolved and reported where the anchor declares it.
+        source = "x-port: &port '22:22'\nservices:\n  app: {privileged: true, ports: [*port]}\n"
+        self.assertEqual(evidence(source), ([("CRAB-COMPOSE-001", "app", 3), ("CRAB-COMPOSE-011", "app", 1)], []))
+
+    def test_hardening_checks_are_opt_in(self):
+        source = """services:
+  bare:
+    image: example/app
+  explicit:
+    security_opt: [no-new-privileges:false]
+    read_only: false
+    mem_limit: 0
+    cpus: "0"
+  hardened:
+    security_opt: [no-new-privileges]
+    read_only: true
+    mem_limit: 512m
+    cpu_quota: 50000
+  deployed:
+    security_opt: ["no-new-privileges=true"]
+    read_only: "true"
+    mem_limit: 1g
+    deploy:
+      resources:
+        limits: {memory: 1024MiB, cpus: "0.5"}
+        reservations: {memory: 1g}
+  reserved:
+    security_opt: [no-new-privileges:1, label=user:USER]
+    read_only: true
+    cpu_quota: -1
+    deploy: {resources: {reservations: {memory: 1g, cpus: "1"}}}
+"""
+        self.assertEqual(evidence(source), ([], []))
+        hits, reasons = inspect_compose(source, "compose.yml", ALL)
+        self.assertEqual(reasons, [])
+        self.assertEqual(sorted((h.rule, h.resource, h.line) for h in hits), expected(
+            source, ("012", "bare", "bare:"), ("013", "bare", "bare:"), ("014", "bare", "bare:"), ("015", "bare", "bare:"),
+            ("012", "explicit", "no-new-privileges:false"), ("013", "explicit", "read_only: false"),
+            ("014", "explicit", "mem_limit: 0"), ("015", "explicit", 'cpus: "0"'),
+            ("014", "reserved", "reserved:"), ("015", "reserved", "cpu_quota: -1")))
+        self.assertEqual({h.severity for h in hits}, {"low"})
+        only = inspect_compose(source, "compose.yml", ComposeSettings(hardening=parse_hardening("read-only")))[0]
+        self.assertEqual({h.rule for h in only}, {"CRAB-COMPOSE-013"})
+        for invalid in ("", "everything", "all,read-only", "read-only,,cpu-limit"):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                parse_hardening(invalid)
+
+    def test_hardening_does_not_invent_absence(self):
+        source = """x-base: &base {read_only: true}
+services:
+  merged:
+    <<: *base
+  aliased: *base
+  extended:
+    extends: {service: merged}
+  duplicate:
+    read_only: true
+    read_only: false
+    security_opt: ['${OPT}']
+    mem_limit: ${MEM}
+    cpus: 2
+  reset:
+    security_opt: [no-new-privileges]
+    read_only: true
+    deploy:
+      resources:
+        limits: !reset {}
+  conflicting:
+    security_opt: [no-new-privileges]
+    read_only: true
+    mem_limit: 1g
+    cpus: 1
+    deploy: {resources: {limits: {memory: 2g, cpus: "1"}}}
+  normal:
+    image: example/app
+"""
+        hits, reasons = evidence(source, settings=ALL)
+        # A resolved merge or alias is a complete mapping: only read_only comes from the anchor.
+        self.assertEqual(hits, expected(source, *(
+            (rule, "normal", "normal:") for rule in ("012", "013", "014", "015")), *(
+            (rule, service, f"{service}:") for service in ("merged", "aliased") for rule in ("012", "014", "015"))))
+        self.assertEqual(reasons, ["compose_interpolation.line-11", "compose_interpolation.line-12",
+                                   "compose_invalid.conflicting_limits.line-25", "compose_invalid.duplicate_key.line-10",
+                                   "compose_override.custom_tag.line-19", "compose_override.extends.line-7"])
+        override = "services:\n  app:\n    read_only: false\n"
+        self.assertEqual(evidence(override, "docker-compose.override.yml", ALL),
+                         ([("CRAB-COMPOSE-013", "app", 3)], ["compose_override.override_file"]))
+        for value in ("mem_limit: lots", "mem_limit: -1", "cpus: -1", "cpus: 1.5.2", "cpu_quota: -2",
+                      "mem_limit: 9999999999999999999999"):
+            with self.subTest(value=value):
+                source = f"services:\n  app:\n    security_opt: [no-new-privileges]\n    read_only: true\n    {value}\n"
+                hits, reasons = evidence(source, settings=ALL)
+                self.assertEqual(reasons, ["compose_invalid.invalid_resource_limit.line-5"])
+                self.assertNotIn("CRAB-COMPOSE-014" if "mem" in value else "CRAB-COMPOSE-015", [h[0] for h in hits])
+
+    def test_unresolved_new_fields_are_partial_without_echoing_input(self):
+        for field in ("user: '${PRIVATE_CANARY}'", "security_opt: ['${PRIVATE_CANARY}']",
+                      "device_cgroup_rules: ['${PRIVATE_CANARY}']", "ports: ['${PRIVATE_CANARY}:22']",
+                      "volumes: ['/etc:/e:${PRIVATE_CANARY}']", "use_api_socket: ${PRIVATE_CANARY}"):
+            with self.subTest(field=field):
+                result = inspect_compose("services:\n  app:\n    " + field, "compose.yml")
+                self.assertEqual(result, ([], ["compose_interpolation.line-3"]))
+                self.assertNotIn("PRIVATE_CANARY", repr(result))
+        self.assertEqual(evidence("x-u: &u root\nservices: {app: {user: *u, security_opt: [*u]}}"),
+                         ([("CRAB-COMPOSE-010", "app", 1)], ["compose_invalid.invalid_security_opt.line-1"]))
+
+    def test_comparison_scope_follows_recorded_settings(self):
+        def report(settings):
+            scope = {"status": "complete", "targets": 1, "findings": 0, "reasons": []}
+            if settings is not None:
+                scope["settings"] = settings
+            return {"container_coverage": {"compose": scope}}
+
+        hardening = ["crab/CRAB-COMPOSE-012", "crab/CRAB-COMPOSE-013", "crab/CRAB-COMPOSE-014", "crab/CRAB-COMPOSE-015"]
+        enabled = {"hardening": ["read-only"], "admin_ports": ["22-23", "2375-2376", "2379-2380", "3389", "5900",
+                                                               "5985-5986", "6443", "10250"]}
+        self.assertEqual(unevaluated_rules(report(None), report(None)), set(hardening))
+        self.assertEqual(unevaluated_rules(report(enabled), report(enabled)), set(hardening) - {"crab/CRAB-COMPOSE-013"})
+        self.assertEqual(unevaluated_rules({}, report(enabled)), set(hardening) - {"crab/CRAB-COMPOSE-013"})
+        ports = {"hardening": [], "admin_ports": ["22"]}
+        self.assertEqual(unevaluated_rules(report(None), report(ports)), {*hardening, "crab/CRAB-COMPOSE-011"})
+        for malformed in ({"hardening": "all", "admin_ports": []}, {"hardening": [], "admin_ports": ["0"]},
+                          {"hardening": ["x"], "admin_ports": []}, [], {"hardening": []}):
+            with self.subTest(malformed=malformed):
+                self.assertEqual(unevaluated_rules(report(None), report(malformed)), {*hardening, "crab/CRAB-COMPOSE-011"})

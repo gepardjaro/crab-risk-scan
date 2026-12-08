@@ -56,7 +56,7 @@ def relativize(value, target):
     return clean(value)
 
 
-def generate(directory, executable=None, formats=("cyclonedx-json",), *, timeout=900, revision=None):
+def generate(directory, executable=None, formats=("cyclonedx-json",), *, timeout=900, revision=None, archive=None):
     """Return {format: document} for every requested format from a single Syft run."""
     formats = sorted(set(formats))
     if not formats or any(fmt not in SBOM_FORMATS for fmt in formats):
@@ -70,7 +70,8 @@ def generate(directory, executable=None, formats=("cyclonedx-json",), *, timeout
         raise SbomError("sbom_" + reason, "install Syft (crab-risk-scan engines install) or pass a trusted "
                                           "absolute Syft path outside the scanned directory")
     with engines.private_workspace(target) as work:
-        command = [str(binary), "scan", "dir:" + str(target), "--quiet", "--source-name", target.name]
+        source = "docker-archive:" + str(archive.archive) if archive else "dir:" + str(target)
+        command = [str(binary), "scan", source, "--quiet", "--source-name", archive.digest if archive else target.name]
         if revision:
             command += ["--source-version", revision]
         outputs = {fmt: work.output / FILE_NAMES[fmt] for fmt in formats}
@@ -78,7 +79,7 @@ def generate(directory, executable=None, formats=("cyclonedx-json",), *, timeout
             command += ["-o", f"{fmt}={path}"]
         # The private working directory and HOME keep the target's .syft.yaml out of the run.
         outcome = engines.run_isolated(command, work, timeout=timeout,
-                                       env={"SYFT_CHECK_FOR_APP_UPDATE": "false"})
+                                       target=target, env={"SYFT_CHECK_FOR_APP_UPDATE": "false"})
         if outcome.timed_out:
             raise SbomError("sbom_timeout", "Syft exceeded the engine timeout")
         if outcome.returncode != 0:

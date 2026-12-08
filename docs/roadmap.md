@@ -60,7 +60,7 @@ Scripts that captured stdout from `admin create-token` must pass `--output-file 
 | Reports | JSON, SARIF with rule metadata, Markdown, standalone HTML, CSV, DOCX, GitLab Code Quality and CycloneDX VEX |
 | SBOM | CycloneDX and SPDX inventories from one Syft run, license policy findings |
 | Offline databases | A prepared cache supports Trivy and OSV-Scanner under `--network none`; the [release rehearsal](release-0.3.0.md#evidence) is not proof of a published image. |
-| Container configuration | Final Dockerfile `USER`, Compose privileged mode, socket mounts, host namespaces and added capabilities, and a local OCI image archive's runtime user, reported per scope in `container_coverage`. A partially evaluated scope gives exit 2. |
+| Container configuration | Final Dockerfile `USER`; Compose privileged mode, socket mounts, writable sensitive host paths, devices and device cgroup rules, disabled confinement, explicit root, host namespaces, added capabilities and administrative ports on all interfaces, plus opt-in hardening checks; and a local OCI image archive's runtime user, reported per scope in `container_coverage`. A partially evaluated scope gives exit 2. |
 | Checkov framework coverage | Each selected Checkov framework reports its own evaluation status. A missing Checkov finding is fixed only after a completed evaluation of the same framework. |
 | Interfile taint | Opengrep's `crab-python-request-sql` follows Flask request input to SQL text in another file. JSON `data_flow` and SARIF `codeFlows` keep the ordered trace. |
 
@@ -123,8 +123,12 @@ that evaluate Compose YAML; the scanner image includes it.
 
 Scans now include an optional schema-3 `parser_coverage` field for the SQL, Mojo and Jinja checks. A missing
 optional parser no longer adds one error per file: it is recorded as `skipped` and exits 2 only with `--engines all`.
-Pipelines that relied on exit 2 for a default install without the `pinch` or `templates` extras should use
-`--engines all` or install the extras. Update strict report validators and the receiving CRAB server first.
+The same applies to Compose without the `compose` extra: `container_coverage.compose` is `skipped` with
+`parser_not_installed` instead of one `compose_parser_unavailable` error per file, and `--engines all`,
+`--compose-hardening` or a custom `--compose-admin-ports` list adds one `compose_parser_not_installed` error (exit 2).
+The server scan detail API adds `container_coverage`, and the WebUI lists applicable container scopes under Coverage. Pipelines that relied on exit 2 for a default install without the `pinch`,
+`templates` or `compose` extras should use `--engines all` or install the extras. Update strict report validators
+and the receiving CRAB server first.
 Checkov resource names outside the supported character set are now normalized instead of rejecting the report;
 resources that were already valid keep their fingerprints.
 
@@ -135,6 +139,8 @@ A `--new-since` baseline now needs the same repository URL and target as the sca
 Checkov now reports producer version `3.2.495+crab.1`. Against a baseline produced with `3.2.495`, missing Checkov findings are `unverified` instead of `fixed` until the baseline is regenerated.
 
 Opengrep now reports pack revision `crab-opengrep-v2`. A missing finding from a v1 baseline is unverified until a comparable baseline is available. The DOM and React rules keep their IDs and now locate the assigned value. Multi-line findings can change fingerprint. A traced HTML write supersedes its structural review and may require a new exception review.
+
+Compose scans now report `CRAB-COMPOSE-005` to `011` by default, and `use_api_socket: true` as `CRAB-COMPOSE-002`. Existing Compose files can therefore gain findings (exit 1). They can also become partial (exit 2) when a newly inspected field is interpolated or invalid: `user`, `ports`, `devices`, `device_cgroup_rules`, `security_opt` or `use_api_socket`, for example `user: "${UID}"`. `--compose-admin-ports none` turns off the administrative-port check, and policy `rules.disabled` drops a rule's findings. The opt-in hardening checks `CRAB-COMPOSE-012` to `015` stay off unless `--compose-hardening` enables them. Non-default Compose settings add the optional `container_coverage.compose.settings` object. Upgrade strict report validators, including the receiving CRAB server, before uploading reports that use these flags. Fingerprints of `CRAB-COMPOSE-001` to `004` are unchanged.
 
 Error and coverage reasons can now carry a dotted suffix that names the cause: `invalid_report.json_syntax`, `invalid_run_manifest.snapshot_mismatch`, `compose_invalid.unknown_capability.line-3`, `compose_override.extends.line-5`, `SyntaxError.line-2`, `ValueError.unsupported_template_syntax`. The base before the first `.` is unchanged, and so are the report schema, the exit statuses and the stdout of `scan` and `gate`. Consumers that compare reasons exactly with `invalid_report`, `invalid_run_manifest`, `compose_invalid`, `compose_override` or a parser exception class name should compare that base instead. Suffixes are fixed tokens, never input text; see [reason identifiers](integrations.md#reason-identifiers). A Compose file can now give several reasons where it gave one. On exit 2 from report errors, `scan` and `gate` now write an error summary to stderr; `ci` adds the same per-error lines to its summary. A `.sql` file that the PostgreSQL dialect cannot fully parse (another dialect) no longer fails a default or `auto` scan: `parser_coverage.sql` becomes partial with `ValueError.sql_parser_error` or `.sql_lexer_error`, as for a missing SQL parser, and only `--engines all` records an error with the file and line. Findings from statements SQLFluff recovers in such a file are now reported.
 

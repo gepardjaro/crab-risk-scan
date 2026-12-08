@@ -332,12 +332,17 @@ def complete_inputs(imports):
 
 
 def builtin_gap(scope):
-    """A built-in parser family that had applicable files but did not evaluate all of them."""
+    """A built-in scope that had applicable files but did not evaluate all of them."""
     return scope["status"] == "partial" or (scope["status"] == "skipped" and scope["reasons"] != ["not_applicable"])
 
 
 def builtin_gaps(report):
-    return [(name, scope) for name, scope in report.get("parser_coverage", {}).items() if builtin_gap(scope)]
+    scopes = list(report.get("parser_coverage", {}).items())
+    # Compose without PyYAML is skipped like a parser family; other container scopes report errors instead.
+    compose = report.get("container_coverage", {}).get("compose")
+    if compose and "parser_not_installed" in compose["reasons"]:
+        scopes.append(("compose", compose))
+    return [(name, scope) for name, scope in scopes if builtin_gap(scope)]
 
 
 def coverage_complete(report):
@@ -383,7 +388,7 @@ def recommendations(report):
         actions.append({"topic": "license", "count": found["license"], "text": SIGNAL_RECOMMENDATIONS["license"]})
     if report.get("errors"):
         actions.append({"topic": "errors", "count": len(report["errors"]), "text": SIGNAL_RECOMMENDATIONS["errors"]})
-    gaps = sum(1 for entry in report["imports"] if coverage_gap(entry))
+    gaps = sum(1 for entry in report["imports"] if coverage_gap(entry)) + len(builtin_gaps(report))
     if gaps:
         actions.append({"topic": "coverage", "count": gaps, "text": SIGNAL_RECOMMENDATIONS["coverage"]})
     if policy["expired_exceptions"]:

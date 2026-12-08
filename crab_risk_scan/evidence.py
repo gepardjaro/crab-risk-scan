@@ -22,6 +22,7 @@ VALUE_ERRORS = {
     "invalid Checkov framework": "invalid_checkov_framework",
     "invalid Dockerfile resource": "invalid_dockerfile_resource",
     "invalid resource address": "invalid_resource_address", "unsupported Trivy document": "unsupported_trivy_document",
+    "unexpected archive image ID": "unexpected_archive_image_id",
     "missing or ambiguous manifest digest": "ambiguous_manifest_digest",
     "expected vulnerability-only report": "expected_vulnerability_report",
     "invalid package URL": "invalid_package_url", "expected OSV lockfile": "expected_osv_lockfile",
