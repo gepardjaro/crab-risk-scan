@@ -29,6 +29,8 @@ ERROR_LIMIT = 2000
 GIT_TIMEOUT = 600
 # Seconds a cancelled or timed-out scan gets to stop its engine and remove its workspaces.
 STOP_GRACE = 15
+# Most seconds between two cancellation checks of a running job, whatever the lease.
+CANCEL_POLL = 10.0
 GIT_REF = re.compile(r"[A-Za-z0-9._/][A-Za-z0-9._/-]{0,199}")
 COMMIT = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
 ENGINES = re.compile(r"auto|all|none|[a-z][a-z-]{0,31}(,[a-z][a-z-]{0,31}){0,15}")
@@ -129,6 +131,11 @@ class Client:
             raise ServerError(exc.code, str(detail).replace(self.token, "[redacted]")[:500]) from None
 
 
+def heartbeat_interval(lease_seconds):
+    """A third of the lease keeps it alive; the cap bounds how late the worker sees a cancel."""
+    return max(1.0, min(lease_seconds / 3, CANCEL_POLL))
+
+
 class Heartbeat(threading.Thread):
     """Extends the job lease until stopped; flags cancellation or a lost lease."""
 
@@ -140,31 +147,43 @@ class Heartbeat(threading.Thread):
         if attempt is not None:
             self.claim_identity["attempt"] = attempt
         self.worker = worker
-        self.interval = max(1.0, lease_seconds / 3)
+        self.interval = heartbeat_interval(lease_seconds)
         self.stream = stream
         self.cancelled = threading.Event()
         self.lost = False
         # Not `_stop`: threading.Thread defines a private _stop() method before Python 3.13.
         self._halt = threading.Event()
 
+    def check(self):
+        """Send one heartbeat and return its outcome without touching shared state, so it is safe
+        to call while the thread may still run: ("cancelled", None), ("lost", None),
+        ("ok", lease_seconds) or ("error", message)."""
+        try:
+            _, body = self.client.request("POST", f"/jobs/{self.job_id}/heartbeat", self.claim_identity)
+        except ServerError as exc:
+            if exc.status in (401, 403, 404, 409):
+                return "lost", None
+            return "error", str(exc)
+        except OSError as exc:
+            return "error", type(exc).__name__
+        if body.get("cancelled"):
+            return "cancelled", None
+        return "ok", float(body.get("lease_seconds") or 30)
+
     def run(self):
         while not self._halt.wait(self.interval):
-            try:
-                _, body = self.client.request("POST", f"/jobs/{self.job_id}/heartbeat", self.claim_identity)
-            except ServerError as exc:
-                if exc.status in (401, 403, 404, 409):
-                    self.lost = True
-                    self.cancelled.set()
-                    return
-                print(f"worker: heartbeat for job {self.job_id} failed: {exc}", file=self.stream)
-                continue
-            except OSError as exc:
-                print(f"worker: heartbeat for job {self.job_id} failed: {type(exc).__name__}", file=self.stream)
-                continue
-            if body.get("cancelled"):
+            outcome, value = self.check()
+            if outcome == "lost":
+                self.lost = True
                 self.cancelled.set()
                 return
-            self.interval = max(1.0, float(body.get("lease_seconds") or 30) / 3)
+            if outcome == "cancelled":
+                self.cancelled.set()
+                return
+            if outcome == "error":
+                print(f"worker: heartbeat for job {self.job_id} failed: {value}", file=self.stream)
+                continue
+            self.interval = heartbeat_interval(value)
 
     def stop(self):
         self._halt.set()
@@ -420,7 +439,7 @@ class Worker:
         if os.path.lexists(workspace.name):
             self.say(f"could not remove the workspace of job {job_id}: {workspace.name}")
         if heartbeat.cancelled.is_set():
-            self.say(f"job {job_id} {'lease was lost' if heartbeat.lost else 'was cancelled'}; stopped")
+            self.say(f"job {job_id} {cancel_reason(heartbeat)}; stopped")
             return "cancelled"
         try:
             if result is not None:
@@ -441,8 +460,29 @@ class Worker:
                                                **heartbeat.claim_identity})
             self.say(f"job {job_id} failed: {str(error)[:200]}")
         except (ServerError, OSError) as exc:
-            self.say(f"could not report the result of job {job_id}: {exc}")
+            # The server refuses a result for a job cancelled after the last heartbeat, so ask it why.
+            reason = cancel_reason(heartbeat) if isinstance(exc, ServerError) and exc.status == 409 else None
+            if reason is None:
+                self.say(f"could not report the result of job {job_id}: {exc}")
+                return "failed"
+            self.say(f"job {job_id} {reason}; result discarded")
+            return "cancelled"
         return "failed"
+
+
+def cancel_reason(heartbeat):
+    """Why the job ended under the worker: "was cancelled", "lease was lost" or None (unknown).
+
+    Uses the heartbeat thread's verdict when it has one, else one probe that sets no shared state,
+    since the thread may still be running after stop() gave up waiting for it."""
+    if heartbeat.cancelled.is_set():
+        lost = heartbeat.lost
+    else:
+        outcome, _ = heartbeat.check()
+        if outcome not in ("cancelled", "lost"):
+            return None
+        lost = outcome == "lost"
+    return "lease was lost" if lost else "was cancelled"
 
 
 def scan_environment(scratch):

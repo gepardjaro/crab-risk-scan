@@ -748,6 +748,8 @@ def held_job(db, job_id, token_id, worker_name, attempt=None, *, replay=False):
         raise ApiError(409, "job lease is not held by this worker")
     if replay and attempt is not None and job.status == "succeeded" and job.scan_id is not None:
         return job
+    if job.status == "cancelled":
+        raise ApiError(409, "job was cancelled")
     if job.status != "running" or job.lease_expires_at is None or job.lease_expires_at <= utcnow():
         raise ApiError(409, "job lease is no longer active")
     return job
