@@ -142,6 +142,7 @@ def http_url(value, schemes=("http", "https")):
 # Scans ----------------------------------------------------------------------------------------
 
 def scan_status(report):
+    """Mirrors the CLI exit (errors only); ScanSummary `coverage_complete` is the broader coverage signal."""
     if report.get("errors"):
         return "incomplete"
     return "passed" if report["policy"]["passed"] else "failed"
@@ -316,13 +317,26 @@ def aggregate(db, scan_ids, day=None):
 
 def summaries(db, scans, keys, day=None):
     """ScanSummary objects for scans; keys maps project_id -> project key."""
-    totals = aggregate(db, [scan.id for scan in scans], day)
-    return [summary(scan, keys[scan.project_id], totals[scan.id]) for scan in scans]
+    ids = [scan.id for scan in scans]
+    totals = aggregate(db, ids, day)
+    complete = coverage_flags(db, ids)
+    return [summary(scan, keys[scan.project_id], totals[scan.id], complete.get(scan.id)) for scan in scans]
 
 
-def summary(scan, key, totals):
+def coverage_flags(db, scan_ids):
+    """scan_id -> `summary.coverage_complete` of the stored coverage subset; None while a scan is pending."""
+    from ..reports.summary import coverage_complete  # Local: the reports package loads every renderer.
+    flags = {}
+    for batch in chunks(scan_ids):
+        for scan_id, coverage in db.execute(select(Scan.id, Scan.coverage).where(Scan.id.in_(batch))):
+            flags[scan_id] = coverage_complete(coverage) if coverage is not None else None
+    return flags
+
+
+def summary(scan, key, totals, complete=None):
     return {"id": scan.id, "project": key, "revision": scan.revision, "branch": scan.branch,
-            "source": scan.source, "status": scan.status, "created_at": iso(scan.created_at),
+            "source": scan.source, "status": scan.status, "coverage_complete": complete,
+            "created_at": iso(scan.created_at),
             "counts": totals["counts"], "categories": totals["categories"],
             "total": sum(totals["counts"].values()), "suppressed": totals["suppressed"],
             "new": scan.new_count, "policy": {"passed": scan.policy_passed, "violations": scan.violations}}
@@ -336,6 +350,8 @@ def scan_detail(db, scan, key):
     report = unpack(scan.report_gz)
     detail = scan_summary(db, scan, key)
     detail["policy"] = report["policy"]
+    from ..reports.summary import coverage_complete
+    detail["coverage_complete"] = coverage_complete(report)  # Pending rows have no subset; the report always has it.
     producers = db.scalars(select(Finding.producer).where(Finding.scan_id == scan.id).distinct())
     detail.update({"imports": report["imports"], "errors": report["errors"],
                    "parser_coverage": report.get("parser_coverage") or {},

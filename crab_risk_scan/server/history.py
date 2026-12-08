@@ -39,7 +39,11 @@ FINDING_COLUMNS = ("ownership", "services", "owners", "framework", "image_digest
 # Ingestion helpers ------------------------------------------------------------------------------
 
 def coverage_subset(report):
-    """The report fields that decide whether an absent finding was verifiably fixed."""
+    """The report fields that decide whether an absent finding was verifiably fixed.
+
+    ScanSummary `coverage_complete` runs `reports.summary.coverage_complete` on this subset, so keep every
+    key that function reads (errors, imports, parser_coverage, container_coverage).
+    """
     policy = report.get("policy") or {}
     return {
         "tool": report.get("tool"), "target": report.get("target"), "repository": report.get("repository"),

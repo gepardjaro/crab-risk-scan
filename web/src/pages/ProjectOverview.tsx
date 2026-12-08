@@ -3,7 +3,7 @@ import { useState } from "react";
 import { useAuth } from "../auth/AuthContext";
 import { CategoryBars, PolicySummary, SeverityCards, TopPackages, TopRules, TrendChart } from "../components/charts";
 import { useProject } from "../components/Layout";
-import { ScanTable } from "../components/scans";
+import { CoverageMarker, ScanTable } from "../components/scans";
 import { Empty, ErrorMessage, ExternalLink, Loading, Notice, StatusBadge } from "../components/ui";
 import { formatDate, shortId } from "../lib/format";
 import { useAsync } from "../lib/useAsync";
@@ -65,6 +65,7 @@ export default function ProjectOverview() {
             {latest ? (
               <>
                 <Link to={`/scans/${encodeURIComponent(String(latest.id))}`}>#{latest.id}</Link> <StatusBadge status={latest.status} />{" "}
+                <CoverageMarker scan={latest} />{" "}
                 <span className="mono">{shortId(latest.revision)}</span> {formatDate(latest.created_at)}
               </>
             ) : (
@@ -101,7 +102,7 @@ export default function ProjectOverview() {
               <h2 id="ppol-title">Policy status</h2>
               {posture ? (
                 <p>
-                  {behind ? "Posture scan" : "Latest scan"}: <StatusBadge status={posture.status} />
+                  {behind ? "Posture scan" : "Latest scan"}: <StatusBadge status={posture.status} /> <CoverageMarker scan={posture} />
                   {posture.policy.violations.length ? (
                     <span className="muted"> ({posture.policy.violations.map((v) => `${v.gate} ${v.count}`).join(", ")})</span>
                   ) : null}

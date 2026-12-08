@@ -30,7 +30,8 @@ scope found a risk. Counts precede policy filtering. Checkov and Trivy keep thei
 `parser_coverage` records the parser-backed SQL, Mojo and Jinja families the same way. `skipped` with
 `parser_not_installed` or `grammar_not_configured` means applicable files were present but not read; it
 fails the scan only with `--engines all`. Reports then say coverage is incomplete, SARIF adds a
-`coverage/skipped` notification, and the server's scan page lists the family under Coverage. Without the
+`coverage/skipped` notification, the server's scan page lists the family under Coverage, and the server's
+scan lists, project overview and dashboard mark the scan "coverage incomplete" (ScanSummary `coverage_complete`). Without the
 `compose` extra, `container_coverage.compose` is `skipped` with `parser_not_installed` in the same way, with
 the same report and SARIF treatment, and it fails the scan when Compose checks were explicitly requested
 (`--compose-hardening`, `--discover-images`, or a custom `--compose-admin-ports` list other than `none` or the default list). The server's scan page lists

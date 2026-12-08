@@ -593,7 +593,7 @@ class WorkerTests(Folder):
         with Listener(204, b"") as server:
             args = argparse.Namespace(server=server.url, token=TOKEN, name="unit", once=True, poll_interval=1,
                                       allow_git=False, scan_root=[], git_host=[], timeout=10,
-                                      network_policy=[offline])
+                                      network_policy=[offline], engine_manifest=None)
             with mock.patch("sys.stderr") as stderr:
                 self.assertEqual(worker_module.run(args), 2)
             self.assertIn("offline", "".join(str(call.args[0]) for call in stderr.write.call_args_list))

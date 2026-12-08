@@ -2,7 +2,7 @@ import { Link } from "react-router";
 import { useState } from "react";
 import { useAuth } from "../auth/AuthContext";
 import { CategoryBars, PolicySummary, SeverityCards, TopPackages, TopRules, TrendChart } from "../components/charts";
-import { NewerScan, SeverityInline } from "../components/scans";
+import { CoverageMarker, NewerScan, SeverityInline } from "../components/scans";
 import { Empty, ErrorMessage, Loading, StatusBadge } from "../components/ui";
 import { formatDate } from "../lib/format";
 import { useAsync } from "../lib/useAsync";
@@ -84,7 +84,9 @@ export default function Dashboard() {
                         <td>
                           <Link to={`/projects/${encodeURIComponent(project.key)}`}>{project.name}</Link>
                         </td>
-                        <td>{scan ? <StatusBadge status={scan.status} /> : <span className="muted">no scans</span>}</td>
+                        <td>{scan ? <>
+                          <StatusBadge status={scan.status} /> <CoverageMarker scan={scan} />
+                        </> : <span className="muted">no scans</span>}</td>
                         <td>{scan ? <SeverityInline counts={scan.counts} /> : "—"}</td>
                         <td>
                           {scan ? (

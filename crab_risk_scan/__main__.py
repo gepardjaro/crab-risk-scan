@@ -11,6 +11,7 @@ from .sbom import SBOM_FORMATS, SbomError, generate
 from .server import cli as server_cli
 
 REPORT_LIMIT = 64 * 1024 * 1024
+STRICT_FAILURES = ("integrity_failed", "manifest_outdated", "manifest_invalid", "version_unknown")
 
 
 def fail(command, message):
@@ -91,23 +92,27 @@ def run_gate(args):
 def run_engines_list(args):
     try:
         paths = dict(args.engine_path)
-        rows = engines.describe(paths)
+        manifest = pipeline.load_engine_manifest(args.engine_manifest, conflicts=bool(paths))
+        rows = engines.describe(paths, manifest=manifest)
     except (engines.EngineError, OSError, ValueError) as exc:
         return fail("engines", exc)
+    # In strict mode a recorded engine that fails verification or its probe fails the listing.
+    failed = manifest is not None and any(row["status"] in STRICT_FAILURES for row in rows)
     if args.json:
         print(json.dumps(rows, indent=2))
-        return 0
+        return 2 if failed else 0
     width = max(len(row["name"]) for row in rows)
     for row in rows:
         print(f"{row['name']:<{width}}  pinned {row['pinned'] or '-':<8}  found {row['version'] or '-':<8}  "
               f"{row['status']:<16}  {row['path'] or '-'}")
-    return 0
+    return 2 if failed else 0
 
 
 def run_engines_install(args):
     try:
         policy = netpolicy.load(args.network_policy)
-        results = engines.install(args.dest, args.engine or None, args.platform, policy=policy)
+        results = engines.install(args.dest, args.engine or None, args.platform, policy=policy,
+                                  manifest=args.manifest, pwsh=args.pwsh)
     except (engines.EngineError, OSError, netpolicy.PolicyError) as exc:
         return fail("engines install", exc)
     return 2 if any(status != "installed" for _, status, _ in results) else 0
@@ -119,9 +124,11 @@ def run_db_update(args):
         return fail("db update", "--cache-dir must be outside DIRECTORY")
     try:
         policy = netpolicy.load(args.network_policy)
+        manifest = pipeline.load_engine_manifest(args.engine_manifest, args.directory,
+                                                 conflicts=bool(args.engine_path))
         results = engines.update_databases(args.cache_dir, args.directory, engine_paths=dict(args.engine_path),
-                                           policy=policy)
-    except (engines.EngineError, OSError, netpolicy.PolicyError) as exc:
+                                           policy=policy, manifest=manifest)
+    except (engines.EngineError, OSError, ValueError) as exc:
         return fail("db update", exc)
     return 2 if any(status != "updated" for _, status, _ in results) else 0
 
@@ -132,7 +139,12 @@ def run_sbom(args):
         fmt = "spdx-json"
     fmt = fmt or "cyclonedx-json"
     try:
-        document = generate(args.directory, args.syft, [fmt], timeout=args.engine_timeout)[fmt]
+        manifest = pipeline.load_engine_manifest(args.engine_manifest, args.directory, conflicts=bool(args.syft))
+    except ValueError as exc:
+        return fail("sbom", exc)
+    try:
+        document = generate(args.directory, args.syft, [fmt], timeout=args.engine_timeout,
+                            manifest=manifest)[fmt]
         data = (json.dumps(document, indent=2) + "\n").encode("utf-8")
         if args.output:
             atomic_write(args.output, data, untrusted=(args.directory,))
@@ -174,10 +186,16 @@ def build_parser():
     add_policy_arguments(gate)
     gate.set_defaults(handler=run_gate)
 
-    tools = sub.add_parser("engines", help="list engines, resolved paths, versions and pinned versions")
+    # Without abbreviations: Python 3.11 matches the install options against these, and `--engine` would be
+    # ambiguous between --engine-path and --engine-manifest.
+    tools = sub.add_parser("engines", help="list engines, resolved paths, versions and pinned versions",
+                           allow_abbrev=False)
     tools.add_argument("--json", action="store_true", help="print JSON")
     tools.add_argument("--engine-path", type=pipeline.engine_path, action="append", default=[],
                        metavar="NAME=/abs/path", help="trusted executable for an engine (repeatable)")
+    tools.add_argument("--engine-manifest", type=Path, metavar="FILE",
+                       help="verify the recorded engines against this manifest (default: CRAB_ENGINE_MANIFEST); "
+                            "exit 2 when one fails")
     tools.set_defaults(handler=run_engines_list)
     tool_commands = tools.add_subparsers(dest="engines_command")
     install = tool_commands.add_parser("install", help="download pinned engines with SHA-256 verification")
@@ -185,6 +203,10 @@ def build_parser():
     install.add_argument("--engine", action="append", choices=engines.TOOLS, metavar="NAME",
                          help=f"engine to install (repeatable; default all): {', '.join(engines.TOOLS)}")
     install.add_argument("--platform", choices=engines.PLATFORMS, help="target platform (default: this host)")
+    install.add_argument("--manifest", type=Path, metavar="FILE",
+                         help="record the installed files in this engine manifest for strict mode")
+    install.add_argument("--pwsh", type=Path, metavar="PATH",
+                         help="absolute path of the PowerShell executable to record with PSScriptAnalyzer")
     install.add_argument("--network-policy", type=Path, action="append", default=[], metavar="FILE",
                          help="network policy that restricts the downloads (repeatable)")
     install.set_defaults(handler=run_engines_install)
@@ -198,6 +220,8 @@ def build_parser():
                         help="database cache (default: CRAB_CACHE_DIR or the user cache dir)")
     update.add_argument("--engine-path", type=pipeline.engine_path, action="append", default=[],
                         metavar="NAME=/abs/path", help="trusted executable for an engine (repeatable)")
+    update.add_argument("--engine-manifest", type=Path, metavar="FILE",
+                        help="run Trivy only from its verified installation (default: CRAB_ENGINE_MANIFEST)")
     update.add_argument("--network-policy", type=Path, action="append", default=[], metavar="FILE",
                         help="network policy that restricts the downloads (repeatable)")
     update.set_defaults(handler=run_db_update)
@@ -209,6 +233,8 @@ def build_parser():
     inventory.add_argument("--output", type=Path, help="write the SBOM atomically to a file")
     inventory.add_argument("--syft", type=Path, help="absolute path to a trusted Syft binary")
     inventory.add_argument("--engine-timeout", type=pipeline.positive_int, default=900, metavar="SECONDS")
+    inventory.add_argument("--engine-manifest", type=Path, metavar="FILE",
+                           help="run Syft only from its verified installation (default: CRAB_ENGINE_MANIFEST)")
     inventory.set_defaults(handler=run_sbom)
 
     sub.add_parser("rules", help="print the installed Opengrep rule-pack path").set_defaults(handler=run_rules)
