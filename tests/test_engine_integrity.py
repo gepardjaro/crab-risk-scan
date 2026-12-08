@@ -238,6 +238,7 @@ class GenerationAndStrictScanTests(Installation):
         }
         if os.name == "posix":
             cases["world-writable executable"] = lambda dest: (dest / "bin" / name).chmod(0o777)
+            cases["group-writable executable"] = lambda dest: (dest / "bin" / name).chmod(0o775)
 
             def substitute(dest):
                 copy = self.base / f"copy-{CANARY}"
@@ -542,6 +543,115 @@ class PowerShellTests(Installation):
         refused("was replaced by a link")
         self.assertEqual(marks(self.markers["pwsh"]), [])
 
+    @unittest.skipUnless(os.name == "posix", "POSIX ownership and modes")
+    def test_files_and_nested_folders_others_can_change_are_refused(self):
+        runtime, pwsh = self.module_installation()
+        previous = os.umask(0o002)
+        try:
+            # Nested module folders the installer creates stay protected even under a group-writable umask.
+            dest, manifest, _ = self.install(["psscriptanalyzer"], pwsh=pwsh)
+        finally:
+            os.umask(previous)
+        loaded = integrity.load(manifest, platform=self.platform)
+        engines.verify_engine(loaded, "psscriptanalyzer")
+        module = dest / "modules" / "PSScriptAnalyzer" / "1.24.0"
+        entries = {"nested module folder": (module / "en-US", 0o775),
+                   "module file": (module / "PSScriptAnalyzer.psd1", 0o664),
+                   "nested module file": (module / "en-US" / "about_PSScriptAnalyzer.help.txt", 0o664),
+                   "runtime file": (runtime / "System.Management.Automation.dll", 0o664),
+                   "runtime executable": (pwsh, 0o775)}
+        for case, (path, mode) in entries.items():
+            with self.subTest(case):
+                original = path.stat().st_mode & 0o7777
+                path.chmod(mode)
+                try:
+                    with self.assertRaises(integrity.IntegrityError) as caught:
+                        engines.verify_engine(loaded, "psscriptanalyzer")
+                    self.assertEqual(caught.exception.reason, "integrity_failed")
+                    self.assertIn("can be changed by other users", str(caught.exception))
+                finally:
+                    path.chmod(original)
+                engines.verify_engine(loaded, "psscriptanalyzer")
+        for case, path in {"module folder": module / "en-US", "module file": module / "PSScriptAnalyzer.psd1",
+                           "runtime file": runtime / "System.Management.Automation.dll"}.items():
+            with self.subTest(f"{case} owned by another user"), owned_by_another_user(path):
+                with self.assertRaises(integrity.IntegrityError) as caught:
+                    engines.verify_engine(loaded, "psscriptanalyzer")
+                self.assertIn("can be changed by other users", str(caught.exception))
+        engines.verify_engine(loaded, "psscriptanalyzer")
+        self.assertEqual(marks(self.markers["pwsh"]), [])
+
+    @unittest.skipUnless(os.name == "posix", "POSIX ownership and modes")
+    def test_an_executable_owned_by_another_user_is_refused(self):
+        dest, manifest, _ = self.install(["gitleaks"])
+        loaded = integrity.load(manifest, platform=self.platform)
+        engines.verify_engine(loaded, "gitleaks")
+        with owned_by_another_user(dest / "bin" / engines.executable_name("gitleaks")):
+            with self.assertRaises(integrity.IntegrityError) as caught:
+                engines.verify_engine(loaded, "gitleaks")
+        self.assertEqual(caught.exception.reason, "integrity_failed")
+        self.assertIn("executable can be changed by other users", str(caught.exception))
+
+
+class InterpreterLinkTests(unittest.TestCase):
+    """A virtual environment's link to its base interpreter leaves the tree: the target runs with the engine."""
+
+    @unittest.skipUnless(os.name == "posix", "POSIX ownership, modes and links")
+    def test_an_interpreter_link_target_others_can_change_is_refused(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        base = Path(folder.name).resolve()
+        os.chmod(base, 0o700)
+        interpreter = base / "python" / "bin" / "python3"
+        interpreter.parent.mkdir(parents=True, mode=0o755)
+        interpreter.parent.parent.chmod(0o755)
+        interpreter.write_bytes(b"#!/bin/sh\n")
+        interpreter.chmod(0o755)
+        venv = base / "venv"
+        (venv / "bin").mkdir(parents=True, mode=0o755)
+        venv.chmod(0o755)
+        os.symlink(interpreter, venv / "bin" / "python")
+        tree = integrity.snapshot(venv)
+        self.assertEqual(tree["bin/python"]["resolved"], str(interpreter))
+
+        def check():
+            integrity._check_tree(integrity._failure("bandit"), "virtual environment", venv, tree, integrity.Budget())
+
+        check()
+        for path, mode in ((interpreter, 0o775), (interpreter.parent, 0o775), (interpreter.parent.parent, 0o777)):
+            with self.subTest(path=path.name, mode=oct(mode)):
+                original = path.stat().st_mode & 0o7777
+                path.chmod(mode)
+                try:
+                    with self.assertRaises(integrity.IntegrityError) as caught:
+                        check()
+                    self.assertIn("links to a file that can be changed by other users", str(caught.exception))
+                finally:
+                    path.chmod(original)
+                check()
+        with owned_by_another_user(interpreter), self.assertRaises(integrity.IntegrityError):
+            check()
+        check()
+
+
+@contextlib.contextmanager
+def owned_by_another_user(path):
+    """Report `path` as owned by an account that is neither root nor this user. Changing the owner for real
+    needs root, so the test replaces the uid in what os.lstat returns for that one path."""
+    real = os.lstat
+    stranger = 65534 if os.geteuid() != 65534 else 65533
+
+    def lstat(candidate, *args, **kwargs):
+        info = real(candidate, *args, **kwargs)
+        if os.path.abspath(candidate) != os.path.abspath(path):
+            return info
+        values = list(info[:10])
+        values[4] = stranger
+        return os.stat_result(values)
+
+    with mock.patch.object(integrity.os, "lstat", lstat):
+        yield
+
 
 class PipEngineTests(Installation):
     def test_virtual_environment_is_recorded_and_verified(self):
@@ -555,7 +665,15 @@ class PipEngineTests(Installation):
                                 encoding="utf-8")
         with mock.patch.object(engines, "pip_requirements", return_value=requirements), \
                 mock.patch.dict(os.environ, {"PIP_NO_INDEX": "1", "PIP_FIND_LINKS": str(wheels)}):
-            dest, manifest, _ = self.install(["bandit"])
+            try:
+                dest, manifest, _ = self.install(["bandit"])
+            except engines.EngineError as exc:
+                # Hosts whose base interpreter others can change (GitHub's Ubuntu runners make
+                # /opt/hostedtoolcache writable by everyone) cannot record a pip engine for strict mode.
+                if integrity.protected(os.path.realpath(getattr(sys, "_base_executable", sys.executable))):
+                    raise
+                self.assertIn("virtual environment links to a file that can be changed by other users", str(exc))
+                self.skipTest("the base interpreter of this host can be changed by other users")
             record = json.loads(manifest.read_text(encoding="utf-8"))["engines"]["bandit"]
             tree = record["trees"]["venvs/bandit"]
             self.assertTrue(any(path.endswith("crabfakebandit.py") for path in tree))

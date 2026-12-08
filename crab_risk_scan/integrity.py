@@ -44,6 +44,12 @@ def local_path(path):
     return not (len(text) >= 2 and text[0] in "\\/" and text[1] in "\\/")
 
 
+def _exposed(info):
+    """POSIX: another account can change the entry, because it belongs to neither root nor this user or its
+    group or other users may write to it. Strict mode applies this to every recorded file and folder."""
+    return os.name == "posix" and (info.st_uid not in (0, os.geteuid()) or bool(info.st_mode & 0o022))
+
+
 def protected(path):
     """POSIX: True if the file and every directory above it, by name and after resolving links, belong to
     root or this user and cannot be changed by others (sticky directories such as /tmp excepted)."""
@@ -59,11 +65,10 @@ def protected(path):
                 info = os.lstat(current)
             except OSError:
                 return False
-            if info.st_uid not in (0, os.geteuid()):
-                return False
-            writable = info.st_mode & 0o022
-            if writable and not (stat.S_ISDIR(info.st_mode) and info.st_mode & stat.S_ISVTX) \
-                    and not stat.S_ISLNK(info.st_mode):
+            # A link's own mode is meaningless and a sticky folder lets others add only their own entries:
+            # for both, only the owner counts.
+            exempt = stat.S_ISLNK(info.st_mode) or stat.S_ISDIR(info.st_mode) and info.st_mode & stat.S_ISVTX
+            if info.st_uid not in (0, os.geteuid()) or not exempt and _exposed(info):
                 return False
             parent = os.path.dirname(current)
             if parent == current:
@@ -280,7 +285,7 @@ def _directory(fail, role, path):
         fail(role, "is missing")
     if _kind(info) != "dir":
         fail(role, "was replaced by a link or another file")
-    if os.name == "posix" and (info.st_uid not in (0, os.geteuid()) or info.st_mode & 0o022):
+    if _exposed(info):
         fail(role, "can be changed by other users")
 
 
@@ -301,8 +306,8 @@ def _check(fail, role, path, expected, budget):
         fail(role, "was replaced by a link or another file")
     if actual != expected:
         fail(role, "changed since the manifest was written")
-    if os.name == "posix" and os.lstat(path).st_mode & 0o002:
-        fail(role, "is writable by other users")
+    if _exposed(os.lstat(path)):
+        fail(role, "can be changed by other users")
 
 
 def _check_tree(fail, role, root, expected, budget):
@@ -318,8 +323,8 @@ def _check_tree(fail, role, root, expected, budget):
                                            for relative, (_, info) in actual.items()):
         fail(role, "has an unexpected, missing or replaced entry")
     for relative, (path, info) in actual.items():
-        if os.name == "posix" and info.st_mode & 0o002 and _kind(info) != "link":
-            fail(role, "is writable by other users")
+        if _kind(info) != "link" and _exposed(info):
+            fail(role, "can be changed by other users")
         record = expected[relative]
         try:
             if record["type"] == "file":
@@ -331,6 +336,10 @@ def _check_tree(fail, role, root, expected, budget):
             raise
         except (ValueError, OSError):
             fail(role, "changed since the manifest was written")
+        # A link out of the tree (a venv's base interpreter) runs as part of the engine: the file and every
+        # folder above it must be as protected as the installation.
+        if "resolved" in record and not protected(record["resolved"]):
+            fail(role, "links to a file that can be changed by other users")
 
 
 # --- Loading ------------------------------------------------------------------------------------
@@ -446,7 +455,7 @@ def load(path, *, platform, target=None):
             info = os.fstat(stream.fileno())
             if not stat.S_ISREG(info.st_mode) or info.st_size > MANIFEST_LIMIT:
                 raise _invalid("not a regular file within the size limit")
-            if os.name == "posix" and (info.st_uid not in (0, os.geteuid()) or info.st_mode & 0o022):
+            if _exposed(info):
                 raise _invalid("the manifest or a folder above it can be changed by other users")
             data = stream.read(MANIFEST_LIMIT + 1)
     except OSError:

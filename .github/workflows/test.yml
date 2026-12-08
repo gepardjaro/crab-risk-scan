@@ -83,6 +83,9 @@ jobs:
           c++ -shared "$RUNNER_TEMP/parser.o" "$RUNNER_TEMP/scanner.o" -o "$RUNNER_TEMP/mojo.so"
           rm -rf .ci
           echo "CRAB_MOJO_GRAMMAR=$RUNNER_TEMP/mojo.so" >> "$GITHUB_ENV"
+      - name: Keep the base interpreter of the pip engines out of other users' reach
+        # The runner image makes the tool cache writable by everyone; strict mode refuses such an interpreter.
+        run: sudo chmod -R go-w "$RUNNER_TOOL_CACHE"
       - name: Install the pinned engines with checksum verification
         run: |
           crab-risk-scan engines install --dest "$RUNNER_TEMP/engines" --manifest "$RUNNER_TEMP/engines-manifest.json"

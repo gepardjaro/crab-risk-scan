@@ -994,7 +994,7 @@ def _make_folders(path):
 
 def _write_file(path, stream, mode):
     """Write atomically and return the manifest record of the bytes written."""
-    path.parent.mkdir(parents=True, exist_ok=True)
+    _make_folders(path.parent)
     handle, temp = tempfile.mkstemp(dir=path.parent, prefix=".crab-")
     digest, size = hashlib.sha256(), 0
     try:
@@ -1128,7 +1128,7 @@ def _install_pip(tool, entry, dest, opener=urllib.request.urlopen, policy=netpol
         written = _write_file(shim, io.BytesIO(script.encode()), 0o755)
     try:
         if os.name == "posix":
-            _drop_other_write(venv)
+            _drop_shared_write(venv)
         tree = integrity.snapshot(venv) if record else None
     except ValueError:
         raise EngineError("the virtual environment holds links or files that cannot be recorded") from None
@@ -1138,15 +1138,16 @@ def _install_pip(tool, entry, dest, opener=urllib.request.urlopen, policy=netpol
     return shim, {"files": {f"bin/{shim.name}": written}, "trees": {f"venvs/{tool}": tree}}
 
 
-def _drop_other_write(root):
-    """`venv` copies its scripts with the interpreter's file modes, and some interpreter builds ship them
-    world-writable. The tree is still private here, so clearing the bit leaves nothing others changed."""
+def _drop_shared_write(root):
+    """`venv` and pip create files and folders under the umask, and some interpreter builds ship scripts
+    world-writable. Strict mode refuses anything group or other users can write. The tree is still private
+    here, so clearing the bits leaves nothing others changed."""
     for folder, dirs, files in os.walk(root):
         for name in dirs + files:
             path = os.path.join(folder, name)
             info = os.lstat(path)
-            if not stat.S_ISLNK(info.st_mode) and info.st_mode & 0o002:
-                os.chmod(path, stat.S_IMODE(info.st_mode) & ~0o002)
+            if not stat.S_ISLNK(info.st_mode) and info.st_mode & 0o022:
+                os.chmod(path, stat.S_IMODE(info.st_mode) & ~0o022)
 
 
 def _windows_launcher(venv, python, script):
