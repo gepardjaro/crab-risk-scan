@@ -15,6 +15,7 @@ from pathlib import Path
 
 from .evidence import array, mapping, network_path, reject_constant
 from .image_targets import reference
+from .image_provenance import history_indices
 
 _OCI = "application/vnd.oci.image."
 _MANIFEST = _OCI + "manifest.v1+json"
@@ -35,6 +36,7 @@ _MAX_NAME = 4096
 _STRUCT_KEYS = {key.casefold(): key for key in (
     "imageLayoutVersion", "schemaVersion", "mediaType", "artifactType", "subject", "manifests", "config",
     "layers", "digest", "size", "urls", "data", "platform", "os", "architecture", "rootfs", "type", "diff_ids", "User",
+    "history",
 )}
 
 
@@ -141,6 +143,7 @@ class Image:
     root: bool
     reason: str | None
     archive: Path | None
+    layers: tuple = ()  # Populated only after verification of the original layer bytes and DiffIDs.
 
 
 @contextmanager
@@ -469,6 +472,7 @@ def _layer(reader, layer, diff_id, archive, name):
                 size = kept.tell()
                 kept.seek(0)
                 _add(archive, name, kept, size)
+        return "sha256:" + checksum.hexdigest()
 
 
 def _inspect(reader, selector, output, verify):
@@ -492,6 +496,15 @@ def _inspect(reader, selector, output, verify):
             raise _Unsupported
         platform += "/" + config["variant"]
     image = Image(digest, "manifest" if oci else "config", _hash(raw), platform, tags, root, reason, output)
+    verified = []
+    history = history_indices(config, len(ids))
+
+    def layer_record(index, stored, diff_id):
+        row = {"index": index, "stored_digest": stored, "diff_id": diff_id}
+        if index in history:
+            row["history_index"] = history[index]
+        verified.append(row)
+
     if output:
         with tarfile.open(output, "x", format=tarfile.USTAR_FORMAT) as archive:
             config_name = image.config_digest[7:] + ".json"
@@ -499,13 +512,15 @@ def _inspect(reader, selector, output, verify):
             names = []
             for index, (layer, diff_id) in enumerate(zip(layers, ids)):
                 name = f"{index:064x}/layer.tar"
-                _layer(reader, layer, diff_id, archive, name)
+                stored = _layer(reader, layer, diff_id, archive, name)
+                layer_record(index, stored, diff_id)
                 names.append(name)
             manifest = json.dumps([{"Config": config_name, "RepoTags": [], "Layers": names}]).encode()
             _add(archive, "manifest.json", io.BytesIO(manifest), len(manifest))
     elif verify or not oci:
-        for layer, diff_id in zip(layers, ids):
-            _layer(reader, layer, diff_id, None, None)
+        for index, (layer, diff_id) in enumerate(zip(layers, ids)):
+            layer_record(index, _layer(reader, layer, diff_id, None, None), diff_id)
+    image.layers = tuple(verified)
     return image
 
 

@@ -6,8 +6,10 @@ from dataclasses import dataclass, field
 from datetime import date
 from pathlib import Path
 
-from . import __version__, enrich, ownership as owners
+from . import __version__, enrich, image_comparison, ownership as owners
+from . import rendered_compose, runtime_bench
 from .compose import unevaluated_rules
+from .image_provenance import ORIGINS
 from .evidence import CATEGORIES, INVALID, LEVELS, exception_eligible, fingerprint, load_json, purl_key, text, token
 from .triage import groups, relink
 
@@ -18,7 +20,7 @@ STATUSES = ("accepted", "false_positive", "not_affected")
 JUSTIFICATIONS = ("code_not_present", "code_not_reachable", "requires_configuration", "requires_dependency",
                   "requires_environment", "protected_by_compiler", "protected_at_runtime",
                   "protected_at_perimeter", "protected_by_mitigating_control")
-GATES = ("secrets", "malicious", "kev", "epss", "licenses", "max")
+GATES = ("secrets", "malicious", "kev", "epss", "licenses", "max", "image_origin")
 RULE_KEY = re.compile(r"[\w@.+:~^!-]{1,256}/[\w@.+:/~^!-]{1,256}", re.ASCII)
 FINGERPRINT = re.compile(r"[0-9a-f]{64}")
 DATE = re.compile(r"\d{4}-\d{2}-\d{2}")
@@ -52,7 +54,7 @@ class Policy:
     new_only: bool = False
     include_review: bool = True
     gates: dict = field(default_factory=lambda: {"secrets": True, "malicious": True, "kev": True, "epss": None,
-                                                 "licenses": True, "max": {}})
+                                                 "licenses": True, "max": {}, "image_origin": {}})
     disabled: frozenset = frozenset()
     severity: dict = field(default_factory=dict)
     deny: frozenset = frozenset()
@@ -120,6 +122,11 @@ def parse_policy(doc):
         for level, limit in gates["max"].items():
             require(type(limit) is int and limit >= 0, reason, "gates.max limits must be non-negative integers")
         result.gates["max"] = dict(gates["max"])
+    if "image_origin" in gates:
+        only_keys(gates["image_origin"], ORIGINS, reason, "gates.image_origin")
+        for origin, level in gates["image_origin"].items():
+            require(level in LEVELS, reason, "gates.image_origin values must be severities")
+            result.gates["image_origin"][origin] = level
     rules = doc.get("rules", {})
     only_keys(rules, ("disabled", "severity"), reason, "rules")
     disabled = string_list(rules.get("disabled", []), reason, "rules.disabled")
@@ -222,6 +229,8 @@ def fixed_entry(hit):
             or entry["category"] not in CATEGORIES.values()
             or not (entry["line"] is None or (type(entry["line"]) is int and entry["line"] >= 1))):
         raise ValueError("invalid base finding")
+    if hit["producer"] == "crab" and hit.get("framework") == "compose-rendered":
+        entry["framework"] = "compose-rendered"
     if hit["producer"] == "checkov" and "framework" in hit:
         entry["framework"] = token(hit["framework"])
     if hit.get("package") is not None:
@@ -239,6 +248,16 @@ def same_target(base, head):
                 and base.get("repository") == head.get("repository"))
 
 
+def builtin_unevaluated(head):
+    """True when a built-in family was skipped for a missing parser or partly unparsed (SQL in
+    another dialect): the scan holds no evidence for that family's findings."""
+    return (any(scope["status"] == "partial"
+                or (scope["status"] == "skipped" and scope["reasons"] != ["not_applicable"])
+                for scope in head.get("parser_coverage", {}).values())
+            or "parser_not_installed" in head.get("container_coverage", {}).get("compose", {})
+            .get("reasons", []))
+
+
 def comparable_scopes(base, head):
     """Comparable (producer, framework) pairs; only Checkov subdivides by framework."""
     if (not same_target(base, head)
@@ -247,14 +266,7 @@ def comparable_scopes(base, head):
         return set()
     blocked = {e.get("producer", "crab") for e in head["errors"]}
     covered = set()
-    # A built-in family skipped for a missing parser, or partly unparsed (SQL in another dialect),
-    # has no evidence that its findings were fixed.
-    unevaluated = (any(scope["status"] == "partial"
-                       or (scope["status"] == "skipped" and scope["reasons"] != ["not_applicable"])
-                       for scope in head.get("parser_coverage", {}).values())
-                   or "parser_not_installed" in head.get("container_coverage", {}).get("compose", {})
-                   .get("reasons", []))
-    if base.get("tool") == head.get("tool") and "crab" not in blocked and not unevaluated:
+    if base.get("tool") == head.get("tool") and "crab" not in blocked and not builtin_unevaluated(head):
         covered.add(("crab", None))
     for producer in {entry["producer"] for entry in head["imports"]} - blocked:
         old = [e for e in base.get("imports", []) if e["producer"] == producer]
@@ -283,7 +295,8 @@ def verified_absence(finding, covered, stable, disabled):
     producer = finding["producer"]
     scope = (producer, finding.get("framework") if producer == "checkov" else None)
     return (finding["fingerprint"] in stable and scope in covered and finding["rule"] != LICENSE_RULE
-            and finding["category"] != "container" and f"{finding['producer']}/{finding['rule']}" not in disabled)
+            and finding["category"] != "container" and finding.get("framework") != "compose-rendered"
+            and f"{finding['producer']}/{finding['rule']}" not in disabled)
 
 
 def load_base(value):
@@ -438,6 +451,10 @@ def evaluate(report, *, policy=None, exceptions=None, fail_on=None, new_since=No
     `ownership` is an ownership.Settings. Without it, a report that already has ownership keeps the
     per-finding values and only its summary is recomputed; a report without ownership stays without it."""
     errors = report["errors"]
+    # Comparison gate errors are not scan evidence. Recompute them below.
+    errors[:] = [error for error in errors if error not in (
+        {"reason": "image_baseline_unverified"}, {"reason": "rendered_compose_baseline_unverified"},
+        {"reason": "runtime_bench_baseline_unverified"})]
     today = today or date.today()
     previous = report.get("policy") or {}
     rules = Policy()
@@ -538,20 +555,64 @@ def evaluate(report, *, policy=None, exceptions=None, fail_on=None, new_since=No
         covered = comparable_scopes(base_report, report) if identified else set()
         stable = stable_ids(base_report["findings"])
         same = stable & stable_ids(kept) if identified else set()
+        old_same, new_same, image_fixed, comparison_images = set(same), set(same), set(), None
+        if base_report.get("image_archives") or report.get("image_archives"):
+            old_same -= {f["fingerprint"] for f in base_report["findings"] if f.get("image_digest")}
+            new_same -= {f["fingerprint"] for f in kept if f.get("image_digest")}
+            comparison_images, matched_old, matched_new, image_fixed = image_comparison.compare(
+                base_report, report, kept, identified)
+            old_same.update(matched_old)
+            new_same.update(matched_new)
+        rendered_requested = "rendered_compose" in base_report or "rendered_compose" in report
+        rendered_ok = identified and rendered_requested and rendered_compose.comparable(base_report, report)
+        if rendered_requested and not rendered_ok:
+            old_same -= {f["fingerprint"] for f in base_report["findings"] if f.get("framework") == "compose-rendered"}
+            new_same -= {f["fingerprint"] for f in kept if f.get("framework") == "compose-rendered"}
+        runtime_requested = "runtime_assessments" in base_report or "runtime_assessments" in report
+        runtime_ok = identified and runtime_requested and runtime_bench.comparable(base_report, report)
+        if runtime_requested and not runtime_ok:
+            old_same -= {f["fingerprint"] for f in base_report["findings"] if f.get("producer") == runtime_bench.PRODUCER}
+            new_same -= {f["fingerprint"] for f in kept if f.get("producer") == runtime_bench.PRODUCER}
         for hit in kept:
-            hit["new"] = hit["fingerprint"] not in same
-        missing = sorted((e for k, e in base.items() if k not in same), key=sort_key)
+            hit["new"] = hit["fingerprint"] not in new_same
+        missing = sorted((e for k, e in base.items() if k not in old_same), key=sort_key)
         fixed, unverified = [], []
         # A configurable Compose rule that the head did not run cannot show that its finding was fixed.
         skipped = disabled_rules | unevaluated_rules(base_report, report)
         for entry in missing:
-            bucket = fixed if verified_absence(entry, covered, stable, skipped) else unverified
+            image = entry["fingerprint"] in image_fixed and f"{entry['producer']}/{entry['rule']}" not in skipped
+            if entry["producer"] == runtime_bench.PRODUCER:
+                verified = False
+            elif entry.get("framework") == "compose-rendered":
+                verified = rendered_ok and f"{entry['producer']}/{entry['rule']}" not in disabled_rules
+            else:
+                verified = image or verified_absence(entry, covered, stable, skipped)
+            bucket = fixed if verified else unverified
             bucket.append(entry)
         report["comparison"] = {"base_revision": base_revision, "new": sum(f["new"] for f in kept),
                                 "unchanged": sum(not f["new"] for f in kept), "fixed": fixed, "unverified": unverified}
+        if comparison_images is not None:
+            report["comparison"]["images"] = comparison_images
+        if rendered_requested:
+            report["comparison"]["rendered_compose"] = "comparable" if rendered_ok else "unverified"
+        if runtime_requested:
+            report["comparison"]["runtime_bench"] = "comparable" if runtime_ok else "unverified"
     elif "comparison" in report:
         report["comparison"]["new"] = sum(bool(f.get("new")) for f in kept)
         report["comparison"]["unchanged"] = sum(not f.get("new") for f in kept)
+
+    # New-only image gates require both comparable scopes, even when the candidate reports zero findings.
+    image_evidence = report.get("comparison", {}).get("images")
+    if rules.new_only and image_evidence is not None and any(
+            image_evidence.get(scope) != "comparable" for scope in ("configuration", "packages")):
+        if not any(e.get("reason") == "image_baseline_unverified" for e in errors):
+            errors.append({"reason": "image_baseline_unverified"})
+
+    if rules.new_only and report.get("comparison", {}).get("rendered_compose") == "unverified":
+        errors.append({"reason": "rendered_compose_baseline_unverified"})
+
+    if rules.new_only and report.get("comparison", {}).get("runtime_bench") == "unverified":
+        errors.append({"reason": "runtime_bench_baseline_unverified"})
 
     # 5. Gates.
     considered = [f for f in kept if not f["suppressed"]
@@ -573,6 +634,14 @@ def evaluate(report, *, policy=None, exceptions=None, fail_on=None, new_since=No
         count = sum(1 for f in considered if matches(f)) if enabled else 0
         if count:
             violations.append({"gate": name, "count": count})
+    for origin in ORIGINS:
+        if origin in gates["image_origin"]:
+            limit = LEVELS.index(gates["image_origin"][origin])
+            count = sum(bool(f.get("image_digest")) and f.get("risk_type") == "vulnerability"
+                        and f.get("image_origin", {}).get("status", "unknown") == origin
+                        and LEVELS.index(f["severity"]) <= limit for f in considered)
+            if count:
+                violations.append({"gate": "image_origin:" + origin, "count": count})
     for level in LEVELS:
         if level in gates["max"]:
             count = sum(f["severity"] == level for f in considered)

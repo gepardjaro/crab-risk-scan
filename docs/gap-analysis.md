@@ -18,7 +18,7 @@ The roadmap lived in commit `3e89065` (`docs/coverage.md` and the milestones in 
 | SQL injection rules in host languages | Missing | Only `CRAB-SQL-001` (GRANT to PUBLIC) |
 | Mojo Python-interop inventory | Missing | None |
 | HTML templates, inline scripts and host-file mapping | Missing | Standalone markup only |
-| Bash Opengrep rules and here-document, shebang-only and intentional-splitting fixtures | Missing | Four ShellCheck codes and one live fixture |
+| Bash Opengrep rules and here-document and intentional-splitting fixtures | Missing | Four ShellCheck codes and two live fixtures, one for shebang-only scripts |
 | PowerShell dynamic invocation and remoting | Missing | The exporter selects one rule |
 | Terraform provider field, explicit unknown status for unresolved modules and variables, Kubernetes | Missing or untested | Terraform fixtures only |
 | Inventory gaps for missing catalogers, Terraform module, PowerShell Gallery and Mojo identities | Missing | `package_url()` knows npm, PyPI and Cargo |

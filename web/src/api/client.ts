@@ -317,6 +317,10 @@ export class ApiClient {
   projectDashboard(key: string, days = 30): Promise<ProjectDashboard> {
     return this.request("GET", `/projects/${seg(key)}/dashboard`, { query: { days } });
   }
+  /** Make a scan the project's posture scan, whose figures dashboards show. */
+  setPosture(key: string, scanId: number | string): Promise<Project> {
+    return this.request("PUT", `/projects/${seg(key)}/posture`, { body: { scan_id: scanId } });
+  }
 
   // Members
   members(key: string): Promise<Page<Member>> {
