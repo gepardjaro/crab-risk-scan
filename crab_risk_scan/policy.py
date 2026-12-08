@@ -529,6 +529,8 @@ def evaluate(report, *, policy=None, exceptions=None, fail_on=None, new_since=No
                 hit["exception"] = dict(entry)
     stale = sorted(set(carried_stale) | (set(entries) - matched))
 
+    from . import runtime_bench
+
     # 4. Comparison with a base report.
     if "base" in loaded:
         base_revision, base, base_report = loaded["base"]
@@ -538,6 +540,11 @@ def evaluate(report, *, policy=None, exceptions=None, fail_on=None, new_since=No
         covered = comparable_scopes(base_report, report) if identified else set()
         stable = stable_ids(base_report["findings"])
         same = stable & stable_ids(kept) if identified else set()
+        runtime_requested = "runtime_assessments" in base_report or "runtime_assessments" in report
+        runtime_ok = identified and runtime_requested and runtime_bench.comparable(base_report, report)
+        if runtime_requested and not runtime_ok:
+            same -= {f["fingerprint"] for f in [*base_report["findings"], *kept]
+                     if f.get("producer") == runtime_bench.PRODUCER}
         for hit in kept:
             hit["new"] = hit["fingerprint"] not in same
         missing = sorted((e for k, e in base.items() if k not in same), key=sort_key)
@@ -549,6 +556,10 @@ def evaluate(report, *, policy=None, exceptions=None, fail_on=None, new_since=No
             bucket.append(entry)
         report["comparison"] = {"base_revision": base_revision, "new": sum(f["new"] for f in kept),
                                 "unchanged": sum(not f["new"] for f in kept), "fixed": fixed, "unverified": unverified}
+        if runtime_requested:
+            report["comparison"]["runtime_bench"] = "comparable" if runtime_ok else "unverified"
+        if runtime_requested and not runtime_ok and rules.new_only:
+            errors.append({"reason": "runtime_bench_baseline_unverified"})
     elif "comparison" in report:
         report["comparison"]["new"] = sum(bool(f.get("new")) for f in kept)
         report["comparison"]["unchanged"] = sum(not f.get("new") for f in kept)

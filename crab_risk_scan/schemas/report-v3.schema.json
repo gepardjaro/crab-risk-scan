@@ -20,6 +20,7 @@
     "repository": {"anyOf": [{"$ref": "#/$defs/httpUri"}, {"type": "null"}]},
     "files_scanned": {"type": "integer", "minimum": 0},
     "image_targets": {"type": "array", "maxItems": 4096, "items": {"$ref": "#/$defs/imageTarget"}},
+    "runtime_assessments": {"type": "array", "maxItems": 16, "items": {"$ref": "#/$defs/runtimeAssessment"}},
     "image_archives": {"type": "array", "maxItems": 16, "items": {"$ref": "#/$defs/imageArchive"}},
     "container_coverage": {
       "type": "object", "additionalProperties": false,
@@ -27,6 +28,7 @@
       "properties": {
         "dockerfile": {"$ref": "#/$defs/containerScope"},
         "compose": {"$ref": "#/$defs/composeScope"},
+        "runtime-bench": {"$ref": "#/$defs/containerScope"},
         "image-config": {"$ref": "#/$defs/containerScope"}
       }
     },
@@ -49,6 +51,27 @@
     "errors": {"type": "array", "items": {"$ref": "#/$defs/error"}}
   },
   "$defs": {
+    "runtimeTarget": {"type": "string", "pattern": "^(host|workload):[a-z0-9][a-z0-9._-]{0,63}$"},
+    "runtimeCheck": {"type": "string", "pattern": "^([1-8]|c)([.][0-9]{1,3}){1,4}$"},
+    "runtimeAssessment": {
+      "type": "object", "additionalProperties": false,
+      "required": ["target", "producer", "version", "start", "end", "status", "expected", "checks", "reasons"],
+      "properties": {
+        "target": {"$ref": "#/$defs/runtimeTarget"}, "producer": {"const": "docker-bench-security"},
+        "version": {"const": "1.6.0"}, "start": {"type": "integer", "minimum": 1},
+        "end": {"type": "integer", "minimum": 1}, "status": {"enum": ["complete", "partial"]},
+        "expected": {"type": "array", "maxItems": 1024, "uniqueItems": true, "items": {"$ref": "#/$defs/runtimeCheck"}},
+        "checks": {"type": "array", "maxItems": 1024, "items": {"type": "object", "additionalProperties": false,
+          "required": ["id", "result"], "properties": {"id": {"$ref": "#/$defs/runtimeCheck"},
+          "result": {"enum": ["PASS", "WARN", "INFO", "NOTE"]}}}},
+        "reasons": {"type": "array", "items": {"$ref": "#/$defs/identifier"}}
+      }
+    },
+    "runtimeFinding": {
+      "type": "object", "additionalProperties": false, "required": ["target", "check", "scope", "version"],
+      "properties": {"target": {"$ref": "#/$defs/runtimeTarget"}, "check": {"$ref": "#/$defs/runtimeCheck"},
+        "scope": {"enum": ["host", "runtime"]}, "version": {"const": "1.6.0"}}
+    },
     "serviceName": {"type": "string", "pattern": "^[a-z0-9][a-z0-9._-]{0,63}(?!\\n)$"},
     "owner": {"type": "string", "maxLength": 256,
               "pattern": "^(?:@[A-Za-z0-9][A-Za-z0-9-]{0,38}(?:/[A-Za-z0-9][A-Za-z0-9._-]{0,99})?|[A-Za-z0-9._%+-]{1,64}@[A-Za-z0-9-]{1,63}(?:\\.[A-Za-z0-9-]{1,63})+)(?!\\n)$"},
@@ -162,6 +185,7 @@
         "targets": {"type": "integer", "minimum": 0},
         "findings": {"type": "integer", "minimum": 0},
         "reasons": {"type": "array", "uniqueItems": true, "items": {"$ref": "#/$defs/identifier"}},
+        "runtime_assessment": {"$ref": "#/$defs/runtimeFinding"},
         "image_digest": {"type": "string", "pattern": "^sha256:[0-9a-f]{64}(?!\\n)$"}
       }
     },
@@ -380,6 +404,7 @@
       "required": ["base_revision", "new", "unchanged", "fixed"],
       "properties": {
         "base_revision": {"$ref": "#/$defs/nullableIdentifier"},
+        "runtime_bench": {"enum": ["comparable", "unverified"]},
         "new": {"type": "integer", "minimum": 0},
         "unchanged": {"type": "integer", "minimum": 0},
         "unverified": {"$ref": "#/$defs/comparison/properties/fixed"},

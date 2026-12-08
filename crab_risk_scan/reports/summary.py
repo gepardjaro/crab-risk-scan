@@ -159,6 +159,9 @@ def line_span(finding):
 
 
 def location(finding):
+    runtime = finding.get("runtime_assessment")
+    if runtime:
+        return f'{runtime["target"]} ({runtime["scope"]}, check {runtime["check"]})'
     path = checkout_path(finding)
     if path:
         span = line_span(finding)

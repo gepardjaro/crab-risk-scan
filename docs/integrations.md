@@ -353,3 +353,20 @@ with the operator's normal `docker compose config` invocation. Save the rendered
 output as `compose.yaml` in a separate private directory and scan that directory.
 Rendered files may contain secrets. Keep them out of source control and reports.
 Each result describes only the configuration scanned.
+
+
+### Saved Docker Bench for Security evidence
+
+CRAB imports the JSON produced by [Docker Bench for Security 1.6.0](https://github.com/docker/docker-bench-security/blob/v1.6.0/functions/output_lib.sh); other versions and the text log are not accepted. Generate and protect the artifact separately with an authorized collector. CRAB does not run Docker Bench, communicate with Docker or mount its socket. For example:
+
+```sh
+crab-risk-scan scan ./checkout --engines none \
+  --docker-bench /trusted/bench.log.json \
+  --docker-bench-target host:node-a \
+  --docker-bench-expect 2.2,5.4 \
+  --docker-bench-max-age 30
+```
+
+The operator assigns a stable, nonsecret host or workload identity. This is not cryptographic proof of host identity or collection authenticity. An explicit check set is required for complete coverage; a filtered report cannot prove a missing check passed. INFO and NOTE are unverified, not PASS. Missing expected checks, stale or future timestamps, invalid format and conflicting/multiple assessments produce partial coverage and exit 2. Duplicate sanitized assessments are deduplicated. The input must be a regular file outside the scanned checkout, at most 4 MiB. Only validated check IDs, results, collection timestamps, producer version and the operator label are stored; descriptions, details, items, remediation, file names and raw output are discarded. Do not put secrets in identity labels.
+
+WARN creates a medium-severity review observation in the container category, not a confirmed CVE. Section 4/5 checks are runtime-collection evidence, not offline image scan evidence; other sections are host configuration evidence. A service-map entry matching the identity suffix (e.g. node-a) assigns owners without inventing checkout paths. The original host-specific check IDs and results remain under runtime_assessments; there is a separate runtime-bench coverage scope. Runtime fingerprints include the identity and benchmark version. Baselines require the same repository/target, matching host/workload identity and explicit check coverage. Absent runtime findings remain unverified; they are never automatically marked fixed. New-only gating fails closed on incomparable runtime baselines.
