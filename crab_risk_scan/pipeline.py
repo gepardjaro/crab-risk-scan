@@ -4,13 +4,12 @@ import importlib.util
 import os
 import stat
 import sys
-import tempfile
 from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from . import engines, integrity, netpolicy, reports
+from . import engines, integrity, netpolicy, rawreports, reports
 from .compose import (DEFAULT_ADMIN_PORTS, ComposeSettings, inspect_compose, is_compose, parse_admin_ports,
                       parse_hardening)
 from .evidence import LEVELS, token
@@ -74,6 +73,7 @@ class ScanOptions:
     network_policy: netpolicy.NetworkPolicy | None = None
     compose: ComposeSettings = field(default_factory=ComposeSettings)
     engine_manifest: integrity.Manifest | None = None
+    keep_raw: Path | None = None
 
 
 @dataclass
@@ -81,6 +81,8 @@ class ScanResult:
     report: dict
     sboms: dict[str, dict]
     exit_code: int
+    raw_error: str | None = None
+    raw_folder: Path | None = None
 
 
 def _scope(reason="not_applicable"):
@@ -382,6 +384,9 @@ def add_scan_arguments(parser):
                      help="per-engine timeout (default 900)")
     run.add_argument("--mojo-grammar", type=Path, metavar="PATH",
                      help="absolute path to a trusted Mojo grammar library")
+    run.add_argument("--keep-raw", type=Path, metavar="DIR",
+                     help="copy each engine's raw report into DIR, a new private directory, for debugging; "
+                          "the files can contain source and secret context: never publish them")
     add_output_arguments(parser)
 
 
@@ -431,6 +436,10 @@ def options_from_args(args):
         raise ValueError("--engine-path lists an engine more than once")
     if args.cache_dir and args.cache_dir.resolve().is_relative_to(directory.resolve()):
         raise ValueError("--cache-dir must be outside the scanned directory")
+    keep_raw = getattr(args, "keep_raw", None)
+    if keep_raw is not None:
+        keep_raw = rawreports.validate(keep_raw, directory, output_dir=getattr(args, "output_dir", None),
+                                       cache_dir=args.cache_dir or engines.default_cache_dir(), engines=selection)
     policy = netpolicy.load(args.network_policy)
     if not args.offline:
         policy.require_engine_network("--online")
@@ -443,7 +452,7 @@ def options_from_args(args):
         exceptions=args.exceptions, fail_on=args.fail_on, new_since=args.new_since, epss=args.epss,
         kev=args.kev, offline=args.offline, cache_dir=args.cache_dir, engine_paths=paths,
         engine_timeout=args.engine_timeout, mojo_grammar=grammar, network_policy=policy,
-        compose=ComposeSettings(args.compose_hardening, args.compose_admin_ports),
+        compose=ComposeSettings(args.compose_hardening, args.compose_admin_ports), keep_raw=keep_raw,
         engine_manifest=load_engine_manifest(args.engine_manifest, directory, conflicts=bool(paths)))
 
 
@@ -504,7 +513,8 @@ def _archives(options, work, local, images, inputs):
             # Never inherit --online or route an archive to a registry or daemon.
             selection = replace(options, engines="trivy-image", image=image.digest, offline=True)
             (producer, report, meta), = engines.run_engines(selection, work, archive=image.archive)
-            if options.engines == "auto" and meta.get("reason") == "not_installed":
+            # Under auto, an engine that is not installed, or not recorded in a strict manifest, is skipped.
+            if options.engines == "auto" and meta.get("reason") in ("not_installed", "not_in_manifest"):
                 meta["status"] = "skipped"
             inputs.append((producer, report, dict(meta, archive=image)))
             row["package_input"] = len(inputs)
@@ -536,33 +546,56 @@ def execute(options):
                  compose=options.compose, images=images, discover_images=options.discover_images)
     sboms = {}
     inventory = options.inventory
-    with tempfile.TemporaryDirectory(prefix="crab-run-") as work:
+    raw_error = None
+    with engines.temporary_directory("crab-run-") as work:
         work = Path(work)
         inputs = []
-        if not local["errors"] or local["errors"][0]["reason"] != "expected_directory":
-            inputs.extend(engines.run_engines(options, work, omit_image=bool(options.image_archive and not options.image)))
-            archive = _archives(options, work, local, images, inputs)
-            if options.sbom_formats and (not options.image_sbom or archive is not None):
-                try:
-                    sboms = generate(root, options.engine_paths.get("syft"), options.sbom_formats,
-                                     timeout=options.engine_timeout, revision=options.revision,
-                                     archive=archive if options.image_sbom else None,
-                                     manifest=options.engine_manifest)
-                    if options.image_sbom:
-                        local["sbom_digest"] = archive.digest
-                        local["image_archives"][0]["sbom"] = "complete"
-                    inventory = sboms["cyclonedx-json"]
-                except SbomError as exc:
-                    if options.image_sbom:
-                        local["image_archives"][0]["sbom"] = "failed"
-                    local["errors"].append({"reason": exc.reason, "producer": "syft"})
-        inputs.extend((producer, path, {"origin": "report"}) for producer, path in options.imports)
-        report = collect(local, root=root, inputs=inputs, run_manifest=options.run_manifest,
-                         revision=options.revision, branch=options.branch, repository=options.repository,
-                         inventory=inventory, policy=options.policy, exceptions=options.exceptions,
-                         fail_on=options.fail_on, new_since=options.new_since, epss=options.epss,
-                         kev=options.kev)
-    return ScanResult(report=report, sboms=sboms, exit_code=exit_status(report))
+        try:
+            report = _run(options, root, work, local, images, inputs, inventory, sboms)
+        except BaseException as exc:
+            if options.keep_raw:
+                # A scan that raised is the one worth debugging; the caller reads the token from the exception.
+                exc.raw_error = _keep(options, inputs, options.revision)
+            raise
+        if options.keep_raw:
+            raw_error = _keep(options, inputs, report["revision"])
+    return ScanResult(report=report, sboms=sboms, exit_code=exit_status(report), raw_error=raw_error,
+                      raw_folder=options.keep_raw)
+
+
+def _keep(options, inputs, revision):
+    """rawreports.keep, which must never replace the scan's result or exception."""
+    try:
+        return rawreports.keep(options.keep_raw, inputs, revision)
+    except OSError:
+        return "write_failed"
+
+
+def _run(options, root, work, local, images, inputs, inventory, sboms):
+    """Engines, archives, SBOM and collect() inside the private work folder. Appends to `inputs` and `sboms`."""
+    if not local["errors"] or local["errors"][0]["reason"] != "expected_directory":
+        engines.run_engines(options, work, omit_image=bool(options.image_archive and not options.image), into=inputs)
+        archive = _archives(options, work, local, images, inputs)
+        if options.sbom_formats and (not options.image_sbom or archive is not None):
+            try:
+                sboms.update(generate(root, options.engine_paths.get("syft"), options.sbom_formats,
+                                      timeout=options.engine_timeout, revision=options.revision,
+                                      archive=archive if options.image_sbom else None,
+                                      manifest=options.engine_manifest))
+                if options.image_sbom:
+                    local["sbom_digest"] = archive.digest
+                    local["image_archives"][0]["sbom"] = "complete"
+                inventory = sboms["cyclonedx-json"]
+            except SbomError as exc:
+                if options.image_sbom:
+                    local["image_archives"][0]["sbom"] = "failed"
+                local["errors"].append({"reason": exc.reason, "producer": "syft"})
+    inputs.extend((producer, path, {"origin": "report"}) for producer, path in options.imports)
+    return collect(local, root=root, inputs=inputs, run_manifest=options.run_manifest,
+                   revision=options.revision, branch=options.branch, repository=options.repository,
+                   inventory=inventory, policy=options.policy, exceptions=options.exceptions,
+                   fail_on=options.fail_on, new_since=options.new_since, epss=options.epss,
+                   kev=options.kev)
 
 
 def _template(value):
@@ -595,15 +628,33 @@ def write_report_outputs(report, args, sboms=None):
             if explicit is None:
                 raise
             other.append(path)
-    for path in {path.parent for path in paths}:
-        path.mkdir(parents=True, exist_ok=True)
-    written = reports.write_outputs(report, known, sboms=sboms, template=template, generated_at=generated_at)
+    # The scanned directory (scan) and the working directory must not redirect an output through a link.
+    untrusted = tuple(p for p in (getattr(args, "directory", None),) if p is not None)
+    written = reports.write_outputs(report, known, sboms=sboms, template=template, generated_at=generated_at,
+                                    untrusted=untrusted)
     for path in other:
-        reports.atomic_write(path, reports.render(report, explicit, template=template, generated_at=generated_at))
-        written.append(path)
+        written.append(reports.atomic_write(path, reports.render(report, explicit, template=template,
+                                                                 generated_at=generated_at), untrusted=untrusted))
     return written
 
 
 def write_scan_outputs(result, args):
     """Honour --output, --output-dir, --format/stdout and --template for a scan result."""
+    guard_output_dir(getattr(result, "raw_folder", None), getattr(args, "output_dir", None),
+                     untrusted=tuple(p for p in (getattr(args, "directory", None),) if p is not None))
     return write_report_outputs(result.report, args, result.sboms)
+
+
+def guard_output_dir(raw_folder, output_dir, *, untrusted=()):
+    """Refuse an output folder that is, or overlaps, the --keep-raw folder: it would publish raw reports.
+
+    The folder is created through the same link checks as the outputs, so the guard never follows a
+    link planted in the checkout or the working directory."""
+    if raw_folder is None or output_dir is None:
+        return
+    from .reports.files import checked_parent, normalize
+
+    with checked_parent(normalize(Path(output_dir) / "report.json"), untrusted=untrusted):
+        pass
+    if rawreports.overlapping(raw_folder, output_dir):
+        raise ValueError("--output-dir overlaps the --keep-raw folder")

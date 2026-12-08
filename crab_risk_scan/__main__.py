@@ -6,7 +6,7 @@ from pathlib import Path
 from . import engines, netpolicy, pipeline, runner
 from .evidence import INVALID, LEVELS, array, load_json, mapping, validate_saved_flow
 from .policy import exit_status, reevaluate
-from .reports import atomic_write
+from .reports import UnsafeOutputError, atomic_write
 from .sbom import SBOM_FORMATS, SbomError, generate
 from .server import cli as server_cli
 
@@ -47,6 +47,8 @@ def run_scan(args):
         return fail("scan", f"cannot write outputs: {exc}")
     if result.exit_code == 2:
         incomplete("scan", result.report)
+    if result.raw_error:
+        return fail("scan", f"cannot keep raw reports: {result.raw_error}")
     return result.exit_code
 
 
@@ -145,11 +147,13 @@ def run_sbom(args):
                             manifest=manifest)[fmt]
         data = (json.dumps(document, indent=2) + "\n").encode("utf-8")
         if args.output:
-            atomic_write(args.output, data)
+            atomic_write(args.output, data, untrusted=(args.directory,))
         else:
             sys.stdout.buffer.write(data)
     except SbomError as exc:
         return fail("sbom", f"SBOM generation failed: {exc}")
+    except UnsafeOutputError as exc:
+        return fail("sbom", f"cannot write {args.output.name}: {exc}")
     except OSError as exc:
         return fail("sbom", f"SBOM generation failed: {type(exc).__name__}")
     return 0
@@ -241,8 +245,15 @@ def build_parser():
     return parser
 
 
+# Commands that run engines: on SIGTERM or SIGINT, stop the running engine and remove temporary workspaces.
+ENGINE_COMMANDS = {"scan", "sbom", "ci", "db", "engines"}
+
+
 def main(argv=None):
     args = build_parser().parse_args(argv)
+    if args.command in ENGINE_COMMANDS:
+        with engines.stop_on_signals():
+            return args.handler(args)
     return args.handler(args)
 
 

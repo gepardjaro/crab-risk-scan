@@ -140,8 +140,48 @@ runs:
         fi
         image="$INPUT_IMAGE:$tag"
 
-        out="$(absolute "${INPUT_OUTPUT_DIR:-$RUNNER_TEMP/crab-results}")"
-        mkdir -p "$out"
+        # The results folder is bind-mounted, so CRAB cannot see a link in its host path: check it here.
+        # Without output-dir every run gets a fresh private folder. A chosen folder must be new or empty
+        # and must not pass through a symbolic link below the workspace or RUNNER_TEMP, where the checkout
+        # and earlier steps can create files. The artifact then holds only this run's results. A link's real
+        # parent and each folder above it are compared with both folders by identity (-ef), not by spelling,
+        # because a link elsewhere can lead below either folder under another name (e.g. a Windows short name).
+        if [ -n "$INPUT_OUTPUT_DIR" ]; then
+          out="$(absolute "$INPUT_OUTPUT_DIR")"
+          case "$out/" in
+            */./*|*/../*|*//*) echo "::error title=Unsafe output-dir::use a path without . or .. components"; exit 2 ;;
+          esac
+          roots=()
+          for root in "$GITHUB_WORKSPACE" "$RUNNER_TEMP"; do
+            if real="$(realpath -- "$root")"; then roots+=("$real"); fi
+          done
+          path=""
+          IFS=/ read -r -a parts <<< "${out#/}"
+          for part in "${parts[@]}"; do
+            if [ -L "$path/$part" ]; then
+              # Every earlier component passed this check, so the real parent is where the link really is.
+              dir="$(realpath -- "${path:-/}")"
+              while :; do
+                for root in "${roots[@]}"; do
+                  if [ "$dir" -ef "$root" ]; then
+                    echo "::error title=Unsafe output-dir::output-dir must not pass through a symbolic link"
+                    exit 2
+                  fi
+                done
+                [ "$dir" = / ] && break
+                dir="$(dirname -- "$dir")"
+              done
+            fi
+            path="$path/$part"
+          done
+          if [ -e "$out" ] && { [ ! -d "$out" ] || [ -n "$(ls -A -- "$out")" ]; }; then
+            echo "::error title=Unsafe output-dir::output-dir must be a new or empty directory"
+            exit 2
+          fi
+          (umask 077 && mkdir -p -- "$out")
+        else
+          out="$(mktemp -d "$RUNNER_TEMP/crab-results.XXXXXXXX")"
+        fi
         cache="${INPUT_CACHE_DIR:-crab-cache}"
         case "$cache" in /*) ;; *) cache="$RUNNER_TEMP/$cache" ;; esac
         mkdir -p "$cache"
@@ -169,8 +209,7 @@ runs:
           docker_args+=(-v "$policy:/etc/crab-risk-scan/network-policy.json:ro")
         fi
 
-        scan_args=(ci "$INPUT_PATH" --output-dir "$out" --engines "$INPUT_ENGINES" --annotations "$INPUT_ANNOTATIONS"
-          --cache-dir "$cache")
+        scan_args=(ci "$INPUT_PATH" --engines "$INPUT_ENGINES" --annotations "$INPUT_ANNOTATIONS" --cache-dir "$cache")
         if [ "$INPUT_UPDATE_DB" = "true" ]; then
           docker run "${docker_args[@]}" "$image" db update --cache-dir "$cache" "$INPUT_PATH"
         fi
@@ -192,6 +231,8 @@ runs:
           read -r -a extra <<< "$INPUT_ARGS"
           scan_args+=("${extra[@]}")
         fi
+        # Last, so extra args cannot move the results away from the checked folder.
+        scan_args+=(--output-dir "$out")
 
         status=0
         docker run "${docker_args[@]}" "$image" "${scan_args[@]}" || status=$?

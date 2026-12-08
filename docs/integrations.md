@@ -25,7 +25,7 @@ An engine without matching files is `skipped` with reason `not_applicable` in ev
 |---|---|---|
 | `complete` | The engine finished and its report was imported | |
 | `partial` | The engine or its report flagged unparsed files. Findings are kept. The report lists a `producer_partial` error. | |
-| `failed` | No usable report. The report lists a `producer_failed` or `invalid_report` error. | `not_installed`, `invalid_engine_path`, `exit_status`, `timeout`, `launch_failed`, `missing_report`, `invalid_report[.DETAIL]` ([details](#reason-identifiers)), `database_missing`, `cache_inside_target`, `work_dir_inside_target` |
+| `failed` | No usable report. The report lists a `producer_failed` or `invalid_report` error. | `not_installed`, `invalid_engine_path`, `exit_status`, `timeout`, `launch_failed`, `missing_report`, `invalid_report[.DETAIL]` ([details](#reason-identifiers)), `database_missing`, `cache_inside_target`, `work_dir_inside_target`, `execution_policy`, `execution_policy_unreadable` ([PowerShell execution policy](#powershell-execution-policy)) |
 | `skipped` | The engine did not run, and no error is recorded | `not_applicable`, `not_installed` (auto), `no_packages` (OSV exit 128) |
 
 ## Engines
@@ -37,7 +37,7 @@ An engine without matching files is `skipped` with reason `not_applicable` in ev
 | gitleaks | gitleaks | 8.28.0 | Any file | `dir` mode, `--redact`, `--config` with a private `[extend] useDefault = true` file (ignores the target `.gitleaks.toml`), `--ignore-gitleaks-allow`, `--exit-code 99` | 0 or 99 complete, other failed |
 | checkov | checkov | 3.2.495+crab.1 | Terraform, Bicep, Dockerfile, GitHub Actions, YAML or JSON; Helm charts only with `--online` | `--directory=DIR` as one token plus an empty private `--config-file`, so Checkov does not load the target `.checkov.yaml`. Also `--skip-download`, `--skip-results-upload`, `--download-external-modules false`, `--compact`, `--soft-fail`, and `--framework` limited to the file types present. The `helm` framework runs `helm template --dependency-update`, which downloads chart dependencies and writes them into the target, so it is selected only with `--online`. | 0 complete, other failed |
 | shellcheck | shellcheck | 0.11.0 | `.sh`, `.bash`, `.ksh`, `.bats` | `--norc`, explicit file list in batches of 200, no `-x` | 0 or 1 complete, 2 partial, other failed |
-| psscriptanalyzer | psscriptanalyzer | 1.24.0 (module) | `.ps1`, `.psm1`, `.psd1` | `pwsh -NoProfile -NonInteractive` runs the packaged [`engines/psscriptanalyzer.ps1`](../crab_risk_scan/engines/psscriptanalyzer.ps1) with explicit settings (ignores the target `PSScriptAnalyzerSettings.psd1`) | 0 complete, other failed |
+| psscriptanalyzer | psscriptanalyzer | 1.24.0 (module) | `.ps1`, `.psm1`, `.psd1` | `pwsh -NoLogo -NoProfile -NonInteractive -Command` with a fixed command that runs the packaged [`engines/psscriptanalyzer.ps1`](../crab_risk_scan/engines/psscriptanalyzer.ps1) under the host [execution policy](#powershell-execution-policy). Paths, rules and the trusted manifest are passed as environment variables. The exporter uses explicit settings (ignores the target `PSScriptAnalyzerSettings.psd1`). | 0 complete, 3 failed (`execution_policy`), other failed |
 | trivy | trivy | 0.76.2 | A lockfile or manifest | `filesystem --scanners vuln --pkg-types library --skip-db-update --skip-java-db-update --offline-scan --skip-version-check --disable-telemetry --cache-dir CACHE/trivy`, empty private `--config` and `--ignorefile` | 0 complete, other failed |
 | trivy-image | trivy-image | 0.76.2 | `--image REF` or `--image-archive PATH` | `image --pkg-types os,library` with local runtime sources for offline references or `--input` for verified archives | 0 complete, other failed |
 | osv-scanner | osv | 2.7.1 | A lockfile or manifest | `scan source --recursive --offline-vulnerabilities --no-resolve`, empty private `--config` (ignores the target `osv-scanner.toml`), `OSV_SCANNER_LOCAL_DB_CACHE_DIRECTORY=CACHE/osv` | 0 to 126 complete, 128 skipped (no packages), other failed |
@@ -50,12 +50,32 @@ Every engine run uses these controls:
 | Control | Implementation |
 |---|---|
 | Executable | Found through `--engine-path NAME=/abs/path`, then `CRAB_ENGINE_DIR`, then absolute `PATH` entries. An executable inside the scanned directory is always rejected. On Windows only `.exe` files are accepted. In strict mode, only the verified installation from the [engine manifest](#engine-integrity-manifest) runs. |
-| Environment | Allow-list of system variables. `PATH` loses relative entries and entries inside the target. `HOME`, `USERPROFILE`, `XDG_*`, `APPDATA`, `LOCALAPPDATA`, `TMP` and `TEMP` point into a private directory. Telemetry and update checks are off. |
+| Environment | Allow-list of system variables. `PATH` loses relative entries and entries inside the target. `HOME`, `USERPROFILE`, `XDG_*`, `APPDATA`, `LOCALAPPDATA`, `TMP` and `TEMP` point into a private directory. Telemetry and update checks are off. PSScriptAnalyzer runs also receive the operator's PowerShell execution policy (see below). |
 | Working directory | A fresh private directory outside the target, so engines never load configuration from the target as their cwd |
-| Input and output | stdin is closed. stderr is discarded because diagnostics can quote source. Reports are written to the private directory. |
+| Input and output | stdin is closed. stderr is discarded because diagnostics can quote source. Reports are written to the private directory and deleted after the scan, unless `--keep-raw DIR` [keeps a copy](#keeping-raw-engine-reports). |
 | Limits | `--engine-timeout` (default 900 seconds) is one deadline for all of an engine's commands, including ShellCheck batches. Expiry kills the process tree. On POSIX, CPU time, core dumps (0) and file size (4 GiB) are also limited. |
 
 `crab-risk-scan engines` lists each engine with its pinned version, resolved path, detected version and status (`ok`, `version_mismatch`, `not_installed`). `--json` prints the same records. Check the detected versions on the offline host: a successful version probe during `scan` does not enforce the lock against other executables discovered on `PATH`. `--engine-manifest FILE` verifies the recorded engines instead of searching. Statuses are then also `not_in_manifest`, `integrity_failed`, `manifest_outdated` or `version_unknown`, and a recorded engine that fails makes the command exit 2.
+
+### PowerShell execution policy
+
+CRAB does not override the PowerShell execution policy. On Windows, the host policy decides whether `pwsh` may run the packaged exporter, as for any other script. The run keeps the policy scopes of the account that starts CRAB:
+
+| Scope | How the isolated run sees it |
+|---|---|
+| Group Policy (`MachinePolicy`, `UserPolicy`) and `LocalMachine` | Read by `pwsh` from the registry and its installation folder, as usual |
+| `Process` | `PSExecutionPolicyPreference` from CRAB's environment is passed on unchanged. `Set-ExecutionPolicy -Scope Process` sets it for programs that the PowerShell session starts. |
+| `CurrentUser` | The private `USERPROFILE` hides the operator's `Documents\PowerShell\powershell.config.json`. CRAB copies its `Microsoft.PowerShell:ExecutionPolicy` and `PowerShellPolicies.ScriptExecution` entries unchanged into the private profile. `pwsh` validates them and applies its usual precedence. |
+
+If PowerShell refuses to run the exporter, the input is `failed` with reason `execution_policy`. The scan reports no PSScriptAnalyzer findings and exits 2. CRAB discards PowerShell's error output, so the diagnostic contains no source or paths. The reason is listed in JSON `imports[].reason`, in the `ci` summary and in the Markdown, HTML and DOCX coverage tables. SARIF marks the invocation as unsuccessful. If an existing `CurrentUser` configuration cannot be used, the input fails with `execution_policy_unreadable` before PowerShell runs. That happens when the file is unreadable, larger than 1 MiB or not a plain JSON object, when the Documents folder lies inside the scanned directory, or when CRAB cannot write the private copy. Other engines still run and their findings are kept. Execution policies are not enforced outside Windows.
+
+Check the policy with `pwsh -NoProfile -Command 'Get-ExecutionPolicy -List'` under the account that runs CRAB. PowerShell 7 defaults to `RemoteSigned` on Windows, which runs the locally installed exporter. Group Policy or an administrator can set a stricter policy. These options leave the machine-wide policy unchanged:
+
+- **Process scope.** Run `Set-ExecutionPolicy -Scope Process RemoteSigned`, or set `PSExecutionPolicyPreference=RemoteSigned`, only in the shell or CI job that starts CRAB. Group Policy still takes precedence.
+- **CurrentUser scope.** As the dedicated scanner account, run `Set-ExecutionPolicy -Scope CurrentUser RemoteSigned` in PowerShell 7.
+- **Unblock a verified installation.** `RemoteSigned` treats files with the Mark of the Web as remote. Examples are files extracted from a downloaded archive. Verify the CRAB package, then run `Unblock-File` on the installed `engines/psscriptanalyzer.ps1`.
+- **Signing.** Under `AllSigned`, sign the installed exporter with a code-signing certificate that the host trusts, and sign it again after each CRAB upgrade. The publisher of the PSScriptAnalyzer module's signed files must also be trusted. `pwsh` runs non-interactively and cannot prompt. If the module itself is refused, the input fails with `exit_status`.
+- **Scanner image.** Run the Linux scanner image with PowerShell installed. The published image sets `INSTALL_PWSH=true`; set it when building locally ([CI guide](ci.md)).
 
 ## Offline image discovery and archive scanning
 
@@ -209,7 +229,7 @@ If a supplied trace is malformed, refers outside the checkout, or lacks a source
 
 ## Run manifest
 
-`--run-manifest run.json` lists reports produced elsewhere (schema: [run-manifest-v1](../crab_risk_scan/schemas/run-manifest-v1.schema.json)). Files are relative to the manifest folder. Status is complete, partial or failed. A failed producer can be listed without a file. Inputs from the manifest have origin `manifest`. A rejected manifest gives an `invalid_run_manifest[.DETAIL]` error.
+`--run-manifest run.json` lists reports produced elsewhere (schema: [run-manifest-v1](../crab_risk_scan/schemas/run-manifest-v1.schema.json)). Files are relative to the manifest folder. Status is complete, partial or failed. A failed producer can be listed without a file. Inputs from the manifest have origin `manifest`. A rejected manifest gives an `invalid_run_manifest[.DETAIL]` error. `--keep-raw` writes one for the engines it ran.
 
 ```json
 {"version": 1, "revision": "example-commit", "reports": [
@@ -296,6 +316,28 @@ opengrep scan --config opengrep-v1.yml --enable-interfile --interfile-depth 6 \
   --json --output opengrep-depth6.json "$TARGET" &&
 crab-risk-scan scan "$TARGET" --engines none --opengrep opengrep-depth6.json --output depth6.json
 ```
+
+### Keeping raw engine reports
+
+`scan` and `ci` accept `--keep-raw DIR` to debug an engine result, for example an `invalid_report.DETAIL` error. After the engines finish, CRAB creates DIR (mode 0700 on POSIX) and copies each executed engine's report into it, unchanged and mode 0600:
+
+- `NN-PRODUCER.json`, where NN is the input number in the report's `imports[].input` and PRODUCER is the producer name (`osv` for OSV-Scanner). A report larger than 64 MiB is cut there and named `NN-PRODUCER.truncated.json`. The copies total at most 1 GiB: a file that does not fit is skipped (`size_budget`), and later, smaller files are still copied.
+- `NN-shellcheck.batch-K.json`, ShellCheck's per-batch output, only when ShellCheck failed.
+- `run-manifest.json`, when the scan has a revision: a [run manifest](#run-manifest) of the engines that ran, with their status and reason. It lists a complete or partial engine only when its report was copied.
+
+A failed or timed-out engine's report is copied as the engine left it; an engine that wrote nothing has no file. If the scan is interrupted, the engines that had finished are still copied. Saved reports given with `--PRODUCER` or `--run-manifest`, image archives, SBOMs and engine stderr are not copied. With `--engines none` the option is refused.
+
+DIR must not exist yet, its parent must exist, and it must not overlap the scanned directory, `--output-dir` (in `ci`, `crab-results` by default) or the engine cache. Existing folders are compared by identity, so an alias or a differently cased name on a case-insensitive volume is refused. A folder that does not exist yet, such as `ci`'s artifact folder, is compared by name, ignoring letter case and Unicode normalisation. Because a name check cannot see every alias (Windows short names, for example), `--output-dir` is compared again by identity when the outputs are written: if it is, contains or lies inside the raw folder, nothing is written to it and the command exits 2 (`--output-dir overlaps the --keep-raw folder`). Copying is fail-closed: a refused copy exits 2 after the outputs are written. `scan` prints `crab-risk-scan scan: error: cannot keep raw reports: REASON` and `ci` prints `error: keeping raw reports failed: REASON` and records REASON as `raw_error` in `crab-run.json`, also when the scan itself failed. The first refusal is reported; the other files are still attempted. REASON is one of `exists` (DIR appeared after the options were checked), `not_directory`, `permission_denied`, `symlink`, `not_regular_file`, `unreadable`, `write_failed` or `size_budget`. On success the option adds no output, and `report.json`, stdout and the exit status are the same as without it. The [scan worker](server.md#workers) never keeps raw reports.
+
+To replay the adapters on the kept files, run from the same checkout path:
+
+```sh
+crab-risk-scan scan "$TARGET" --engines none --run-manifest raw/run-manifest.json --revision "$REVISION"
+```
+
+Replayed inputs have origin `manifest`. A replay skips two checks that only apply to a live run: the archive identity check of `trivy-image` reports from `--image-archive`, and the check that Checkov reported only the frameworks CRAB selected. Those inputs can therefore import differently.
+
+The files are raw engine output. They can contain source lines, secret context (Gitleaks redacts the secret itself) and Checkov resource hashes. Keep them private: never upload them as a CI artifact, attach them to an issue or put them in a cache.
 
 Check the new report's errors and imports. A saved report without producer errors
 is marked `imported`. Another depth warning means analysis is still partial.

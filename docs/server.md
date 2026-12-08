@@ -100,7 +100,7 @@ Projects that a principal cannot see answer 404. Visible projects with an insuff
 | `admin create-user NAME [--role admin\|member] [--password-stdin]` | Create a user. Prompts twice on a terminal. |
 | `admin set-password NAME [--password-stdin]` | Replace the password, revoke sessions and clear the sign-in lockout |
 | `admin unlock NAME` | Clear the account's failed sign-in counter and lockout |
-| `admin create-token NAME --scope SCOPE [--scope ...] [--project KEY] --output-file FILE` | Write the token to a new file in a private directory. Existing files are refused. On Windows, restrict the directory ACL to the operator. |
+| `admin create-token NAME --scope SCOPE [--scope ...] [--project KEY] --output-file FILE` | Write the token to a new file in a private directory. Existing files and a directory reached through a link inside the working directory are refused. If the token cannot be written or saved, the file is removed. On POSIX the file has mode 0600. On Windows it inherits the directory's ACL, so it is only as private as that directory: use a directory whose ACL admits only the operator. |
 | `admin list-tokens [--project KEY]` | List tokens with their 12-character prefix, never the secret |
 
 ## API tokens
@@ -137,14 +137,14 @@ python -m crab_risk_scan scan <dir> --output <tmp>/report.json [--sbom --output 
 
 With `--engine-manifest` (default `CRAB_ENGINE_MANIFEST`), the worker refuses to start when the [engine manifest](integrations.md#engine-integrity-manifest) cannot be used and passes its absolute path to every scan. Each scan checks the manifest again against the job's source. A refused engine fails its import, so the stored scan is incomplete (exit 2).
 
-Exit 0, 1 or 2 with a report completes the job and stores a scan. Other outcomes fail the job with a log tail of at most 64 KiB.
+The worker never passes `--keep-raw`. Exit 0, 1 or 2 with a report completes the job and stores a scan. Other outcomes fail the job with a log tail of at most 64 KiB.
 
 | Mechanism | Behaviour |
 |---|---|
 | Claim | A conditional update on the job status hands each queued job to exactly one worker |
 | Lease | `CRAB_LEASE_SECONDS`. The worker sends heartbeats every third of the lease. |
 | Lost worker | Expired leases return the job to the queue until `CRAB_JOB_MAX_ATTEMPTS`, then the job fails |
-| Cancellation | Cancelling a running job makes the next heartbeat stop the scan subprocess |
+| Cancellation and timeout | Cancelling a running job makes the next heartbeat stop the scan subprocess. The worker sends SIGTERM, so the scan stops its engine and removes its workspaces, and kills the scan after 15 seconds or when the wait is interrupted. On Windows it kills the scan's process tree, engines included, at once. The scan's `TMPDIR`, `TMP` and `TEMP` point inside the job's temporary directory, so the worker removes what a killed scan left behind. On POSIX an engine that outlives a killed scan can keep files there: the worker logs the directory it could not remove. |
 | Path sources | Must stay inside `CRAB_SCAN_ROOTS` on the server and inside `--scan-root` (or `CRAB_SCAN_ROOTS`) on the worker. Jobs and schedules created by non-admins must also stay inside the project's `scan_path`, which only admins set; without one they are rejected. UNC and device paths are rejected. A path must first lie lexically inside a root, as configured or as resolved (temporary folders are reached through aliases such as macOS `/var` and Windows 8.3 short names); only then is it resolved, and the result must stay inside the resolved root, which catches symlink escapes. |
 | Git sources | http or https URLs without credentials whose host is listed in `CRAB_GIT_HOSTS`. Only workers started with `--allow-git` receive them. `--git-host` (default `CRAB_GIT_HOSTS`) restricts hosts on the worker when set. The worker resolves the host, refuses loopback, link-local, unspecified, multicast and reserved addresses, and pins git to the checked address. Git runs with a minimal environment, no credential helpers, redirects, LFS filters, submodules, hooks or symlinks, and only the http and https protocols. Job logs contain a failure category, never git's output. |
 | Stop | SIGTERM finishes the current job, then exits |

@@ -22,6 +22,7 @@ crab-risk-scan ci . --policy .crab/policy.json --exceptions .crab/exceptions.jso
 | `--format vex\|docx` | none | Also write `report.vex.json` or `report.docx` into the folder |
 | `--output FILE` | none | Write an additional report file. The format follows the file name. |
 | `--template NAME` | technical | `technical`, `executive` or a `.docx` file for the Markdown, HTML and DOCX reports |
+| `--keep-raw DIR` | none | [Keep raw engine reports](integrations.md#keeping-raw-engine-reports) for debugging. DIR must be new and outside the artifact folder, the cache and the checkout. Never publish it. |
 
 Install CRAB in a trusted environment and run the installed command from outside the target checkout's import path. The scanner image does this for you.
 
@@ -38,7 +39,7 @@ Install CRAB in a trusted environment and run the installed command from outside
 | `sbom.cdx.json` | CycloneDX SBOM, with `--sbom` |
 | `crab-run.json` | Run record: platform, run URL, start and finish times, outputs, scan and final exit status, policy summary, severity counts and upload result |
 
-`crab-run.json` never contains the token. A scan that produced no report still writes `crab-run.json` with `scan_error`.
+`crab-run.json` never contains the token. A scan that produced no report still writes `crab-run.json` with `scan_error`, unless CRAB refuses the results folder itself. The results folder and `--output` files must not pass through a link inside the checkout. A refused path fails the run with exit 2, even with `--no-fail`. See [output files and directories](reporting.md#output-files-and-directories). `raw_error` is `null`, or the reason `--keep-raw` could not keep the raw reports (exit 2); a `scan_error` record carries it too.
 
 ## Platform detection
 
@@ -295,7 +296,7 @@ jobs:
 | `engines`, `fail-on`, `policy`, `exceptions`, `new-since`, `sbom` | scan defaults | Passed to `ci` |
 | `annotations` | 50 | Annotation limit |
 | `no-fail` | `false` | Pass the job when the policy fails |
-| `output-dir` | `$RUNNER_TEMP/crab-results` | Results folder |
+| `output-dir` | a new private folder under `$RUNNER_TEMP` | Results folder. A chosen folder must be new or empty and must not pass through a symbolic link that is really below the workspace or `$RUNNER_TEMP`, including one reached through a link from elsewhere. `args` cannot override it. |
 | `cache-dir`, `update-db` | none, `false` | Database cache outside the workspace. Relative paths resolve against `$RUNNER_TEMP`. |
 | `upload-sarif`, `sarif-category` | `true`, `crab-risk-scan` | Code scanning upload. Needs `security-events: write`. |
 | `artifact-name` | `crab-results` | Workflow artifact. Empty disables it. |
@@ -364,11 +365,11 @@ steps:
       updateDb: true
 ```
 
-The scan step publishes `report.sarif` as the `CodeAnalysisLogs` build artifact, which the SARIF SAST Scans Tab extension displays, and the full folder as the `crab-results` pipeline artifact. The gate step runs `crab-risk-scan gate`. Set `gate: false` to skip it. Relative `cacheDir` paths resolve against `$(Pipeline.Workspace)`; without `cacheDir` the step uses an empty cache in `$(Agent.TempDirectory)`. The sources are mounted read-only; only the results folder and the cache are writable. For connected mode, set `serverUrl` and `project` and define the secret variable named by `tokenVariable` (default `CRAB_TOKEN`). `networkPolicy` takes the absolute path of a [network policy](network.md) on the agent, outside the sources directory. It is mounted read-only as the system policy for the database update and the scan.
+The scan step publishes `report.sarif` as the `CodeAnalysisLogs` build artifact, which the SARIF SAST Scans Tab extension displays, and the full folder as the `crab-results` pipeline artifact. The results folder in `$(Agent.TempDirectory)` must be new or empty and must not be a link; the SARIF copy is made only from a regular file. The gate step runs `crab-risk-scan gate`. Set `gate: false` to skip it. Relative `cacheDir` paths resolve against `$(Pipeline.Workspace)`; without `cacheDir` the step uses an empty cache in `$(Agent.TempDirectory)`. The sources are mounted read-only; only the results folder and the cache are writable. For connected mode, set `serverUrl` and `project` and define the secret variable named by `tokenVariable` (default `CRAB_TOKEN`). `networkPolicy` takes the absolute path of a [network policy](network.md) on the agent, outside the sources directory. It is mounted read-only as the system policy for the database update and the scan.
 
 ## Jenkins
 
-`integrations/jenkins/Jenkinsfile` needs the Docker Pipeline plugin and a Linux agent with Docker. The scan stage removes any stale results folder, runs `ci --no-fail`, archives the folder and records the SARIF findings with the Warnings Next Generation plugin. The gate stage runs `crab-risk-scan gate`. The console shows the runner summary. An empty `CRAB_CACHE_DIR` uses `$WORKSPACE_TMP/crab-cache`. For connected mode, set `CRAB_SERVER_URL` and `CRAB_PROJECT` and store the token as a Secret text credential named by `CRAB_TOKEN_CREDENTIAL`.
+`integrations/jenkins/Jenkinsfile` needs the Docker Pipeline plugin and a Linux agent with Docker. The scan stage removes any stale results folder, runs `ci --no-fail`, archives the folder and records the SARIF findings with the Warnings Next Generation plugin. It fails when `ci` exits 2, which means incomplete coverage or an artifact that was refused or not written, even if `report.json` exists. The gate stage runs `crab-risk-scan gate`. The console shows the runner summary. An empty `CRAB_CACHE_DIR` uses `$WORKSPACE_TMP/crab-cache`. For connected mode, set `CRAB_SERVER_URL` and `CRAB_PROJECT` and store the token as a Secret text credential named by `CRAB_TOKEN_CREDENTIAL`.
 
 ## pre-commit
 

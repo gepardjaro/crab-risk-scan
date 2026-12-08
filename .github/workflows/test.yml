@@ -36,6 +36,11 @@ jobs:
         if: runner.os == 'Linux'
         run: sudo chmod -R go-w "$RUNNER_TOOL_CACHE" && sudo chmod go-w "$(dirname "$RUNNER_TOOL_CACHE")"
       - run: python -m pip install '.[docx,server,dev]'
+      - name: Install the pinned PowerShell analyzer for the Windows execution-policy tests
+        if: runner.os == 'Windows'
+        run: |
+          crab-risk-scan engines install --dest "$RUNNER_TEMP/pssa" --engine psscriptanalyzer
+          echo "CRAB_TEST_PSSA_ENGINE_DIR=$RUNNER_TEMP\\pssa\\bin" >> "$GITHUB_ENV"
       - run: python -m unittest discover -s tests -v
 
   postgres:

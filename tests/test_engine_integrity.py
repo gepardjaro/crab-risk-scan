@@ -334,6 +334,17 @@ class GenerationAndStrictScanTests(Installation):
                 self.assertEqual(self.scan(manifest)[0], 1)
         self.assertEqual(marks(self.markers["decoy"]), [])
 
+    def test_auto_skips_an_unrecorded_archive_engine(self):
+        from test_image_config import write_image_archive
+
+        _, manifest, _ = self.install(["syft"])
+        archive = self.base / "image.tar"
+        write_image_archive(archive, "1000")
+        code, report, _ = self.scan(manifest, "--image-archive", archive, engines_value="auto")
+        entry = self.imported(report, "trivy-image")
+        self.assertEqual((code, entry["status"], entry["reason"]), (0, "skipped", "not_in_manifest"))
+        self.assertEqual(report["image_archives"][0]["packages"], "skipped")
+
 
 class ManifestTests(Installation):
     def test_invalid_manifests_never_reach_execution(self):

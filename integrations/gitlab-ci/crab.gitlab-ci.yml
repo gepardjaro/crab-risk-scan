@@ -85,7 +85,7 @@ crab-scan:
         mv -- "$CRAB_RESULTS" "$stage/previous"
       fi
       mkdir -p -- "$parent"
-      mkdir -- "$stage/current"
+      (umask 077 && mkdir -- "$stage/current")
       set --
       [ -n "$CRAB_POLICY" ] && set -- "$@" --policy "$CRAB_POLICY"
       [ -n "$CRAB_EXCEPTIONS" ] && set -- "$@" --exceptions "$CRAB_EXCEPTIONS"

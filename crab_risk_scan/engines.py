@@ -19,6 +19,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import threading
 import time
 import urllib.request
 import zipfile
@@ -33,6 +34,14 @@ PACKAGE = Path(__file__).resolve().parent
 LOCK_FILE = PACKAGE / "engines.lock.json"
 RULE_PACK = PACKAGE / "opengrep-v1.yml"
 PSSA_SCRIPT = PACKAGE / "engines" / "psscriptanalyzer.ps1"
+# Runs the packaged exporter under the host's execution policy. A refusal by PowerShell's script
+# authorization raises PSSecurityException; a fixed exit status reports it without reading localized stderr.
+PSSA_POLICY_EXIT = 3
+PSSA_COMMAND = ("try { & $env:CRAB_PSSA_SCRIPT -SourceDirectory $env:CRAB_PSSA_SOURCE "
+                "-ReportFile $env:CRAB_PSSA_REPORT -Rules $env:CRAB_PSSA_RULES -ModuleManifest $env:CRAB_PSSA_MANIFEST } "
+                f"catch [System.Management.Automation.PSSecurityException] {{ exit {PSSA_POLICY_EXIT} }}")
+POWERSHELL_CONFIG_LIMIT = 1024 * 1024
+SHELL_FOLDERS = r"Software\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders"
 
 # Lock entries and --engine-path keys. psscriptanalyzer runs through PowerShell 7 (pwsh).
 TOOLS = ("opengrep", "bandit", "gitleaks", "checkov", "shellcheck", "psscriptanalyzer", "trivy",
@@ -47,6 +56,7 @@ FILE_LIMIT = 200_000
 DOWNLOAD_LIMIT = 2 * 1024 * 1024 * 1024
 WRITE_LIMIT = 4 * 1024 * 1024 * 1024
 ARCHIVE_MEMBERS = 100_000
+STOP_SIGNALS = frozenset({signal.SIGTERM, signal.SIGINT})
 SHELLCHECK_BATCH = 200
 
 PASS_ENV = {"PATH", "PATHEXT", "SYSTEMROOT", "SYSTEMDRIVE", "WINDIR", "COMSPEC", "LANG", "LC_ALL", "TZ",
@@ -203,6 +213,75 @@ def pssa_manifest(target):
     return None
 
 
+def _documents_folder(env):
+    """The Documents folder Windows resolves for a process with environment `env`, or None.
+
+    PowerShell keeps its CurrentUser configuration in Documents\\PowerShell\\powershell.config.json.
+    """
+    import winreg
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, SHELL_FOLDERS) as key:
+            value, kind = winreg.QueryValueEx(key, "Personal")
+    except OSError:
+        value, kind = r"%USERPROFILE%\Documents", winreg.REG_EXPAND_SZ
+    if not isinstance(value, str):
+        return None
+    if kind == winreg.REG_EXPAND_SZ:
+        names = {key.upper(): text for key, text in env.items()}
+        value = re.sub(r"%([^%]+)%", lambda match: names.get(match[1].upper(), match[0]), value)
+    path = Path(value)
+    return path if path.is_absolute() else None
+
+
+def provide_powershell_policy(work, target):
+    """Give an isolated pwsh run the operator's CurrentUser execution policy. Returns False if it cannot.
+
+    The private USERPROFILE hides the operator's Documents folder, where pwsh reads that scope. Only the
+    policy entries are copied, unchanged, so pwsh applies its own validation and scope precedence.
+    An existing configuration that cannot be read safely fails the engine instead of being ignored.
+    """
+    if os.name != "nt":
+        return True
+    documents = _documents_folder(os.environ)
+    if documents is None:
+        return True
+    config = documents / "PowerShell" / "powershell.config.json"
+    if _inside(documents, target) or _inside(config, target):
+        return False
+    try:
+        with config.open("rb") as stream:
+            data = stream.read(POWERSHELL_CONFIG_LIMIT + 1)
+    except FileNotFoundError:
+        return True
+    except OSError:
+        return False
+    try:
+        settings = json.loads(data.decode("utf-8-sig")) if len(data) <= POWERSHELL_CONFIG_LIMIT else None
+    except (UnicodeDecodeError, ValueError, RecursionError):
+        return False
+    if not isinstance(settings, dict):
+        return False
+    entries = {}
+    for key, value in settings.items():
+        if key.lower() == "microsoft.powershell:executionpolicy":
+            entries[key] = value
+        elif key.lower() == "powershellpolicies" and isinstance(value, dict):
+            entries[key] = {name: rule for name, rule in value.items() if name.lower() == "scriptexecution"}
+    if not entries:
+        return True
+    private = _documents_folder(isolated_env(work, target=target))
+    if private == documents:
+        return True  # An absolute Documents path: pwsh reads the operator's file itself.
+    if private is None or not _inside(private, work.home.resolve()):
+        return False
+    try:
+        (private / "PowerShell").mkdir(parents=True, exist_ok=True)
+        (private / "PowerShell" / "powershell.config.json").write_text(json.dumps(entries), encoding="utf-8")
+    except OSError:
+        return False
+    return True
+
+
 # ---------------------------------------------------------------------------
 # Isolated execution
 
@@ -240,7 +319,19 @@ def private_workspace(target=None, parent=None):
             folder.mkdir(mode=0o700)
         yield work
     finally:
-        shutil.rmtree(root, ignore_errors=True)
+        with deferred_stop():
+            shutil.rmtree(root, ignore_errors=True)
+
+
+@contextlib.contextmanager
+def temporary_directory(prefix):
+    """tempfile.TemporaryDirectory whose removal a stop signal cannot cut short."""
+    folder = tempfile.TemporaryDirectory(prefix=prefix)
+    try:
+        yield folder.name
+    finally:
+        with deferred_stop():
+            folder.cleanup()
 
 
 @dataclass
@@ -272,6 +363,9 @@ def _limits(cpu_seconds, write_limit):
     def apply():
         import resource
 
+        # run_isolated holds stop signals while it spawns; the engine must not inherit that mask.
+        signal.pthread_sigmask(signal.SIG_UNBLOCK, STOP_SIGNALS)
+
         def lower(kind, soft, hard):
             # Never raise an inherited hard limit; an unprivileged process cannot.
             current = resource.getrlimit(kind)[1]
@@ -286,7 +380,11 @@ def _limits(cpu_seconds, write_limit):
     return apply
 
 
-def _kill_tree(process):
+def kill_tree(process):
+    """Kill a process and its process group; on Windows, its whole process tree.
+
+    On POSIX, engines that the process started with run_isolated run in their own sessions and
+    are not reached: the scan stops them itself (see stop_on_signals)."""
     if os.name == "nt":
         taskkill = Path(os.environ.get("SYSTEMROOT", r"C:\Windows")) / "System32" / "taskkill.exe"
         with contextlib.suppress(OSError, subprocess.SubprocessError):
@@ -316,13 +414,65 @@ def run_isolated(command, work, *, timeout, target=None, env=None, stdout=None, 
         options["stdout"] = stack.enter_context(open(stdout, "wb")) if stdout else subprocess.DEVNULL
         if guard is not None:
             guard()
+        # A stop signal during the spawn would leave a started engine that nothing kills.
+        held = stack.enter_context(contextlib.ExitStack())
+        held.enter_context(deferred_stop())
         process = subprocess.Popen(command, **options)
         try:
+            held.close()  # a stop signal that arrived during the spawn is raised here
             return Outcome(process.wait(timeout=timeout))
         except subprocess.TimeoutExpired:
-            _kill_tree(process)
+            kill_tree(process)
             process.wait()
             return Outcome(None, timed_out=True)
+        except BaseException:
+            # SIGTERM or SIGINT (see stop_on_signals): the engine runs in its own session and would
+            # not see the signal, so stop it before its workspace is removed under it.
+            kill_tree(process)
+            process.wait()
+            raise
+
+
+@contextlib.contextmanager
+def stop_on_signals():
+    """Turn SIGTERM into SystemExit(143), and SIGINT into KeyboardInterrupt, while a command runs engines.
+
+    Without a handler SIGTERM ends Python at once: the running engine keeps going and the
+    crab-run-* and crab-engine-* workspaces, which hold raw engine reports, stay behind. The
+    exception kills the engine (run_isolated) and removes the workspaces on the way out. Later
+    stop signals are ignored so that they cannot interrupt that cleanup."""
+    if threading.current_thread() is not threading.main_thread():
+        yield
+        return
+
+    def stop(signum, _frame):
+        for each in STOP_SIGNALS:
+            signal.signal(each, signal.SIG_IGN)
+        if signum == signal.SIGINT:
+            raise KeyboardInterrupt
+        raise SystemExit(128 + signum)
+
+    previous = {each: signal.signal(each, stop) for each in STOP_SIGNALS}
+    try:
+        yield
+    finally:
+        for each, handler in previous.items():
+            signal.signal(each, signal.SIG_DFL if handler is None else handler)
+
+
+@contextlib.contextmanager
+def deferred_stop():
+    """Hold SIGTERM and SIGINT until the block ends; a pending one is raised when it ends.
+
+    POSIX only. The mask is per thread: this relies on the scan CLI running in a single thread."""
+    if os.name == "nt" or threading.current_thread() is not threading.main_thread():
+        yield
+        return
+    previous = signal.pthread_sigmask(signal.SIG_BLOCK, STOP_SIGNALS)
+    try:
+        yield
+    finally:
+        signal.pthread_sigmask(signal.SIG_SETMASK, previous)
 
 
 def probe(command, *, target=None, env=None, timeout=60, guard=None):
@@ -534,11 +684,8 @@ def build_shellcheck(ctx):
 
 
 def build_psscriptanalyzer(ctx):
-    argv = [str(ctx.executable), "-NoLogo", "-NoProfile", "-NonInteractive"]
-    if os.name == "nt":
-        argv += ["-ExecutionPolicy", "Bypass"]
-    return [Command(argv + ["-File", str(PSSA_SCRIPT), str(ctx.target), str(ctx.report), ",".join(PSSA_RULES),
-                           "-ModuleManifest", str(ctx.module_manifest)])]
+    # No -ExecutionPolicy: the host's policy decides whether pwsh may load the packaged exporter.
+    return [Command([str(ctx.executable), "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", PSSA_COMMAND])]
 
 
 def build_trivy(ctx):
@@ -596,6 +743,17 @@ def env_osv(ctx):
     return {"OSV_SCANNER_LOCAL_DB_CACHE_DIRECTORY": str(ctx.cache_dir / "osv")}
 
 
+def env_psscriptanalyzer(ctx):
+    # Arguments travel as variables, so no target path is quoted into the PowerShell command text.
+    env = {"CRAB_PSSA_SCRIPT": str(PSSA_SCRIPT), "CRAB_PSSA_SOURCE": str(ctx.target),
+           "CRAB_PSSA_REPORT": str(ctx.report), "CRAB_PSSA_RULES": ",".join(PSSA_RULES),
+           "CRAB_PSSA_MANIFEST": str(ctx.module_manifest)}
+    # The operator's Process-scope execution policy, passed unchanged for pwsh to interpret.
+    if (policy := os.environ.get("PSExecutionPolicyPreference")) is not None:
+        env["PSExecutionPolicyPreference"] = policy
+    return env
+
+
 @dataclass(frozen=True)
 class Engine:
     name: str
@@ -606,6 +764,7 @@ class Engine:
     classify: object
     applicable: object
     env: object = None
+    failure_reasons: dict | None = None  # exit status -> reason for statuses classified as failed
 
 
 def _applicable_opengrep(files, options):
@@ -626,7 +785,8 @@ REGISTRY = {
                          exit_shellcheck, lambda files, options: bool(_shellcheck_files(files))),
     "psscriptanalyzer": Engine("psscriptanalyzer", "psscriptanalyzer", "psscriptanalyzer", "crab-pssa-v1",
                                build_psscriptanalyzer, exit_zero,
-                               lambda files, options: bool(_powershell_files(files))),
+                               lambda files, options: bool(_powershell_files(files)), env_psscriptanalyzer,
+                               {PSSA_POLICY_EXIT: "execution_policy"}),
     "trivy": Engine("trivy", "trivy", "trivy", "trivy-db", build_trivy, exit_zero,
                     lambda files, options: bool(ecosystems(files))),
     "trivy-image": Engine("trivy-image", "trivy-image", "trivy", "trivy-db", build_trivy_image, exit_zero,
@@ -711,7 +871,7 @@ def run_engine(engine, ctx, timeout):
     commands = engine.build(ctx)
     env = engine.env(ctx) if engine.env else None
     deadline = time.monotonic() + timeout
-    statuses = []
+    statuses, failures = [], []
     for command in commands:
         remaining = deadline - time.monotonic()
         if remaining <= 0:
@@ -726,9 +886,12 @@ def run_engine(engine, ctx, timeout):
             return "failed", "launch_failed"
         if outcome.timed_out:
             return "failed", "timeout"
-        statuses.append(engine.classify(outcome.returncode))
-    if "failed" in statuses:
-        return "failed", "exit_status"
+        status = engine.classify(outcome.returncode)
+        if status == "failed":
+            failures.append((engine.failure_reasons or {}).get(outcome.returncode, "exit_status"))
+        statuses.append(status)
+    if failures:
+        return "failed", failures[0]
     if "skipped" in statuses:
         return "skipped", "no_packages"
     try:
@@ -792,8 +955,11 @@ def _prepare(engine, options, target, files, cache_dir, module_manifest=None):
     return meta, Launch(executable, module_manifest, guard)
 
 
-def run_engines(options, work_root, *, archive=None, omit_image=False):
-    """Run the selected engines for a scan. Returns collect() inputs with origin "engine"."""
+def run_engines(options, work_root, *, archive=None, omit_image=False, into=None):
+    """Run the selected engines for a scan. Returns collect() inputs with origin "engine".
+
+    With `into`, each input is appended to that list as its engine finishes, so a caller that is
+    interrupted still holds the engines that completed (--keep-raw copies them)."""
     names = selected(options.engines)
     if omit_image:
         names = [name for name in names if name != "trivy-image"]
@@ -803,7 +969,7 @@ def run_engines(options, work_root, *, archive=None, omit_image=False):
     files = inventory(target)
     cache_dir = Path(options.cache_dir or default_cache_dir()).resolve()
     unsafe = _inside(work_root, target)
-    results = []
+    results = [] if into is None else into
     for name in names:
         engine = REGISTRY[name]
         truncated = files.truncated and name != "trivy-image"
@@ -824,12 +990,21 @@ def run_engines(options, work_root, *, archive=None, omit_image=False):
         ctx = Context(name, launch.executable, target, work, work.root / "report.json", files, cache_dir,
                       options.offline, options.image, meta["version"], launch.module_manifest,
                       meta.get("selected_frameworks"), launch.guard, archive)
-        status, reason = run_engine(engine, ctx, options.engine_timeout)
+        if engine.tool == "psscriptanalyzer" and not provide_powershell_policy(work, target):
+            status, reason = "failed", "execution_policy_unreadable"
+        else:
+            status, reason = run_engine(engine, ctx, options.engine_timeout)
         if truncated and status in {"complete", "partial", "skipped"}:
             status, reason = ("partial" if ctx.report.is_file() else "failed"), "inventory_truncated"
         meta["status"] = status
         if reason:
             meta["reason"] = reason
+        if getattr(options, "keep_raw", None):
+            # --keep-raw: the report as the engine left it, plus ShellCheck's batches when merging failed.
+            batches = sorted(work.output.glob("shellcheck-*.json"), key=lambda p: int(p.stem.rpartition("-")[2]))
+            meta["raw_files"] = [("", ctx.report)] + [
+                (f".batch-{index}", path) for index, path in enumerate(batches)
+                if engine.name == "shellcheck" and status == "failed"]
         results.append((engine.producer, ctx.report if status in ("complete", "partial") else None, meta))
     return results
 
