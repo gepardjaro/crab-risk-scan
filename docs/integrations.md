@@ -25,7 +25,7 @@ An engine without matching files is `skipped` with reason `not_applicable` in ev
 |---|---|---|
 | `complete` | The engine finished and its report was imported | |
 | `partial` | The engine or its report flagged unparsed files. Findings are kept. The report lists a `producer_partial` error. | |
-| `failed` | No usable report. The report lists a `producer_failed` or `invalid_report` error. | `not_installed`, `invalid_engine_path`, `exit_status`, `timeout`, `launch_failed`, `missing_report`, `invalid_report`, `database_missing`, `cache_inside_target`, `work_dir_inside_target` |
+| `failed` | No usable report. The report lists a `producer_failed` or `invalid_report` error. | `not_installed`, `invalid_engine_path`, `exit_status`, `timeout`, `launch_failed`, `missing_report`, `invalid_report[.DETAIL]` ([details](#reason-identifiers)), `database_missing`, `cache_inside_target`, `work_dir_inside_target` |
 | `skipped` | The engine did not run, and no error is recorded | `not_applicable`, `not_installed` (auto), `no_packages` (OSV exit 128) |
 
 ## Engines
@@ -43,7 +43,7 @@ An engine without matching files is `skipped` with reason `not_applicable` in ev
 | osv-scanner | osv | 2.7.1 | A lockfile or manifest | `scan source --recursive --offline-vulnerabilities --no-resolve`, empty private `--config` (ignores the target `osv-scanner.toml`), `OSV_SCANNER_LOCAL_DB_CACHE_DIRECTORY=CACHE/osv` | 0 to 126 complete, 128 skipped (no packages), other failed |
 | syft | (inventory) | 1.32.0 | `--sbom`, or a `.cdx.json` or `.spdx.json` output | `--source-name` set to the folder name, `SYFT_CHECK_FOR_APP_UPDATE=false` | 0 complete, other failed |
 
-`--online` drops the Trivy offline flags, drops the OSV `--offline-vulnerabilities --no-resolve` flags and passes proxy variables through. Rule packs are recorded per engine. Trivy records the database date as `trivy-db@YYYY-MM-DD`.
+`--online` drops the Trivy offline flags, drops the OSV `--offline-vulnerabilities --no-resolve` flags and passes the proxy variables `HTTP_PROXY`, `HTTPS_PROXY` and `NO_PROXY` and `SSL_CERT_FILE` and `SSL_CERT_DIR` through. A [network policy](network.md) refuses `--online` unless it sets `engine_network` to `allow`. Rule packs are recorded per engine. Trivy records the database date as `trivy-db@YYYY-MM-DD`.
 
 Every engine run uses these controls:
 
@@ -89,17 +89,17 @@ By default, missing image inputs do not fail a source-only scan. With `--discove
 
 Use an uncompressed OCI layout tar, a local OCI layout directory, or an uncompressed Docker save tar. For multiple direct manifests or Docker entries, pass one archive with `--image-select sha256:…` using the full OCI manifest digest or Docker configuration digest. A Docker configuration ID cannot satisfy a manifest pin. Nested indexes, zstd layers and unsupported platforms produce incomplete coverage. Image scans are deduplicated by digest and platform.
 
-CRAB validates metadata, stored blob digests where available and decoded layer DiffIDs. Only selected bytes enter a private Docker archive for engine use. Regular and gzip layers are supported. CRAB rejects unsafe paths, archive links and special files. Limits are 16 inputs, 4,096 source occurrences, 8,192 outer tar members, 1 MiB per metadata document, 256 layers, and 8 GiB each for the outer tar, cumulative stored layers and decoded layers per image. Allow temporary disk space for the private archive and largest layer.
+CRAB validates metadata, stored blob digests where available and decoded layer DiffIDs. Only selected bytes enter a private Docker archive for engine use. Regular and gzip layers are supported. CRAB rejects unsafe paths, archive links and special files. A layer is copied only up to the size its descriptor or tar entry declared; a blob that changed size since validation is rejected before the excess is written. A file or layout blob replaced between its checks and its opening is rejected. Each layer's tar headers are also checked before the layer is passed on: names with `..` or empty components, entries below a symlink or other non-directory, duplicate entries, hard links to anything but an earlier file of the same layer, and data after the end marker make the input `image_archive_invalid`; other entry types are `image_archive_unsupported`. Limits are 16 inputs, 4,096 source occurrences, 8,192 outer tar members, 1 MiB per metadata document, 256 layers, 1,000,000 layer entries per image, 64 KiB of PAX or GNU long-name data per entry, 4,096-character entry names, and 8 GiB each for the outer tar, cumulative stored layers and decoded layers per image. Allow temporary disk space for the private archive and largest layer.
 
 ### Reading image coverage
 
 `image_archives` records the input ordinal, identity kind, digest, platform and capability results for each distinct image, or a reason for a rejected input. The configuration check runs with `--engines none`. Select `--engines trivy-image` to require package scanning. Trivy receives `--input` and offline flags, and its reported ImageID must match the verified configuration. The original `--image REF` option still requests a separate reference scan.
 
-`--image-sbom` requires one archive and scopes Syft and package links to that image. Ordinary `--sbom` still inventories the checkout. Image secret scanning is tracked in [#76](https://github.com/jarhu/crab-risk-scan/issues/76) and appears as `unsupported`. Repository Gitleaks findings provide no evidence about image layers.
+`--image-sbom` requires one archive and scopes Syft and package links to that image. Image configuration labels, which Syft copies into CycloneDX metadata as `syft:image:labels:*` properties, are removed like tags. Ordinary `--sbom` still inventories the checkout. Image secret scanning is tracked in [#76](https://github.com/jarhu/crab-risk-scan/issues/76) and appears as `unsupported`. Repository Gitleaks findings provide no evidence about image layers.
 
 ## Installing engines
 
-`crab-risk-scan engines install --dest DIR [--engine NAME ...] [--platform PLATFORM] [--manifest FILE [--pwsh PATH]]` reads [`engines.lock.json`](../crab_risk_scan/engines.lock.json). `--manifest` records the result for strict mode; see [engine integrity manifest](#engine-integrity-manifest). Archives may hold at most 100,000 members and 4 GiB of expanded data.
+`crab-risk-scan engines install --dest DIR [--engine NAME ...] [--platform PLATFORM] [--manifest FILE [--pwsh PATH]] [--network-policy FILE ...]` reads [`engines.lock.json`](../crab_risk_scan/engines.lock.json). `--manifest` records the result for strict mode; see [engine integrity manifest](#engine-integrity-manifest). Under a [network policy](network.md#enforcement), every download and redirect must be allowed for `engines`, and the pip engines need `engine_network: allow`. Archives may hold at most 100,000 members and 4 GiB of expanded data.
 
 | Install type | Engines | Result |
 |---|---|---|
@@ -166,7 +166,7 @@ A refused Syft adds the error `sbom_integrity_failed`, `sbom_not_in_manifest` or
 
 ## Offline databases
 
-Use a connected staging host for both engine installation and `crab-risk-scan db update [--cache-dir DIR] [DIRECTORY]`. Engine pins do not pin database contents: record hashes of the prepared database files with the release evidence. The cache defaults to `CRAB_CACHE_DIR`, otherwise to the platform user cache folder (`%LOCALAPPDATA%\crab-risk-scan`, `~/Library/Caches/crab-risk-scan` or `$XDG_CACHE_HOME/crab-risk-scan`).
+Use a connected staging host for both engine installation and `crab-risk-scan db update [--cache-dir DIR] [--network-policy FILE ...] [DIRECTORY]`. Under a [network policy](network.md#enforcement), the OSV archives must be allowed for `databases`, and the Trivy update needs `engine_network: allow`. Engine pins do not pin database contents: record hashes of the prepared database files with the release evidence. The cache defaults to `CRAB_CACHE_DIR`, otherwise to the platform user cache folder (`%LOCALAPPDATA%\crab-risk-scan`, `~/Library/Caches/crab-risk-scan` or `$XDG_CACHE_HOME/crab-risk-scan`).
 
 | Database | Location | Source |
 |---|---|---|
@@ -194,7 +194,7 @@ Paths in imported reports are checked without touching the file system. An absol
 | `--psscriptanalyzer` | JSON from the packaged exporter | `pwsh -NoProfile -File "$(dirname "$(crab-risk-scan rules)")/engines/psscriptanalyzer.ps1" "$TARGET" ps.json -ModuleManifest "$TRUSTED_PSSA_MANIFEST"` |
 | `--sarif` | SARIF 2.1.0 from any producer | Normalized into findings by rule ID, level and location |
 
-A malformed or out-of-scope report produces an `invalid_report` error for that input and keeps results from the others.
+A malformed or out-of-scope report produces an `invalid_report[.DETAIL]` error for that input and keeps results from the others. The import's `reason` is the same; see [reason identifiers](#reason-identifiers).
 
 To try a saved Opengrep 2.0.0 trace without installing the engine, import the captured two-file Python fixture:
 
@@ -209,7 +209,7 @@ If a supplied trace is malformed, refers outside the checkout, or lacks a source
 
 ## Run manifest
 
-`--run-manifest run.json` lists reports produced elsewhere (schema: [run-manifest-v1](../crab_risk_scan/schemas/run-manifest-v1.schema.json)). Files are relative to the manifest folder. Status is complete, partial or failed. A failed producer can be listed without a file. Inputs from the manifest have origin `manifest`.
+`--run-manifest run.json` lists reports produced elsewhere (schema: [run-manifest-v1](../crab_risk_scan/schemas/run-manifest-v1.schema.json)). Files are relative to the manifest folder. Status is complete, partial or failed. A failed producer can be listed without a file. Inputs from the manifest have origin `manifest`. A rejected manifest gives an `invalid_run_manifest[.DETAIL]` error.
 
 ```json
 {"version": 1, "revision": "example-commit", "reports": [
@@ -228,6 +228,30 @@ If a supplied trace is malformed, refers outside the checkout, or lacks a source
 | `--new-since` | A previous schema-3 report of the same repository URL and target | Marks new, unchanged, fixed and unverified findings. A baseline without the scan's repository URL or target leaves every finding new ([trusted baselines](ci.md#trusted-baselines)) |
 
 `--fail-on LEVEL|none` overrides only the severity threshold, not the independent gates. By default every unsuppressed finding (including `kind: review`) fails. Set `include_review` to `false` to keep review findings visible but exclude them from gates. `crab-risk-scan gate REPORT.json [--policy ...]` re-evaluates a saved report. Exit status is 2 when the report has errors, 1 when the policy fails and 0 otherwise.
+
+When `scan` or `gate` exits 2 because the report has errors, stderr gets `crab-risk-scan scan: incomplete: N errors` (or `gate:`) and one `  LOCATION: REASON` line per error, at most 20, then `  ... and K more`. LOCATION is the file path, `input N (PRODUCER)` or the producer. Control characters become `?` and each field is cut to 256 characters. Stdout is unchanged. `ci` adds the same lines to its summary.
+
+## Reason identifiers
+
+Error and coverage reasons have the form `BASE[.DETAIL][.line-N]`. BASE is the reason older releases emitted; match on the text before the first `.`, e.g. `reason == "invalid_report" or reason.startswith("invalid_report.")`. DETAIL is a fixed token from a closed list in CRAB's code, and N is a positive line number taken from the YAML or Python parser for a local file. Neither is ever copied from the input or from exception text. A cause without a mapped token keeps the bare BASE.
+
+A rejected report gives `invalid_report.DETAIL` in `imports[].reason` and `errors[].reason`; a rejected run manifest gives `invalid_run_manifest.DETAIL`. Checkov `frameworks` rows of a rejected report keep the bare `invalid_report`.
+
+| DETAIL | Cause |
+|---|---|
+| `json_syntax`, `json_encoding`, `non_standard_json_constant`, `nesting_limit` | Not JSON, not UTF-8/16/32 text, `NaN` or `Infinity`, or nested too deeply |
+| `not_found`, `permission_denied`, `unreadable`, `not_regular_file`, `size_limit` | File missing, not permitted, otherwise unreadable, not a regular file, or over the size limit |
+| `missing_field`, `unexpected_type`, `expected_array`, `expected_object` | A required key is missing or a value has the wrong shape |
+| `invalid_identifier`, `invalid_text`, `invalid_number`, `invalid_position`, `invalid_span`, `invalid_columns`, `invalid_offset` | A value is malformed or out of range; a position is a line or column that is not a positive integer |
+| `invalid_path`, `network_path`, `parent_traversal`, `path_outside_target` | A path is malformed, a UNC or device path, contains `..`, or leaves the target |
+| `invalid_trace_path`, `incomplete_data_flow`, `invalid_data_flow_location`, `unsupported_trace_step`, `invalid_trace_endpoints`, `missing_trace_sink` | Malformed trace |
+| `version_mismatch` | The declared producer version differs from the report's |
+| `invalid_checkov_summary`, `invalid_checkov_framework`, `unexpected_checkov_framework`, `unexpected_unattributed_checks`, `invalid_dockerfile_resource`, `invalid_resource_address` | Checkov report rejected; `unexpected_checkov_framework` is a framework that was not selected |
+| `unsupported_trivy_document`, `unexpected_archive_image_id`, `ambiguous_manifest_digest`, `expected_vulnerability_report`, `invalid_package_url`, `expected_osv_lockfile` | Trivy or OSV-Scanner report rejected |
+| `unsupported_sarif_version`, `invalid_tool_component`, `invalid_rule_index`, `invalid_artifact_index`, `sarif_result_limit` | SARIF report rejected |
+| `unsupported_manifest`, `invalid_producer_metadata`, `outside_manifest_folder`, `missing_report_file`, `snapshot_mismatch` | Run manifest version or keys unsupported, an invalid entry, a report outside the manifest folder, a missing file, or `--revision` differs |
+
+A local file that a built-in check cannot parse gives an error, and a `container_coverage` or `parser_coverage` reason, named after the exception class: `SyntaxError.line-N` (also `IndentationError`, `TabError`) for Python; for SQL, `ValueError.sql_lexer_error` or `ValueError.sql_parser_error` as a `parser_coverage` reason, and with `--engines all` also as an error `ValueError.sql_parser_error.line-N` or `ValueError.sql_lexer_error.line-N` naming the file and the first line the PostgreSQL dialect cannot read (by default such a file is partial coverage, not an error, as for a missing parser; run with `--engines all` to list the files); `ValueError.mojo_syntax_unsupported` for Mojo (a missing grammar is skipped with `grammar_not_configured`); `ValueError.invalid_template_input` (a NUL byte) or `ValueError.unsupported_template_syntax` for Jinja; and `ImportError.missing_optional_parser` or `ModuleNotFoundError.missing_optional_parser` when an installed SQLFluff, tree-sitter or Jinja2 package fails to import (an absent one is skipped, as is an absent PyYAML with `parser_not_installed`; an installed PyYAML that fails to import gives `compose_parser_unavailable`). Other exceptions keep the bare class name. Compose reasons are listed with the [Compose checks](detection-rules.md#docker-and-compose).
 
 ## Outputs and SBOMs
 
@@ -277,7 +301,8 @@ Check the new report's errors and imports. A saved report without producer error
 is marked `imported`. Another depth warning means analysis is still partial.
 
 A Compose reason such as `compose_interpolation.line-12` points to the YAML
-scalar on line 12 of the file in the scan error. CRAB leaves that value unresolved.
+scalar on line 12 of the file in the scan error. Other `.line-N` reasons
+([Compose](detection-rules.md#docker-and-compose), `SyntaxError.line-N`) give the line the same way. CRAB leaves that value unresolved.
 To check defaults offline, copy the file to an isolated directory as `compose.yaml`,
 substitute the declared defaults in the copy, and scan that directory with
 `crab-risk-scan scan DIRECTORY --engines none`. Record the result as default-only.

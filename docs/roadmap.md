@@ -33,12 +33,13 @@ Scripts that captured stdout from `admin create-token` must pass `--output-file 
 | Workers | The stock scanner image runs `crab-risk-scan worker`, which calls the CLI in a subprocess | The scan path is identical in every mode. Workers need no server dependencies. |
 | Offline operation | Stage both `engines install` (version- and hash-pinned tools) and `db update` (rolling Trivy and OSV data) with network access. | Transfer the prepared runtime and cache outside the target; select the cache via `CRAB_CACHE_DIR` or `--cache-dir`. Offline flags do not replace network isolation. |
 | Isolation | Restricted environment, private working directory, timeouts and POSIX resource limits. Containers add `--network none` or an internal network. | Third-party engines parse untrusted repositories |
+| Outbound network | Optional [network policy](network.md): an operator file at a fixed system location, narrowed by `CRAB_NETWORK_POLICY` and `--network-policy`. It lists exact HTTPS origins per purpose (upload, server, git, engines, databases, analysis). CRAB connects directly, without proxies, and refuses engine traffic unless `engine_network` is `allow`. | Destinations that a checkout, flag or environment variable chooses cannot widen the operator's policy. CRAB can check only its own connections. |
 
 ## Module layout
 
 | Logical module | Location |
 |---|---|
-| crab-core | `crab_risk_scan/pipeline.py`, `engines.py`, `integrity.py`, `reporting.py`, `triage.py`, `enrich.py` |
+| crab-core | `crab_risk_scan/pipeline.py`, `engines.py`, `integrity.py`, `reporting.py`, `triage.py`, `enrich.py`, `netpolicy.py` |
 | crab-adapters | `crab_risk_scan/adapters.py`, `engines.lock.json`, `engines/` |
 | crab-cli | `crab_risk_scan/__main__.py` |
 | crab-runner | `crab_risk_scan/runner.py`, `integrations/` |
@@ -127,7 +128,8 @@ Scans now include an optional schema-3 `parser_coverage` field for the SQL, Mojo
 optional parser no longer adds one error per file: it is recorded as `skipped` and exits 2 only with `--engines all`.
 The same applies to Compose without the `compose` extra: `container_coverage.compose` is `skipped` with
 `parser_not_installed` instead of one `compose_parser_unavailable` error per file, and `--engines all`,
-`--compose-hardening` or a custom `--compose-admin-ports` list adds one `compose_parser_not_installed` error (exit 2).
+`--compose-hardening`, `--discover-images` or a custom `--compose-admin-ports` list (other than `none` or the
+default list) adds one `compose_parser_not_installed` error (exit 2).
 The server scan detail API adds `container_coverage`, and the WebUI lists applicable container scopes under Coverage. Pipelines that relied on exit 2 for a default install without the `pinch`,
 `templates` or `compose` extras should use `--engines all` or install the extras. Update strict report validators
 and the receiving CRAB server first.
@@ -143,6 +145,8 @@ Checkov now reports producer version `3.2.495+crab.1`. Against a baseline produc
 Opengrep now reports pack revision `crab-opengrep-v2`. A missing finding from a v1 baseline is unverified until a comparable baseline is available. The DOM and React rules keep their IDs and now locate the assigned value. Multi-line findings can change fingerprint. A traced HTML write supersedes its structural review and may require a new exception review.
 
 Compose scans now report `CRAB-COMPOSE-005` to `011` by default, and `use_api_socket: true` as `CRAB-COMPOSE-002`. Existing Compose files can therefore gain findings (exit 1). They can also become partial (exit 2) when a newly inspected field is interpolated or invalid: `user`, `ports`, `devices`, `device_cgroup_rules`, `security_opt` or `use_api_socket`, for example `user: "${UID}"`. `--compose-admin-ports none` turns off the administrative-port check, and policy `rules.disabled` drops a rule's findings. The opt-in hardening checks `CRAB-COMPOSE-012` to `015` stay off unless `--compose-hardening` enables them. Non-default Compose settings add the optional `container_coverage.compose.settings` object. Upgrade strict report validators, including the receiving CRAB server, before uploading reports that use these flags. Fingerprints of `CRAB-COMPOSE-001` to `004` are unchanged.
+
+Error and coverage reasons can now carry a dotted suffix that names the cause: `invalid_report.json_syntax`, `invalid_run_manifest.snapshot_mismatch`, `compose_invalid.unknown_capability.line-3`, `compose_override.extends.line-5`, `SyntaxError.line-2`, `ValueError.unsupported_template_syntax`. The base before the first `.` is unchanged, and so are the report schema, the exit statuses and the stdout of `scan` and `gate`. Consumers that compare reasons exactly with `invalid_report`, `invalid_run_manifest`, `compose_invalid`, `compose_override` or a parser exception class name should compare that base instead. Suffixes are fixed tokens, never input text; see [reason identifiers](integrations.md#reason-identifiers). A Compose file can now give several reasons where it gave one. On exit 2 from report errors, `scan` and `gate` now write an error summary to stderr; `ci` adds the same per-error lines to its summary. A `.sql` file that the PostgreSQL dialect cannot fully parse (another dialect) no longer fails a default or `auto` scan: `parser_coverage.sql` becomes partial with `ValueError.sql_parser_error` or `.sql_lexer_error`, as for a missing SQL parser, and only `--engines all` records an error with the file and line. Findings from statements SQLFluff recovers in such a file are now reported.
 
 ## Planned Docker and OCI work
 

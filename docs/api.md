@@ -74,7 +74,7 @@ The report must validate against schema 3. Reports and SBOMs are limited to 32 M
 
 ScanSummary: `{id, project, revision, branch, source, status: "passed"|"failed"|"incomplete", created_at, counts: {critical, high, medium, low, info, unknown}, categories: {sast, secrets, iac, sca, container}, total, suppressed, new, policy: {passed, violations}}`. `counts`, `categories` and `total` cover unsuppressed findings under the current exceptions. `suppressed` counts the rest. `new` is the comparison's new count, or null without a comparison. `source` is `upload`, `runner` or `job`. `status` is `incomplete` when the report has errors.
 
-ScanDetail adds `imports`, `errors`, `comparison`, `target`, `repository`, `tool`, `ci`, `job_id`, `has_sbom`, `producers` (the distinct producers of the scan's findings, for filters) and the full `policy` result.
+ScanDetail adds `imports`, `errors`, `comparison`, `target`, `repository`, `tool`, `ci`, `job_id`, `has_sbom`, `producers` (the distinct producers of the scan's findings, for filters), `container_coverage` and `parser_coverage` (the report's built-in scopes, `{}` when absent) and the full `policy` result.
 
 `severity`, `category` and `producer` filters accept comma-separated lists. `q` matches rule, path, package name and purl, case-insensitively. Finding items are schema-3 findings with the current `suppressed` flag, `status` (`open` or `suppressed`) and `exception` (or null). Report downloads apply the current project exceptions to every finding. The stored policy result is unchanged.
 

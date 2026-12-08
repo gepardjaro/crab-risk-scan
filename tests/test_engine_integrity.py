@@ -605,7 +605,8 @@ class WorkerTests(Installation):
         invalid = self.base / "invalid.json"
         invalid.write_text("{", encoding="utf-8")
         args = SimpleArgs(server="http://127.0.0.1:9", token="crab_x", name="unit", once=True, poll_interval=1,
-                          allow_git=False, scan_root=[], git_host=[], timeout=10, engine_manifest=invalid)
+                          allow_git=False, scan_root=[], git_host=[], timeout=10, engine_manifest=invalid,
+                          network_policy=[])
         with contextlib.redirect_stderr(io.StringIO()) as stderr:
             self.assertEqual(worker_module.run(args), 2)
         self.assertIn("engine manifest", stderr.getvalue())

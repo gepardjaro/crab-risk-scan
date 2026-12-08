@@ -11,7 +11,7 @@ The WebUI is a single-page application for the CRAB server. It lives in `web/` (
 | `/projects` | Projects | List with role, policy status and open findings. Administrators also see a create form. |
 | `/projects/:key` | Project overview | Severity cards, category bars, policy status, trend, top rules and packages, and recent scans. |
 | `/projects/:key/scans` | Scan history | Scans from newest to oldest. Select two scans to compare them. |
-| `/scans/:id` | Scan detail | Metadata, policy result and violations, expired and stale exceptions, coverage table from `imports`, errors, embedded comparison, and report downloads. |
+| `/scans/:id` | Scan detail | Metadata, policy result and violations, expired and stale exceptions, coverage table from `imports` plus built-in scopes from `container_coverage` and `parser_coverage` that had something to evaluate, errors, embedded comparison, and report downloads. |
 | `/scans/:id/findings` | Findings | Filters for severity, category, status, producer, kind, new and free text. Filters are kept in the URL. Opening a finding shows a detail drawer with a triage form. |
 | `/scans/:id/compare?base=:id` | Compare | Lists new and fixed findings and counts unchanged ones. |
 | `/projects/:key/exceptions` | Exceptions | Lists, edits and deletes exceptions, and downloads the exceptions v2 export for CI. |

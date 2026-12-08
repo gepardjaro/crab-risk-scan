@@ -19,6 +19,7 @@ _ID = re.compile(r"[a-zA-Z0-9._-]+")
 _TAG = "tag:yaml.org,2002:"
 _INVALID = "compose_invalid"
 _OVERRIDE = "compose_override"
+_EXPANDED = 100000
 _BINDING = "compose_port_binding"
 _HIGH_CAPS = frozenset("ALL BPF CHECKPOINT_RESTORE DAC_OVERRIDE DAC_READ_SEARCH MKNOD NET_ADMIN NET_RAW "
                        "PERFMON SYS_ADMIN SYS_BOOT SYS_MODULE SYS_PTRACE SYS_RAWIO SYS_TIME SYSLOG".split())
@@ -162,13 +163,27 @@ class _LimitError(Exception):
     pass
 
 
+class _Invalid(Exception):
+    """A structural error with a fixed detail token and the node or event that locates it."""
+
+    def __init__(self, detail, node):
+        super().__init__(detail)
+        self.detail, self.node = detail, node
+
+
+def _flag(reasons, base, detail, node=None):
+    """Add `base.detail[.line-N]`. Details are literals here; lines come only from integer marks."""
+    line = getattr(getattr(node, "start_mark", node), "line", None)
+    reasons.add(f"{base}.{detail}.line-{line + 1}" if type(line) is int and line >= 0 else f"{base}.{detail}")
+
+
 @cache
 def _loader():
     import yaml
 
     class ComposeLoader(yaml.BaseLoader):
-        # Compose YAML nodes only, never construct objects. An alias is an opaque
-        # token at its use site, not a second traversal of an attacker-controlled graph.
+        # Compose YAML nodes only, never construct objects. An alias returns the
+        # shared anchored node; _expand copies it under a budget before inspection.
         depth = nodes = 0
 
         def compose_node(self, parent, index):
@@ -176,26 +191,121 @@ def _loader():
             if self.depth >= 64 or self.nodes > 25000:
                 raise _LimitError
             if self.check_event(yaml.AliasEvent):
-                event = self.get_event()
-                if event.anchor not in self.anchors:
-                    raise yaml.YAMLError
-                return yaml.ScalarNode("!alias", "", event.start_mark, event.end_mark)
+                if self.peek_event().anchor not in self.anchors:
+                    raise _Invalid("undefined_alias", self.peek_event())
+                node = super().compose_node(parent, index)
+                if node.id != "scalar":
+                    return node
+                # A scalar copy remembers it came from an alias: an aliased << is a literal key.
+                copy = yaml.ScalarNode(node.tag, node.value, node.start_mark, node.end_mark, node.style)
+                copy.aliased = True
+                return copy
+            # Compose lets a later anchor redefine an earlier name; PyYAML would reject it.
+            self.anchors.pop(self.peek_event().anchor, None)
             self.depth += 1
             try:
                 return super().compose_node(parent, index)
             finally:
                 self.depth -= 1
 
+        def compose_document(self):
+            node = super().compose_document()
+            if not self.check_event(yaml.StreamEndEvent):
+                raise _Invalid("multiple_documents", self.peek_event())
+            return node
+
     return ComposeLoader
+
+
+def _merge_key(node):
+    # A plain or !!merge-tagged << written in place is a merge key; a quoted or aliased one is a literal key.
+    return (node.id == "scalar" and node.value == "<<" and not getattr(node, "aliased", False)
+            and (node.tag == _TAG + "merge" or (node.tag == _TAG + "str" and node.style is None)))
+
+
+def _key(node):
+    return (node.tag, node.value) if node.id == "scalar" else id(node)
+
+
+def _expand(root, reasons):
+    """Resolve aliases and merge keys within one file into a tree of at most _EXPANDED nodes.
+
+    Copying shared nodes bounds every later traversal, so an alias bomb stops at the budget.
+    Compose rejects cyclic anchors, repeated merge keys and non-mapping merge values.
+    """
+    import yaml
+
+    budget = [_EXPANDED]
+    active = set()
+
+    def walk(node, depth):
+        budget[0] -= 1
+        if budget[0] < 0 or depth >= 64:
+            raise _LimitError
+        if node.id == "scalar":
+            return node
+        if id(node) in active:
+            raise _Invalid("cyclic_alias", node)
+        active.add(id(node))
+        try:
+            if node.id == "sequence":
+                return yaml.SequenceNode(node.tag, [walk(item, depth + 1) for item in node.value],
+                                         node.start_mark, node.end_mark, node.flow_style)
+            pairs, sources = [], None
+            for key, value in node.value:
+                if not _merge_key(key):
+                    pairs.append((walk(key, depth + 1), walk(value, depth + 1)))
+                    continue
+                if sources is not None:
+                    raise _Invalid("repeated_merge_key", key)
+                merged = walk(value, depth + 1)
+                sources = merged.value if merged.id == "sequence" else [merged]
+                if merged.id == "scalar" and not merged.tag.startswith("!"):
+                    raise _Invalid("merge_not_mapping", merged)
+                if merged.id == "sequence" and any(item.id != "mapping" for item in sources):
+                    raise _Invalid("merge_not_mapping", merged)
+                kinds = [(merged, _NODE_TAGS[merged.id])] + ([(item, _TAG + "map") for item in sources]
+                                                            if merged.id == "sequence" else [])
+                if any(node.tag.startswith("!") for node, _ in kinds):
+                    # A tagged source such as !reset is a Compose directive.
+                    _flag(reasons, _OVERRIDE, "tagged_merge", merged)
+                elif all(node.tag == tag for node, tag in kinds):
+                    continue
+                else:  # Each merge node needs the tag of its kind, as everywhere else.
+                    _flag(reasons, _INVALID, "wrong_type",
+                          next(node for node, tag in kinds if node.tag != tag))
+                # Unresolved: keep the key so the mapping is not read as complete.
+                pairs.append((key, merged))
+                sources = []
+            # Explicit keys win, then earlier merge sources over later ones. Duplicates
+            # inside one mapping stay visible so the field reader can reject them.
+            seen = {_key(key) for key, _ in pairs}
+            for source in sources or ():
+                pairs.extend((key, value) for key, value in source.value if _key(key) not in seen)
+                seen.update(_key(key) for key, _ in source.value)
+            return yaml.MappingNode(node.tag, pairs, node.start_mark, node.end_mark, node.flow_style)
+        finally:
+            active.discard(id(node))
+
+    return walk(root, 0) if root is not None else None
 
 
 _NODE_TAGS = {"mapping": _TAG + "map", "sequence": _TAG + "seq", "scalar": _TAG + "str"}
 
 
-def _typed(node, kind, reasons):
+def _typed(node, kind, reasons, parent=None):
+    """A missing required value is located at its parent mapping.
+
+    Without `parent` a None node is a duplicated key (`_fields`), which is already reported."""
     if node is not None and node.id == kind and node.tag == _NODE_TAGS[kind]:
         return True
-    reasons.add(_OVERRIDE if node is not None and node.tag.startswith("!") else _INVALID)
+    if node is None:
+        if parent is not None:
+            _flag(reasons, _INVALID, "missing_value", parent)
+    elif node.tag.startswith("!"):
+        _flag(reasons, _OVERRIDE, "custom_tag", node)
+    else:
+        _flag(reasons, _INVALID, "wrong_type", node)
     return False
 
 
@@ -207,19 +317,22 @@ def _interpolation(node, reasons):
     reasons.add(f"compose_interpolation.line-{node.start_mark.line + 1}")
 
 
-def _raw(node, reasons):
+def _raw(node, reasons, parent=None):
     """A plain string value that may still contain interpolation."""
-    if not _typed(node, "scalar", reasons):
+    if not _typed(node, "scalar", reasons, parent):
         return None
     value = node.value
-    if not value or (node.style is None and value.lower() in {"null", "~"}) or re.search(r"[\x00-\x1f]", value):
-        reasons.add(_INVALID)
+    if not value or (node.style is None and value.lower() in {"null", "~"}):
+        _flag(reasons, _INVALID, "null_value", node)
+        return None
+    if re.search(r"[\x00-\x1f]", value):
+        _flag(reasons, _INVALID, "control_character", node)
         return None
     return value
 
 
-def _scalar(node, reasons):
-    value = _raw(node, reasons)
+def _scalar(node, reasons, parent=None):
+    value = _raw(node, reasons, parent)
     if value is None:
         return None
     if _interpolated(value):
@@ -233,26 +346,31 @@ def _null(node):
             and node.value.lower() in {"", "~", "null"})
 
 
-def _fields(node, reasons):
-    """Keys of a mapping. A duplicated key maps to None: neither value is authoritative."""
+def _fields(node, reasons, parent=None, keys=None):
+    """Keys of a mapping. A duplicated key maps to None: neither value is authoritative.
+
+    `keys`, if given, receives key -> key node for locating a key."""
     fields = {}
-    if _typed(node, "mapping", reasons):
+    if _typed(node, "mapping", reasons, parent):
         for key_node, value in node.value:
+            if _merge_key(key_node):
+                continue  # A merge _expand could not resolve; its reason is recorded.
             key = _scalar(key_node, reasons)
             if key is None:
                 continue
-            if key == "<<":
-                reasons.add(_OVERRIDE)
-            elif key in fields:
+            if key in fields:
                 fields[key] = None
-                reasons.add(_INVALID)
+                _flag(reasons, _INVALID, "duplicate_key", key_node)
             else:
                 fields[key] = value
+                if keys is not None:
+                    keys[key] = key_node
     return fields
 
 
 def _merged(node):
-    return any(key.id == "scalar" and key.value == "<<" for key, _ in node.value)
+    """True while an unresolved merge key remains, so absence in the mapping proves nothing."""
+    return any(_merge_key(key) for key, _ in node.value)
 
 
 def _absolute(path):
@@ -260,7 +378,8 @@ def _absolute(path):
 
 
 def _socket(path):
-    if path.replace("\\", "/").lower() == "//./pipe/docker_engine":
+    path = path.replace("\\", "/")
+    if path.lower() == "//./pipe/docker_engine":
         return True
     return posixpath.basename(posixpath.normpath(path)) == "docker.sock"
 
@@ -314,18 +433,22 @@ def _mount(mount, volumes, reasons):
             return None
         parts = _SHORT_MOUNT.fullmatch(spec)
         if not parts:
-            reasons.add(_INVALID)
+            _flag(reasons, _INVALID, "invalid_mount", mount)
             return None
         source, target, modes = parts.groups()
         if target is None:  # Anonymous volume; its single path is a target.
             if not _absolute(source):
-                reasons.add(_INVALID)
+                _flag(reasons, _INVALID, "relative_target", mount)
             return None
         modes = modes.split(",") if modes else []
-        if not _absolute(target) or not set(modes) <= _VOLUME_MODES:
-            reasons.add(_INVALID)
+        if not _absolute(target):
+            _flag(reasons, _INVALID, "relative_target", mount)
             return None
-        if _absolute(source) or source.startswith(("./", "../", "~/")):
+        if not set(modes) <= _VOLUME_MODES:
+            _flag(reasons, _INVALID, "unknown_mount_mode", mount)
+            return None
+        # Compose binds any source that starts with ".", "/" or "~" (".", ".env", "~").
+        if _absolute(source) or source.startswith((".", "~")):
             read_only = False
             for mode in modes:  # Compose applies ro and rw in order.
                 if mode in {"ro", "rw"}:
@@ -333,32 +456,32 @@ def _mount(mount, volumes, reasons):
             rule = _host_rule(source, read_only)
             return (rule, mount) if rule else None
         if _ID.fullmatch(source):
-            volumes.add(source)
+            volumes.setdefault(source, mount)
         else:
-            reasons.add(_INVALID)
+            _flag(reasons, _INVALID, "invalid_volume_name", mount)
         return None
 
     fields = _fields(mount, reasons)
-    kind = _scalar(fields.get("type"), reasons)
-    target = _scalar(fields.get("target"), reasons)
+    kind = _scalar(fields.get("type"), reasons, mount)
+    target = _scalar(fields.get("target"), reasons, mount)
     if target is not None and not _absolute(target):
-        reasons.add(_INVALID)
+        _flag(reasons, _INVALID, "relative_target", fields["target"])
         return None
     read_only = _boolean(fields["read_only"], reasons) if "read_only" in fields else False
     required = kind in {"bind", "npipe", "image"}
-    source = _scalar(fields.get("source"), reasons) if required or "source" in fields else None
+    source = _scalar(fields.get("source"), reasons, mount) if required or "source" in fields else None
     if kind in {"bind", "npipe"} and target and source:
         rule = _host_rule(source, read_only)
         return (rule, fields["source"]) if rule else None
     if kind == "volume" and source:
         if _ID.fullmatch(source):
-            volumes.add(source)
+            volumes.setdefault(source, fields["source"])
         else:
-            reasons.add(_INVALID)
+            _flag(reasons, _INVALID, "invalid_volume_name", fields["source"])
     if kind == "tmpfs" and "source" in fields:
-        reasons.add(_INVALID)
+        _flag(reasons, _INVALID, "tmpfs_source", fields["source"])
     if kind is not None and kind not in {"bind", "npipe", "volume", "tmpfs", "image", "cluster"}:
-        reasons.add(_INVALID)
+        _flag(reasons, _INVALID, "unknown_mount_type", fields["type"])
     return None
 
 
@@ -367,7 +490,7 @@ def _boolean(node, reasons):
     if value is not None:
         if value.lower() in {"true", "false"}:
             return value.lower() == "true"
-        reasons.add(_INVALID)
+        _flag(reasons, _INVALID, "invalid_boolean", node)
     return None
 
 
@@ -377,7 +500,7 @@ def _device(item, reasons):
         fields = _fields(item, reasons)
         if "source" not in fields or set(fields) - {"source", "target", "permissions"} - {
                 k for k in fields if k.startswith("x-")}:
-            reasons.add(_INVALID)
+            _flag(reasons, _INVALID, "invalid_device", item)
             return False
         values = {key: _raw(fields[key], reasons) for key in ("source", "target", "permissions") if key in fields}
         if None in values.values():
@@ -386,7 +509,7 @@ def _device(item, reasons):
         if (("source" in literal and not _absolute(literal["source"]))
                 or ("target" in literal and not _absolute(literal["target"]))
                 or ("permissions" in literal and not _DEVICE_MODE.fullmatch(literal["permissions"]))):
-            reasons.add(_INVALID)
+            _flag(reasons, _INVALID, "invalid_device", item)
             return False
         return True
     value = _raw(item, reasons)
@@ -399,7 +522,7 @@ def _device(item, reasons):
         parts = [parts[0], parts[0], parts[1]]
     if (len(parts) > 3 or not all(_absolute(part) for part in parts[:2])
             or (len(parts) == 3 and not _DEVICE_MODE.fullmatch(parts[2]))):
-        reasons.add(_INVALID)
+        _flag(reasons, _INVALID, "invalid_device", item)
         return False
     return True
 
@@ -410,7 +533,7 @@ def _broad_cgroup_rule(item, reasons):
         return False
     rule = _CGROUP_RULE.fullmatch(value)
     if not rule:
-        reasons.add(_INVALID)
+        _flag(reasons, _INVALID, "invalid_cgroup_rule", item)
         return False
     kind, major, minor, access = rule.groups()
     return kind == "a" or major == "*" or (minor == "*" and bool(set(access) & {"w", "m"}))
@@ -427,7 +550,7 @@ def _security_option(item, reasons):
     if not separator:
         key, separator, option = value.partition(":")
     if not separator or not key or not option:
-        reasons.add(_INVALID)
+        _flag(reasons, _INVALID, "invalid_security_opt", item)
         return None
     return key, option
 
@@ -439,7 +562,7 @@ def _root_user(node, reasons):
         return None
     user, separator, group = value.partition(":")
     if not user or (separator and (not group or ":" in group)):
-        reasons.add(_INVALID)
+        _flag(reasons, _INVALID, "invalid_user", node)
         return None
     if _interpolated(user):
         _interpolation(node, reasons)
@@ -462,13 +585,13 @@ def _intersects(bounds, ranges):
     return any(bounds[0] <= high and low <= bounds[1] for low, high in ranges)
 
 
-def _address(value, reasons):
+def _address(value, node, reasons):
     """'all', 'loopback' or 'specific' for a literal host address; None when invalid."""
     text = value[1:-1] if value.startswith("[") and value.endswith("]") else value
     try:
         address = ipaddress.ip_address(text)
     except ValueError:
-        reasons.add(_INVALID)
+        _flag(reasons, _INVALID, "invalid_address", node)
         return None
     if address.is_unspecified:
         return "all"
@@ -495,7 +618,7 @@ def _short_port(item, admin, reasons):
         return None
     bounds = _ports(container)
     if not bounds or (slash and protocol not in _PROTOCOLS):
-        reasons.add(_INVALID)
+        _flag(reasons, _INVALID, "invalid_port", item)
         return None
     if not _intersects(bounds, admin):
         return None  # The host part cannot change a literal container port.
@@ -505,32 +628,32 @@ def _short_port(item, admin, reasons):
     if host:
         published = _ports(host)
         if not published or (bounds[0] != bounds[1] and published[1] - published[0] != bounds[1] - bounds[0]):
-            reasons.add(_INVALID)
+            _flag(reasons, _INVALID, "invalid_port", item)
             return None
     if not address:
         return "default", item
-    state = _address(address, reasons)
+    state = _address(address, item, reasons)
     return (state, item) if state else None
 
 
 def _long_port(item, admin, reasons):
     fields = _fields(item, reasons)
     if "target" not in fields:
-        reasons.add(_INVALID)
+        _flag(reasons, _INVALID, "missing_value", item)
         return None
     target = _scalar(fields["target"], reasons)
     if target is None:
         return None
     bounds = re.fullmatch(r"[0-9]{1,5}", target) and _ports(target)
     if not bounds:
-        reasons.add(_INVALID)
+        _flag(reasons, _INVALID, "invalid_port", fields["target"])
         return None
     if not _intersects(bounds, admin):
         return None
     if "host_ip" not in fields:
         return "default", fields["target"]
     host = _scalar(fields["host_ip"], reasons)
-    state = host and _address(host, reasons)
+    state = host and _address(host, fields["host_ip"], reasons)
     return (state, fields["target"]) if state else None
 
 
@@ -553,7 +676,7 @@ def _default_binding(fields, document, reasons):
             _fields(node, reasons)
             return None
         if not names:
-            reasons.add(_INVALID)
+            _flag(reasons, _INVALID, "invalid_networks", node)
         if not names or None in names:
             return None
     declarations = _fields(document["networks"], reasons) if "networks" in document else {}
@@ -571,7 +694,7 @@ def _default_binding(fields, document, reasons):
             states.add("all")
             continue
         address = _scalar(binding, reasons)
-        states.add(_address(address, reasons) if address else None)
+        states.add(_address(address, binding, reasons) if address else None)
     if None in states:
         return None  # The unresolved or invalid binding is already recorded.
     if len(states) > 1:
@@ -591,7 +714,7 @@ def _amount(node, kind, reasons):
             return float(match.group(1)) * _UNITS[match.group(2).lower()]
     elif (_CPUS if kind == "cpus" else _QUOTA).fullmatch(value):
         return float(value)
-    reasons.add(_INVALID)
+    _flag(reasons, _INVALID, "invalid_resource_limit", node)
     return None
 
 
@@ -606,7 +729,7 @@ def _limit(fields, keys, deploy, kind, reasons):
     if any(amount is None for _, amount in values):
         return "unknown", None
     if deploy is not False and paired and paired > 0 and values[-1][1] > 0 and paired != values[-1][1]:
-        reasons.add(_INVALID)  # Compose rejects distinct service and deploy limits.
+        _flag(reasons, _INVALID, "conflicting_limits", deploy)  # Compose rejects distinct service and deploy limits.
         return "unknown", None
     if any(amount > 0 for _, amount in values):
         return "limited", None
@@ -630,18 +753,29 @@ def _deploy_limits(fields, reasons):
 def _service(name, key_line, node, context, hits, volumes, reasons, inventory, path):
     settings, document, inherits = context
 
+    emitted = set()
+
     def emit(rule, evidence, message):
+        # Alias copies keep their declaration's position: one finding per declaration and service.
+        key = (rule, "line", evidence) if isinstance(evidence, int) else (rule, "mark", evidence.start_mark.index)
+        if key in emitted:
+            return
+        emitted.add(key)
         line = evidence if isinstance(evidence, int) else evidence.start_mark.line + 1
         hits.append(ComposeHit(f"CRAB-COMPOSE-{rule}", line, _SEVERITY[rule], message, resource=name))
 
-    fields = _fields(node, reasons)
+    keys = {}
+    fields = _fields(node, reasons, keys=keys)
     if inventory is not None and "image" in fields:
         if fields["image"] is None or ("platform" in fields and fields["platform"] is None):
             inventory.add(None, path, key_line, service=name)
         elif not inventory.compose(path, name, fields["image"], fields.get("platform")):
-            reasons.add(_INVALID)
-    if fields.keys() & {"extends", "volumes_from"}:
-        reasons.add(_OVERRIDE)
+            for value in (fields["image"], fields.get("platform")):
+                if value is not None:
+                    _typed(value, "scalar", reasons)  # Names the node that is not a string scalar.
+    for key in ("extends", "volumes_from"):
+        if key in fields:
+            _flag(reasons, _OVERRIDE, key, keys[key])
     # Absence is evidence only for a literal service mapping that inherits nothing.
     complete = not inherits and _mapping(node) and "extends" not in fields
     host_network = False
@@ -660,7 +794,7 @@ def _service(name, key_line, node, context, hits, volumes, reasons, inventory, p
                 # Network names are open-ended, but a plain YAML boolean isn't a name.
                 if key == "network_mode" and _ID.fullmatch(mode) and (value.style or mode.lower() not in {"true", "false"}):
                     continue
-                reasons.add(_INVALID)
+                _flag(reasons, _INVALID, "invalid_namespace", value)
         elif key == "volumes" and _typed(value, "sequence", reasons):
             for mount in value.value:
                 found = _mount(mount, volumes, reasons)
@@ -683,7 +817,7 @@ def _service(name, key_line, node, context, hits, volumes, reasons, inventory, p
                 if cap in _HIGH_CAPS:
                     emit("004", item, "Remove the explicitly added high-risk capability unless required.")
                 elif cap not in _OTHER_CAPS:
-                    reasons.add(_INVALID)
+                    _flag(reasons, _INVALID, "unknown_capability", item)
         elif key == "devices" and _typed(value, "sequence", reasons):
             for item in value.value:
                 if _device(item, reasons):
@@ -706,7 +840,7 @@ def _service(name, key_line, node, context, hits, volumes, reasons, inventory, p
                 elif option[0] == "no-new-privileges":
                     enabled = _BOOLEANS.get(option[1].lower())
                     if enabled is None:
-                        reasons.add(_INVALID)
+                        _flag(reasons, _INVALID, "invalid_boolean", item)
                         no_new_privileges.add("unknown")
                     elif enabled:
                         no_new_privileges.add("enabled")
@@ -757,14 +891,20 @@ def _service(name, key_line, node, context, hits, volumes, reasons, inventory, p
 
 
 def _named_volumes(document, referenced, reasons):
-    """Only referenced declarations can affect service mounts. Never consult a daemon."""
+    """Only referenced declarations can affect service mounts. Never consult a daemon.
+
+    `referenced` maps each volume name to the first mount node that uses it.
+    """
     if not referenced:
         return
-    declarations = _fields(document.get("volumes"), reasons)
-    for name in referenced:
-        node = declarations.get(name)
-        # A null declaration requests an ordinary local volume with default options.
-        if _null(node):
+    declarations = _fields(document["volumes"], reasons) if "volumes" in document else {}
+    for name, reference in referenced.items():
+        if name not in declarations:
+            _flag(reasons, _INVALID, "undeclared_volume", reference)
+            continue
+        node = declarations[name]
+        # A duplicate is already recorded; a null declaration requests an ordinary local volume.
+        if node is None or _null(node):
             continue
         fields = _fields(node, reasons)
         if "name" in fields:
@@ -783,33 +923,56 @@ def _named_volumes(document, referenced, reasons):
                     _scalar(value, reasons)
 
 
+_LINED = re.compile(r"(compose_(?:invalid|override)\.[a-z_]+)\.line-([1-9][0-9]*)")
+
+
+def _bounded(reasons):
+    """Keep the first line of each detail, so one malformed file gives at most one reason per detail."""
+    first = {}
+    for reason in reasons:
+        match = _LINED.fullmatch(reason)
+        if match and int(match[2]) < first.get(match[1], (float("inf"), ""))[0]:
+            first[match[1]] = (int(match[2]), reason)
+    return sorted({first[m[1]][1] if (m := _LINED.fullmatch(r)) else r for r in reasons})
+
+
 def inspect_compose(source, path, settings=None, *, inventory=None):
     """Inspect one file independently. Return explicit service evidence and stable coverage reasons."""
     try:
         import yaml
     except ImportError:
         return [], ["compose_parser_unavailable"]
+    reasons = set()
     try:
-        root = yaml.compose(source, Loader=_loader())
+        root = _expand(yaml.compose(source, Loader=_loader()), reasons)
     except _LimitError:
         return [], ["compose_limit"]
+    except _Invalid as exc:
+        _flag(reasons, _INVALID, exc.detail, exc.node)
+        return [], _bounded(reasons)
+    except yaml.MarkedYAMLError as exc:  # Only the integer mark is used, never the problem text.
+        _flag(reasons, _INVALID, "yaml_syntax", exc.problem_mark)
+        return [], _bounded(reasons)
+    except yaml.reader.ReaderError:
+        return [], [f"{_INVALID}.unprintable_character"]
     except (yaml.YAMLError, ValueError, RecursionError):
         return [], [_INVALID]
+    if root is None:
+        return [], [f"{_INVALID}.empty_document"]
 
-    hits, volumes, reasons = [], set(), set()
-    document = _fields(root, reasons)
+    hits, volumes, keys, names = [], {}, {}, {}
+    document = _fields(root, reasons, keys=keys)
     override = "override" in Path(path).name.lower().split(".")[1:-1]
-    if override or "include" in document:
-        reasons.add(_OVERRIDE)
-    services = document.get("services")
+    if override:
+        reasons.add(f"{_OVERRIDE}.override_file")
+    if "include" in document:
+        _flag(reasons, _OVERRIDE, "include", keys["include"])
     context = (settings or ComposeSettings(), document, override)
-    lines = {}
-    if services is not None and services.id == "mapping":
-        lines = {key.value: key.start_mark.line + 1 for key, _ in services.value if key.id == "scalar"}
-    for name, service in _fields(services, reasons).items():
+    services = _fields(document.get("services"), reasons, root, names)
+    for name, service in services.items():
         if len(name) <= 128 and _ID.fullmatch(name):
-            _service(name, lines[name], service, context, hits, volumes, reasons, inventory, path)
+            _service(name, names[name].start_mark.line + 1, service, context, hits, volumes, reasons, inventory, path)
         else:
-            reasons.add(_INVALID)
+            _flag(reasons, _INVALID, "invalid_service_name", names[name])
     _named_volumes(document, volumes, reasons)
-    return hits, sorted(reasons)
+    return hits, _bounded(reasons)

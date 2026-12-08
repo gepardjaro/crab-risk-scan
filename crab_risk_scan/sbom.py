@@ -57,6 +57,17 @@ def relativize(value, target):
     return clean(value)
 
 
+def without_labels(document):
+    """Drop the `syft:image:labels:*` properties that Syft copies from an image configuration.
+
+    Labels are free-form text from the untrusted image; like tags, they stay out of CRAB's outputs."""
+    metadata = document.get("metadata")
+    if isinstance(metadata, dict) and isinstance(metadata.get("properties"), list):
+        metadata["properties"] = [item for item in metadata["properties"] if not (
+            isinstance(item, dict) and str(item.get("name", "")).startswith("syft:image:labels:"))]
+    return document
+
+
 def generate(directory, executable=None, formats=("cyclonedx-json",), *, timeout=900, revision=None, archive=None,
              manifest=None):
     """Return {format: document} for every requested format from a single Syft run.
@@ -110,7 +121,8 @@ def generate(directory, executable=None, formats=("cyclonedx-json",), *, timeout
             if len(data) > LIMIT:
                 raise SbomError("sbom_size_limit", "SBOM exceeds the 32 MiB output limit")
             try:
-                documents[fmt] = relativize(_validate(fmt, json.loads(data)), target)
+                document = relativize(_validate(fmt, json.loads(data)), target)
+                documents[fmt] = without_labels(document) if archive else document
             except (ValueError, RecursionError):
                 raise SbomError("sbom_invalid", f"Syft returned an invalid {fmt} document") from None
         return documents

@@ -3,7 +3,7 @@ import json
 import sys
 from pathlib import Path
 
-from . import engines, pipeline, runner
+from . import engines, netpolicy, pipeline, runner
 from .evidence import INVALID, LEVELS, array, load_json, mapping, validate_saved_flow
 from .policy import exit_status, reevaluate
 from .reports import atomic_write
@@ -17,6 +17,17 @@ STRICT_FAILURES = ("integrity_failed", "manifest_outdated", "manifest_invalid", 
 def fail(command, message):
     print(f"crab-risk-scan {command}: error: {message}", file=sys.stderr)
     return 2
+
+
+def incomplete(command, report):
+    """Bounded stderr summary of the report errors behind exit status 2; stdout stays unchanged."""
+    errors = report.get("errors")
+    if not isinstance(errors, list) or not errors:
+        return
+    print(f"crab-risk-scan {command}: incomplete: {len(errors)} error{'s' * (len(errors) != 1)}",
+          file=sys.stderr)
+    for line in runner.error_lines(errors):
+        print(line, file=sys.stderr)
 
 
 def run_rules(args):
@@ -34,6 +45,8 @@ def run_scan(args):
         pipeline.write_scan_outputs(result, args)
     except (OSError, ValueError) as exc:
         return fail("scan", f"cannot write outputs: {exc}")
+    if result.exit_code == 2:
+        incomplete("scan", result.report)
     return result.exit_code
 
 
@@ -67,7 +80,11 @@ def run_gate(args):
     report = reevaluate(report, policy=args.policy, exceptions=args.exceptions, fail_on=args.fail_on,
                         new_since=args.new_since, epss=args.epss, kev=args.kev)
     print(json.dumps(report["policy"], indent=2))
-    return exit_status(report)
+    status = exit_status(report)
+    if status == 2:
+        sys.stdout.flush()
+        incomplete("gate", report)
+    return status
 
 
 def run_engines_list(args):
@@ -91,9 +108,10 @@ def run_engines_list(args):
 
 def run_engines_install(args):
     try:
-        results = engines.install(args.dest, args.engine or None, args.platform, manifest=args.manifest,
-                                  pwsh=args.pwsh)
-    except (engines.EngineError, OSError) as exc:
+        policy = netpolicy.load(args.network_policy)
+        results = engines.install(args.dest, args.engine or None, args.platform, policy=policy,
+                                  manifest=args.manifest, pwsh=args.pwsh)
+    except (engines.EngineError, OSError, netpolicy.PolicyError) as exc:
         return fail("engines install", exc)
     return 2 if any(status != "installed" for _, status, _ in results) else 0
 
@@ -103,10 +121,11 @@ def run_db_update(args):
             args.cache_dir.resolve().is_relative_to(args.directory.resolve()):
         return fail("db update", "--cache-dir must be outside DIRECTORY")
     try:
+        policy = netpolicy.load(args.network_policy)
         manifest = pipeline.load_engine_manifest(args.engine_manifest, args.directory,
                                                  conflicts=bool(args.engine_path))
         results = engines.update_databases(args.cache_dir, args.directory, engine_paths=dict(args.engine_path),
-                                           manifest=manifest)
+                                           policy=policy, manifest=manifest)
     except (engines.EngineError, OSError, ValueError) as exc:
         return fail("db update", exc)
     return 2 if any(status != "updated" for _, status, _ in results) else 0
@@ -181,6 +200,8 @@ def build_parser():
                          help="record the installed files in this engine manifest for strict mode")
     install.add_argument("--pwsh", type=Path, metavar="PATH",
                          help="absolute path of the PowerShell executable to record with PSScriptAnalyzer")
+    install.add_argument("--network-policy", type=Path, action="append", default=[], metavar="FILE",
+                         help="network policy that restricts the downloads (repeatable)")
     install.set_defaults(handler=run_engines_install)
 
     db = sub.add_parser("db", help="manage offline vulnerability databases")
@@ -194,6 +215,8 @@ def build_parser():
                         metavar="NAME=/abs/path", help="trusted executable for an engine (repeatable)")
     update.add_argument("--engine-manifest", type=Path, metavar="FILE",
                         help="run Trivy only from its verified installation (default: CRAB_ENGINE_MANIFEST)")
+    update.add_argument("--network-policy", type=Path, action="append", default=[], metavar="FILE",
+                        help="network policy that restricts the downloads (repeatable)")
     update.set_defaults(handler=run_db_update)
 
     inventory = sub.add_parser("sbom", help="catalog a local repository with Syft")
