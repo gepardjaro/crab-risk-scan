@@ -1353,5 +1353,62 @@ class CliTests(unittest.TestCase):
             self.assertIsNone(default.forwarded_allow_ips)
 
 
+
+class TokenFileTests(ServerCase):
+    """A token is delivered only to a checked, new file and is never saved without it."""
+
+    def token_names(self):
+        from crab_risk_scan.server import admin
+
+        return [row["name"] for row in admin.list_tokens(self.settings)]
+
+    def test_token_file_is_not_written_through_a_link_or_left_after_a_failure(self):
+        from crab_risk_scan.server import admin
+
+        outside, work = self.base / "outside", self.base / "work"
+        outside.mkdir()
+        work.mkdir()
+        try:
+            os.symlink(outside, work / "secrets", target_is_directory=True)
+        except OSError:
+            if os.name != "nt":
+                self.skipTest("cannot create symbolic links here")
+            import _winapi
+
+            _winapi.CreateJunction(str(outside), str(work / "secrets"))
+        self.addCleanup(os.chdir, os.getcwd())
+        os.chdir(work)
+        with self.assertRaisesRegex(admin.AdminError, "link"):
+            admin.create_token(self.settings, "linked", ["worker"], output_file=Path("secrets") / "token")
+        self.assertEqual(list(outside.iterdir()), [])
+
+        target = self.base / "token"
+        original = os.fdopen
+
+        class Failing:
+            def __init__(self, stream):
+                self.stream = stream
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                self.stream.close()
+                return False
+
+            def write(self, data):
+                raise OSError(28, "No space left on device")
+
+        with mock.patch.object(os, "fdopen", lambda fd, *a, **k: Failing(original(fd, *a, **k))), \
+                self.assertRaisesRegex(admin.AdminError, "No space left"):
+            admin.create_token(self.settings, "unwritten", ["worker"], output_file=target)
+        self.assertFalse(target.exists())
+        with mock.patch("sqlalchemy.orm.Session.commit", side_effect=RuntimeError("database unavailable")), \
+                self.assertRaises(RuntimeError):
+            admin.create_token(self.settings, "uncommitted", ["worker"], output_file=target)
+        self.assertFalse(target.exists())
+        self.assertEqual([name for name in self.token_names() if name in {"linked", "unwritten", "uncommitted"}], [])
+
+
 if __name__ == "__main__":
     unittest.main()

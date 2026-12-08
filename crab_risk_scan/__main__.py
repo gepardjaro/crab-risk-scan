@@ -6,7 +6,7 @@ from pathlib import Path
 from . import engines, netpolicy, pipeline, runner
 from .evidence import INVALID, LEVELS, array, load_json, mapping, validate_saved_flow
 from .policy import exit_status, reevaluate
-from .reports import atomic_write
+from .reports import UnsafeOutputError, atomic_write
 from .sbom import SBOM_FORMATS, SbomError, generate
 from .server import cli as server_cli
 
@@ -133,11 +133,13 @@ def run_sbom(args):
         document = generate(args.directory, args.syft, [fmt], timeout=args.engine_timeout)[fmt]
         data = (json.dumps(document, indent=2) + "\n").encode("utf-8")
         if args.output:
-            atomic_write(args.output, data)
+            atomic_write(args.output, data, untrusted=(args.directory,))
         else:
             sys.stdout.buffer.write(data)
     except SbomError as exc:
         return fail("sbom", f"SBOM generation failed: {exc}")
+    except UnsafeOutputError as exc:
+        return fail("sbom", f"cannot write {args.output.name}: {exc}")
     except OSError as exc:
         return fail("sbom", f"SBOM generation failed: {type(exc).__name__}")
     return 0

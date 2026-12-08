@@ -359,7 +359,7 @@ class Worker:
         else:
             raise JobError("unsupported source type")
         output = workdir / "out"
-        output.mkdir()
+        output.mkdir(mode=0o700)
         code, log = self.run_scan(self.command(directory, output, options, revision, branch, repository),
                                   workdir, heartbeat)
         report_path = output / "report.json"
