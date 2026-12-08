@@ -46,6 +46,8 @@ def run_scan(args):
         return fail("scan", f"cannot write outputs: {exc}")
     if result.exit_code == 2:
         incomplete("scan", result.report)
+    if result.raw_error:
+        return fail("scan", f"cannot keep raw reports: {result.raw_error}")
     return result.exit_code
 
 

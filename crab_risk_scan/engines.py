@@ -785,6 +785,12 @@ def run_engines(options, work_root, *, archive=None, omit_image=False):
         meta["status"] = status
         if reason:
             meta["reason"] = reason
+        if getattr(options, "keep_raw", None):
+            # --keep-raw: the report as the engine left it, plus ShellCheck's batches when merging failed.
+            batches = sorted(work.output.glob("shellcheck-*.json"), key=lambda p: int(p.stem.rpartition("-")[2]))
+            meta["raw_files"] = [("", ctx.report)] + [
+                (f".batch-{index}", path) for index, path in enumerate(batches)
+                if engine.name == "shellcheck" and status == "failed"]
         results.append((engine.producer, ctx.report if status in ("complete", "partial") else None, meta))
     return results
 

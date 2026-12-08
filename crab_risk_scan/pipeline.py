@@ -10,7 +10,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from . import engines, netpolicy, reports
+from . import engines, netpolicy, rawreports, reports
 from .compose import (DEFAULT_ADMIN_PORTS, ComposeSettings, inspect_compose, is_compose, parse_admin_ports,
                       parse_hardening)
 from .evidence import LEVELS, token
@@ -73,6 +73,7 @@ class ScanOptions:
     image_sbom: bool = False
     network_policy: netpolicy.NetworkPolicy | None = None
     compose: ComposeSettings = field(default_factory=ComposeSettings)
+    keep_raw: Path | None = None
 
 
 @dataclass
@@ -80,6 +81,7 @@ class ScanResult:
     report: dict
     sboms: dict[str, dict]
     exit_code: int
+    raw_error: str | None = None
 
 
 def _scope(reason="not_applicable"):
@@ -378,6 +380,9 @@ def add_scan_arguments(parser):
                      help="per-engine timeout (default 900)")
     run.add_argument("--mojo-grammar", type=Path, metavar="PATH",
                      help="absolute path to a trusted Mojo grammar library")
+    run.add_argument("--keep-raw", type=Path, metavar="DIR",
+                     help="copy each engine's raw report into DIR, a new private directory, for debugging; "
+                          "the files can contain source and secret context: never publish them")
     add_output_arguments(parser)
 
 
@@ -426,6 +431,10 @@ def options_from_args(args):
         raise ValueError("--engine-path lists an engine more than once")
     if args.cache_dir and args.cache_dir.resolve().is_relative_to(directory.resolve()):
         raise ValueError("--cache-dir must be outside the scanned directory")
+    keep_raw = getattr(args, "keep_raw", None)
+    if keep_raw is not None:
+        keep_raw = rawreports.validate(keep_raw, directory, output_dir=getattr(args, "output_dir", None),
+                                       cache_dir=args.cache_dir or engines.default_cache_dir(), engines=selection)
     policy = netpolicy.load(args.network_policy)
     if not args.offline:
         policy.require_engine_network("--online")
@@ -438,7 +447,7 @@ def options_from_args(args):
         exceptions=args.exceptions, fail_on=args.fail_on, new_since=args.new_since, epss=args.epss,
         kev=args.kev, offline=args.offline, cache_dir=args.cache_dir, engine_paths=paths,
         engine_timeout=args.engine_timeout, mojo_grammar=grammar, network_policy=policy,
-        compose=ComposeSettings(args.compose_hardening, args.compose_admin_ports))
+        compose=ComposeSettings(args.compose_hardening, args.compose_admin_ports), keep_raw=keep_raw)
 
 
 def _archives(options, work, local, images, inputs):
@@ -517,32 +526,44 @@ def execute(options):
                  compose=options.compose, images=images, discover_images=options.discover_images)
     sboms = {}
     inventory = options.inventory
+    report = raw_error = None
     with tempfile.TemporaryDirectory(prefix="crab-run-") as work:
         work = Path(work)
         inputs = []
-        if not local["errors"] or local["errors"][0]["reason"] != "expected_directory":
-            inputs.extend(engines.run_engines(options, work, omit_image=bool(options.image_archive and not options.image)))
-            archive = _archives(options, work, local, images, inputs)
-            if options.sbom_formats and (not options.image_sbom or archive is not None):
-                try:
-                    sboms = generate(root, options.engine_paths.get("syft"), options.sbom_formats,
-                                     timeout=options.engine_timeout, revision=options.revision,
-                                     archive=archive if options.image_sbom else None)
-                    if options.image_sbom:
-                        local["sbom_digest"] = archive.digest
-                        local["image_archives"][0]["sbom"] = "complete"
-                    inventory = sboms["cyclonedx-json"]
-                except SbomError as exc:
-                    if options.image_sbom:
-                        local["image_archives"][0]["sbom"] = "failed"
-                    local["errors"].append({"reason": exc.reason, "producer": "syft"})
-        inputs.extend((producer, path, {"origin": "report"}) for producer, path in options.imports)
-        report = collect(local, root=root, inputs=inputs, run_manifest=options.run_manifest,
-                         revision=options.revision, branch=options.branch, repository=options.repository,
-                         inventory=inventory, policy=options.policy, exceptions=options.exceptions,
-                         fail_on=options.fail_on, new_since=options.new_since, epss=options.epss,
-                         kev=options.kev)
-    return ScanResult(report=report, sboms=sboms, exit_code=exit_status(report))
+        try:
+            report = _run(options, root, work, local, images, inputs, inventory, sboms)
+        finally:
+            if options.keep_raw:
+                # Also on failure: a scan that raised is the one worth debugging.
+                raw_error = rawreports.keep(options.keep_raw, inputs,
+                                            report["revision"] if report else options.revision)
+    return ScanResult(report=report, sboms=sboms, exit_code=exit_status(report), raw_error=raw_error)
+
+
+def _run(options, root, work, local, images, inputs, inventory, sboms):
+    """Engines, archives, SBOM and collect() inside the private work folder. Appends to `inputs` and `sboms`."""
+    if not local["errors"] or local["errors"][0]["reason"] != "expected_directory":
+        inputs.extend(engines.run_engines(options, work, omit_image=bool(options.image_archive and not options.image)))
+        archive = _archives(options, work, local, images, inputs)
+        if options.sbom_formats and (not options.image_sbom or archive is not None):
+            try:
+                sboms.update(generate(root, options.engine_paths.get("syft"), options.sbom_formats,
+                                      timeout=options.engine_timeout, revision=options.revision,
+                                      archive=archive if options.image_sbom else None))
+                if options.image_sbom:
+                    local["sbom_digest"] = archive.digest
+                    local["image_archives"][0]["sbom"] = "complete"
+                inventory = sboms["cyclonedx-json"]
+            except SbomError as exc:
+                if options.image_sbom:
+                    local["image_archives"][0]["sbom"] = "failed"
+                local["errors"].append({"reason": exc.reason, "producer": "syft"})
+    inputs.extend((producer, path, {"origin": "report"}) for producer, path in options.imports)
+    return collect(local, root=root, inputs=inputs, run_manifest=options.run_manifest,
+                   revision=options.revision, branch=options.branch, repository=options.repository,
+                   inventory=inventory, policy=options.policy, exceptions=options.exceptions,
+                   fail_on=options.fail_on, new_since=options.new_since, epss=options.epss,
+                   kev=options.kev)
 
 
 def _template(value):

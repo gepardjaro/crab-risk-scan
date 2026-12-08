@@ -52,7 +52,7 @@ Every engine run uses these controls:
 | Executable | Found through `--engine-path NAME=/abs/path`, then `CRAB_ENGINE_DIR`, then absolute `PATH` entries. An executable inside the scanned directory is always rejected. On Windows only `.exe` files are accepted. |
 | Environment | Allow-list of system variables. `PATH` loses relative entries and entries inside the target. `HOME`, `USERPROFILE`, `XDG_*`, `APPDATA`, `LOCALAPPDATA`, `TMP` and `TEMP` point into a private directory. Telemetry and update checks are off. |
 | Working directory | A fresh private directory outside the target, so engines never load configuration from the target as their cwd |
-| Input and output | stdin is closed. stderr is discarded because diagnostics can quote source. Reports are written to the private directory. |
+| Input and output | stdin is closed. stderr is discarded because diagnostics can quote source. Reports are written to the private directory and deleted after the scan, unless `--keep-raw DIR` [keeps a copy](#keeping-raw-engine-reports). |
 | Limits | `--engine-timeout` (default 900 seconds) is one deadline for all of an engine's commands, including ShellCheck batches. Expiry kills the process tree. On POSIX, CPU time, core dumps (0) and file size (4 GiB) are also limited. |
 
 `crab-risk-scan engines` lists each engine with its pinned version, resolved path, detected version and status (`ok`, `version_mismatch`, `not_installed`). `--json` prints the same records. Check the detected versions on the offline host: a successful version probe during `scan` does not enforce the lock against other executables discovered on `PATH`.
@@ -170,7 +170,7 @@ If a supplied trace is malformed, refers outside the checkout, or lacks a source
 
 ## Run manifest
 
-`--run-manifest run.json` lists reports produced elsewhere (schema: [run-manifest-v1](../crab_risk_scan/schemas/run-manifest-v1.schema.json)). Files are relative to the manifest folder. Status is complete, partial or failed. A failed producer can be listed without a file. Inputs from the manifest have origin `manifest`. A rejected manifest gives an `invalid_run_manifest[.DETAIL]` error.
+`--run-manifest run.json` lists reports produced elsewhere (schema: [run-manifest-v1](../crab_risk_scan/schemas/run-manifest-v1.schema.json)). Files are relative to the manifest folder. Status is complete, partial or failed. A failed producer can be listed without a file. Inputs from the manifest have origin `manifest`. A rejected manifest gives an `invalid_run_manifest[.DETAIL]` error. `--keep-raw` writes one for the engines it ran.
 
 ```json
 {"version": 1, "revision": "example-commit", "reports": [
@@ -257,6 +257,28 @@ opengrep scan --config opengrep-v1.yml --enable-interfile --interfile-depth 6 \
   --json --output opengrep-depth6.json "$TARGET" &&
 crab-risk-scan scan "$TARGET" --engines none --opengrep opengrep-depth6.json --output depth6.json
 ```
+
+### Keeping raw engine reports
+
+`scan` and `ci` accept `--keep-raw DIR` to debug an engine result, for example an `invalid_report.DETAIL` error. After the engines finish, CRAB creates DIR (mode 0700 on POSIX) and copies each executed engine's report into it, unchanged and mode 0600:
+
+- `NN-PRODUCER.json`, where NN is the input number in the report's `imports[].input` and PRODUCER is the producer name (`osv` for OSV-Scanner). A report larger than 64 MiB is cut there and named `NN-PRODUCER.truncated.json`. Copying stops at 1 GiB in total.
+- `NN-shellcheck.batch-K.json`, ShellCheck's per-batch output, only when ShellCheck failed.
+- `run-manifest.json`, when the scan has a revision: a [run manifest](#run-manifest) of the engines that ran, with their status and reason. It lists a complete or partial engine only when its report was copied.
+
+A failed or timed-out engine's report is copied as the engine left it; an engine that wrote nothing has no file. Saved reports given with `--PRODUCER` or `--run-manifest`, image archives, SBOMs and engine stderr are not copied. With `--engines none` the option is refused.
+
+DIR must not exist yet, its parent must exist, and it must not overlap the scanned directory, `--output-dir` (in `ci`, `crab-results` by default) or the engine cache. Copying is fail-closed: a refused file (a symlink, a non-regular file, an unwritable folder or the size budget) gives `cannot keep raw reports: REASON` on stderr and exit 2 after the outputs are written. In `ci` the reason is also `raw_error` in `crab-run.json`. On success the option adds no output, and `report.json`, stdout and the exit status are the same as without it. The [scan worker](server.md#workers) never keeps raw reports.
+
+To replay the adapters on the kept files, run from the same checkout path:
+
+```sh
+crab-risk-scan scan "$TARGET" --engines none --run-manifest raw/run-manifest.json --revision "$REVISION"
+```
+
+Replayed inputs have origin `manifest`. A replay skips two checks that only apply to a live run: the archive identity check of `trivy-image` reports from `--image-archive`, and the check that Checkov reported only the frameworks CRAB selected. Those inputs can therefore import differently.
+
+The files are raw engine output. They can contain source lines, secret context (Gitleaks redacts the secret itself) and Checkov resource hashes. Keep them private: never upload them as a CI artifact, attach them to an issue or put them in a cache.
 
 Check the new report's errors and imports. A saved report without producer errors
 is marked `imported`. Another depth warning means analysis is still partial.

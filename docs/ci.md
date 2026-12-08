@@ -22,6 +22,7 @@ crab-risk-scan ci . --policy .crab/policy.json --exceptions .crab/exceptions.jso
 | `--format vex\|docx` | none | Also write `report.vex.json` or `report.docx` into the folder |
 | `--output FILE` | none | Write an additional report file. The format follows the file name. |
 | `--template NAME` | technical | `technical`, `executive` or a `.docx` file for the Markdown, HTML and DOCX reports |
+| `--keep-raw DIR` | none | [Keep raw engine reports](integrations.md#keeping-raw-engine-reports) for debugging. DIR must be new and outside the artifact folder, the cache and the checkout. Never publish it. |
 
 Install CRAB in a trusted environment and run the installed command from outside the target checkout's import path. The scanner image does this for you.
 
@@ -38,7 +39,7 @@ Install CRAB in a trusted environment and run the installed command from outside
 | `sbom.cdx.json` | CycloneDX SBOM, with `--sbom` |
 | `crab-run.json` | Run record: platform, run URL, start and finish times, outputs, scan and final exit status, policy summary, severity counts and upload result |
 
-`crab-run.json` never contains the token. A scan that produced no report still writes `crab-run.json` with `scan_error`.
+`crab-run.json` never contains the token. A scan that produced no report still writes `crab-run.json` with `scan_error`. `raw_error` is `null`, or the reason `--keep-raw` could not keep the raw reports (exit 2).
 
 ## Platform detection
 

@@ -534,6 +534,10 @@ def finish(result, *, directory, output_dir, platform, extra_formats=(), extra_o
     if artifact_error:
         print(f"error: writing artifacts failed: {plain(artifact_error)}", file=stderr)
         exit_code = 2
+    raw_error = getattr(result, "raw_error", None)
+    if raw_error:
+        print(f"error: keeping raw reports failed: {plain(raw_error)}", file=stderr)
+        exit_code = 2
 
     upload_result = None
     if server:
@@ -561,6 +565,7 @@ def finish(result, *, directory, output_dir, platform, extra_formats=(), extra_o
         "branch": report.get("branch"),
         "outputs": [_output_name(path, output_dir) for path in written],
         "artifact_error": artifact_error,
+        "raw_error": raw_error,
         "scan_exit_code": result.exit_code,
         "exit_code": exit_code,
         "no_fail": no_fail,
