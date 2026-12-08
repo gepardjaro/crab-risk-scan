@@ -182,7 +182,10 @@ def build_parser():
     add_policy_arguments(gate)
     gate.set_defaults(handler=run_gate)
 
-    tools = sub.add_parser("engines", help="list engines, resolved paths, versions and pinned versions")
+    # Without abbreviations: Python 3.11 matches the install options against these, and `--engine` would be
+    # ambiguous between --engine-path and --engine-manifest.
+    tools = sub.add_parser("engines", help="list engines, resolved paths, versions and pinned versions",
+                           allow_abbrev=False)
     tools.add_argument("--json", action="store_true", help="print JSON")
     tools.add_argument("--engine-path", type=pipeline.engine_path, action="append", default=[],
                        metavar="NAME=/abs/path", help="trusted executable for an engine (repeatable)")
