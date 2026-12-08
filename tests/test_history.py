@@ -1,6 +1,7 @@
 """Server-side finding history (#40) and ownership filters (#39)."""
 import unittest
 from datetime import timedelta
+from urllib.parse import quote
 
 try:
     from sqlalchemy import select, update
@@ -254,7 +255,8 @@ class UploadMetadataTests(HistoryCase):
     def test_header_validation_and_clamping(self):
         for headers in ({"upload_id": "bad id"}, {"upload_id": "x" * 65}, {"at": "2026-01-01 00:00:00"},
                         {"at": "2026-02-30T00:00:00Z"}, {"root": "../up/"}, {"root": "/abs/"}, {"root": "a//b"},
-                        {"root": "c:/x"}, {"root": "a\\b"}, {"root": "x" * 1025}):
+                        {"root": "c:/x"}, {"root": "a\\b"}, {"root": "x" * 1025}, {"root": "a%zz/"},
+                        {"root": "a%2/"}, {"root": "%ff/"}, {"root": "%2e%2e/"}, {"root": "a%0a/"}):
             with self.subTest(headers=headers):
                 self.send(report(), status=422, **headers)
         scan = self.send(report(), at="2999-01-01T00:00:00Z", root="services/api/")
@@ -262,6 +264,15 @@ class UploadMetadataTests(HistoryCase):
         self.assertLessEqual(detail["scanned_at"], utcnow().isoformat(timespec="seconds") + "Z")
         self.assertEqual(self.entry(B323)["stream"]["scan_root"], "services/api/")
         self.send(report(), root="")
+
+    def test_encoded_scan_roots(self):
+        # Leading spaces and non-ASCII roots survive transit percent-encoded and keep separate streams.
+        roots = (" team-one/app/", " team-two/app/", "équipe/app/")
+        for index, root in enumerate(roots):
+            self.send(report(f"r{index}"), at=moment(index), root=quote(root, safe="/"))
+        streams = {item["stream"]["scan_root"]: item["stream"]["id"] for item in self.entries()}
+        self.assertEqual(set(streams), set(roots))
+        self.assertEqual(len(set(streams.values())), 3)
 
 
 class JobHistoryTests(HistoryCase):

@@ -12,7 +12,7 @@ import zlib
 from datetime import date, datetime, time, timedelta
 from functools import lru_cache
 from pathlib import Path
-from urllib.parse import urlsplit
+from urllib.parse import unquote_to_bytes, urlsplit
 
 from sqlalchemy import and_, delete, func, not_, or_, select, update
 
@@ -42,6 +42,7 @@ MAX_QUEUED_JOBS = 100
 SCAN_ROOT_LIMIT = 1024
 SCANNED_AT = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z")
 UPLOAD_ID = re.compile(r"[A-Za-z0-9._-]{1,64}")
+BAD_ESCAPE = re.compile(r"%(?![0-9A-Fa-f]{2})")
 OWNERSHIP_STATES = ("matched", "shared", "unmatched", "no_path")
 SCHEMA_PATH = Path(__file__).resolve().parent.parent / "schemas" / "report-v3.schema.json"
 
@@ -169,6 +170,16 @@ def valid_scan_root(value):
     return all(part not in ("", ".", "..") for part in parts)
 
 
+def decoded_scan_root(value):
+    """Strict percent-decoding of X-Crab-Scan-Root: ASCII escapes of UTF-8 text, or None when malformed."""
+    if not value.isascii() or BAD_ESCAPE.search(value):
+        return None
+    try:
+        return unquote_to_bytes(value).decode("utf-8")
+    except UnicodeDecodeError:
+        return None
+
+
 def upload_metadata(headers, now=None):
     """Validated X-Crab-Scanned-At, X-Crab-Upload-Id and X-Crab-Scan-Root upload headers."""
     result = {}
@@ -188,8 +199,9 @@ def upload_metadata(headers, now=None):
         result["upload_id"] = upload_id
     scan_root = headers.get("x-crab-scan-root")
     if scan_root is not None:
-        if not valid_scan_root(scan_root):
-            raise ApiError(422, "X-Crab-Scan-Root must be a relative POSIX path without '..'")
+        scan_root = decoded_scan_root(scan_root)
+        if scan_root is None or not valid_scan_root(scan_root):
+            raise ApiError(422, "X-Crab-Scan-Root must be a percent-encoded relative POSIX path without '..'")
         result["scan_root"] = scan_root
     return result
 

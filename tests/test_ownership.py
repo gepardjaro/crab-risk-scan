@@ -2,6 +2,7 @@ import copy
 import json
 import os
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -15,6 +16,16 @@ from crab_risk_scan import ownership, runner
 from crab_risk_scan.ownership import OwnershipError, Settings, compile_pattern, parse_codeowners, parse_service_map
 from crab_risk_scan.policy import reevaluate
 from crab_risk_scan.reports import markdown
+
+
+def _is_link(path):
+    """Symbolic link or junction (Path.is_junction needs Python 3.12)."""
+    try:
+        info = os.lstat(path)
+    except FileNotFoundError:
+        return False
+    return stat.S_ISLNK(info.st_mode) or bool(getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT)
+
 
 ROOT = Path(__file__).resolve().parents[1]
 SCHEMAS = ROOT / "crab_risk_scan/schemas"
@@ -265,11 +276,62 @@ class Assignment(unittest.TestCase):
                 except OwnershipError as caught:
                     raw = caught.reason
         finally:
-            if github.is_symlink() or github.is_junction():
+            if _is_link(github):
                 os.unlink(github) if os.name != "nt" else os.rmdir(github)
         self.assertTrue(swapped)
         self.assertNotIn(b"@outsider", raw if isinstance(raw, bytes) else raw.encode())
         self.assertIn(raw, ((self.root / ".github-real/CODEOWNERS").read_bytes(), "invalid_codeowners"))
+
+    @unittest.skipUnless(os.name == "nt", "the handle check guards the Windows walk")
+    def test_repeated_swaps_around_checks_are_refused(self):
+        # The parent is real at every name check and a junction only while the file is opened, so sequential
+        # rechecks see nothing; the handle's final path still leads outside the root.
+        import _winapi
+        outside = tempfile.TemporaryDirectory()
+        self.addCleanup(outside.cleanup)
+        (Path(outside.name) / "CODEOWNERS").write_text("* @outsider\n", encoding="utf-8")
+        github, real = self.root / ".github", self.root / ".github-real"
+        original_open, original_lstat, original_stat = os.open, os.lstat, os.stat
+        opened = []
+
+        def linked():
+            return bool(original_lstat(github).st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT)
+
+        def to_real():
+            if linked():
+                os.rmdir(github)
+                os.rename(real, github)
+
+        def to_junction():
+            if not linked():
+                os.rename(github, real)
+                _winapi.CreateJunction(outside.name, str(github))
+
+        def checked(original):
+            def call(path, *args, **kwargs):
+                to_real()
+                return original(path, *args, **kwargs)
+            return call
+
+        def swapped_open(path, *args, **kwargs):
+            if os.fspath(path).replace("\\", "/").endswith(".github/CODEOWNERS"):
+                to_junction()
+                opened.append(True)
+                try:
+                    return original_open(path, *args, **kwargs)
+                finally:
+                    to_real()
+            return original_open(path, *args, **kwargs)
+
+        try:
+            with mock.patch("os.open", swapped_open), mock.patch("os.lstat", checked(original_lstat)), \
+                    mock.patch("os.stat", checked(original_stat)):
+                with self.assertRaises(OwnershipError) as caught:
+                    ownership._safe_read(self.root, ".github/CODEOWNERS")
+        finally:
+            to_real()
+        self.assertTrue(opened)
+        self.assertEqual(caught.exception.reason, "invalid_codeowners")
 
     def test_markdown_and_runner_summary(self):
         report = reevaluate(FIXTURE, ownership=self.settings)

@@ -7,6 +7,7 @@ import sys
 import tempfile
 import threading
 import unittest
+import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
@@ -427,15 +428,20 @@ class Upload(Publishing):
         values = parse_outputs((self.root / "output.txt").read_text(encoding="utf-8"))
         self.assertEqual((values["upload-status"], values["scan-url"]), ("uploaded", "https://crab.example.com/scans/7"))
 
-    def test_scan_root_with_repeated_spaces_is_sent(self):
-        # Regression: roots with consecutive spaces lost the header and merged into the root-less stream.
+    def test_scan_root_is_percent_encoded(self):
+        # Every root the server accepts is sent; spaces (leading ones too) and non-ASCII text are percent-encoded so
+        # transit cannot trim or mangle them. Roots the server would reject are left out.
         sent = {}
-        for root in ("team  one/app/", "team  two/app/", "équipe/app/", "a:b/"):
+        for root in ("team  one/app/", " team-one/app/", " team-two/app/", "équipe/app/", "100%/", "a:b/", "../x/"):
             with StubServer(201, {"id": 1}) as stub:
                 runner.upload(stub.url, "demo-service", TOKEN, FIXTURE, scan_root=root)
             sent[root] = stub.requests[0]["headers"].get("X-Crab-Scan-Root")
-        self.assertEqual(sent, {"team  one/app/": "team  one/app/", "team  two/app/": "team  two/app/",
-                                "équipe/app/": None, "a:b/": None})
+        self.assertEqual(sent, {"team  one/app/": "team%20%20one/app/", " team-one/app/": "%20team-one/app/",
+                                " team-two/app/": "%20team-two/app/", "équipe/app/": "%C3%A9quipe/app/",
+                                "100%/": "100%25/", "a:b/": None, "../x/": None})
+        for root, value in sent.items():
+            if value is not None:
+                self.assertEqual(urllib.parse.unquote(value, errors="strict"), root)
 
     def test_scan_metadata_headers(self):
         environ = GITHUB | {"GITHUB_OUTPUT": str(self.root / "output.txt"), "GITHUB_WORKSPACE": str(self.root.parent)}

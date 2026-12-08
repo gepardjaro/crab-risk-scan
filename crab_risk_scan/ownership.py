@@ -326,27 +326,51 @@ def _read_pinned(root, parts):
             os.close(fd)
 
 
+def _final_path(fd):
+    """Final path of an open handle (Windows), as the kernel resolved it: links and junctions expanded."""
+    import ctypes
+    import msvcrt
+    from ctypes import wintypes
+    function = ctypes.WinDLL("kernel32", use_last_error=True).GetFinalPathNameByHandleW
+    function.argtypes = (wintypes.HANDLE, wintypes.LPWSTR, wintypes.DWORD, wintypes.DWORD)
+    function.restype = wintypes.DWORD
+    handle = msvcrt.get_osfhandle(fd)
+    size = 512
+    while True:
+        buffer = ctypes.create_unicode_buffer(size)
+        length = function(handle, buffer, size, 0)
+        if length == 0:
+            raise ctypes.WinError(ctypes.get_last_error())
+        if length < size:
+            return _plain_path(buffer.value)
+        size = length + 1
+
+
+def _plain_path(value):
+    if value.startswith("\\\\?\\UNC\\"):
+        return "\\\\" + value[8:]
+    return value[4:] if value.startswith("\\\\?\\") else value
+
+
 def _read_verified(root, parts):
-    # Without dir_fd (Windows) every component is checked before the open and again after it; a component
-    # replaced by a junction or link in between changes its identity or attributes and refuses the read.
-    path, infos = root, []
+    # Without dir_fd (Windows) names can be swapped between any check and the open, so the opened handle is the
+    # boundary: its final path must be exactly the expected file under the resolved root, and it must still be the
+    # inspected single-link regular file. The walk before the open only refuses visible links early.
+    path, info = root, None
     for index, part in enumerate(parts):
         path = path / part
         info = _inspect(path, None, index == len(parts) - 1)
         if info is None:
             return None
-        infos.append((path, info))
     if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
         raise OwnershipError("invalid_codeowners", _UNUSABLE)
+    expected = os.path.normcase(os.path.join(_plain_path(os.path.realpath(root)), *parts))
     flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
     with open(path, "rb", buffering=0, opener=lambda p, f: os.open(p, flags)) as stream:
         opened = os.fstat(stream.fileno())
-        if not stat.S_ISREG(opened.st_mode) or opened.st_nlink != 1 or not _same(opened, info):
+        if (not stat.S_ISREG(opened.st_mode) or opened.st_nlink != 1 or not _same(opened, info)
+                or os.path.normcase(_final_path(stream.fileno())) != expected):
             raise OwnershipError("invalid_codeowners", _UNUSABLE)
-        for component, before in infos:
-            after = os.lstat(component)
-            if _unsafe(after) or not _same(after, before):
-                raise OwnershipError("invalid_codeowners", _UNUSABLE)
         return stream.read(CODEOWNERS_LIMIT + 1)
 
 

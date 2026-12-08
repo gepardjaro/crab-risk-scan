@@ -106,7 +106,7 @@ Connected mode sends `POST /api/v1/projects/{key}/scans` to the server with the 
 | Network policy | Checked before connecting. A refused upload has `reason: network_policy` and is handled like any failed upload. |
 | Size | The report and SBOM are limited to 32 MiB each, matching the server |
 | Failure | A warning on stderr and in the platform's warning channel. `--require-upload` turns it into exit 2. |
-| Scan metadata | `X-Crab-Scanned-At` (the run's start time, `YYYY-MM-DDTHH:MM:SSZ`), `X-Crab-Upload-Id` (a random UUID per run, recorded as `upload_id` in `crab-run.json`) and `X-Crab-Scan-Root` (the scanned directory below the CI workspace, `""` or ending in `/`; left out when it is not printable ASCII). The JSON body is unchanged, so servers that do not know the headers ignore them. |
+| Scan metadata | `X-Crab-Scanned-At` (the run's start time, `YYYY-MM-DDTHH:MM:SSZ`), `X-Crab-Upload-Id` (a random UUID per run, recorded as `upload_id` in `crab-run.json`) and `X-Crab-Scan-Root` (the scanned directory below the CI workspace, `""` or ending in `/`, percent-encoded as UTF-8 so spaces and non-ASCII names arrive intact). The JSON body is unchanged, so servers that do not know the headers ignore them. |
 | Record | `crab-run.json` `upload`: `status`, `http_status`, `scan_id`, `url`, `reason` and the server's `detail`, with the token replaced by `[redacted]` |
 
 Create a project token with the `scan:upload` scope in the WebUI project settings and store it as a CI secret.

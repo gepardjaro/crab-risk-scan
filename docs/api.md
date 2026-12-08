@@ -78,7 +78,7 @@ The CI runner sends three optional upload headers. Servers before schema 3 ignor
 |---|---|---|
 | `X-Crab-Scanned-At` | `YYYY-MM-DDTHH:MM:SSZ` | When the scan ran. History orders scans by this time; a time in the future counts as the time of receipt. Without it, the time of receipt. |
 | `X-Crab-Upload-Id` | 1 to 64 letters, digits, `.`, `_` or `-` | Unique per project. A retry with the same report returns the stored scan with status 200; a different report answers 409. |
-| `X-Crab-Scan-Root` | Relative POSIX path, `""` or ending in `/`, at most 1024 characters, without `..`, `\` or `:` | The scanned directory within the checkout. Scans with different roots keep separate history. |
+| `X-Crab-Scan-Root` | Percent-encoded UTF-8 (as by `urllib.parse.quote(root, safe="/")`); decoded, a relative POSIX path, `""` or ending in `/`, at most 1024 characters, without `..`, `\`, `:` or control characters. An invalid escape or non-UTF-8 bytes return 422 | The scanned directory within the checkout. Scans with different roots keep separate history. |
 
 ScanSummary: `{id, project, revision, branch, source, status: "passed"|"failed"|"incomplete", created_at, counts: {critical, high, medium, low, info, unknown}, categories: {sast, secrets, iac, sca, container}, total, suppressed, new, policy: {passed, violations}}`. `counts`, `categories` and `total` cover unsuppressed findings under the current exceptions. `suppressed` counts the rest. `new` is the comparison's new count, or null without a comparison. `source` is `upload`, `runner` or `job`. `status` is `incomplete` when the report has errors.
 
