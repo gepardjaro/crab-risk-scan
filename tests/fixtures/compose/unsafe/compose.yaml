@@ -1,0 +1,21 @@
+# Synthetic fixture: each setting below is a Compose finding. ../corrected/compose.yaml fixes them.
+services:
+  agent:
+    image: example/agent:1.0
+    user: root
+    volumes:
+      - /etc:/host/etc:rw
+      - /run/containerd/containerd.sock:/run/containerd/containerd.sock:ro
+      - type: bind
+        source: /var/lib/docker
+        target: /docker-data
+    devices:
+      - /dev/kmsg:/dev/kmsg
+    device_cgroup_rules:
+      - "a *:* rwm"
+    security_opt:
+      - seccomp=unconfined
+    ports:
+      - "2222:22"
+      - target: 3389
+        published: "3389"

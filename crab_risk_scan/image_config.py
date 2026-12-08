@@ -1,13 +1,20 @@
-"""Inspect the configured user of a single local OCI image without unpacking layers."""
+"""Bounded Docker and OCI readers. Only canonical, verified exports reach engines."""
+import gzip
 import hashlib
+import io
 import json
 import os
 import re
 import stat
 import tarfile
+import tempfile
+import zlib
+from contextlib import ExitStack, contextmanager
+from dataclasses import dataclass
 from pathlib import Path
 
 from .evidence import array, mapping, network_path, reject_constant
+from .image_targets import reference
 
 _OCI = "application/vnd.oci.image."
 _MANIFEST = _OCI + "manifest.v1+json"
@@ -88,34 +95,6 @@ def _unique_object(pairs):
     return obj
 
 
-def _json(stream, member, digest=None):
-    if member is None:
-        raise ValueError("missing OCI metadata")
-    start, size = member
-    if size > _MAX_JSON:
-        raise _Limit
-    stream.seek(start)
-    raw = stream.read(size)
-    if len(raw) != size or (digest and hashlib.sha256(raw).hexdigest() != digest[7:]):
-        raise ValueError("metadata integrity mismatch")
-    return _struct(json.loads(raw.decode("utf-8"), object_pairs_hook=_unique_object, parse_constant=reject_constant))
-
-
-def _descriptor(desc, media_types, members):
-    desc = _struct(desc)
-    if "urls" in desc or "data" in desc or "artifactType" in desc:
-        raise _Unsupported
-    if desc.get("mediaType") not in media_types:
-        raise _Unsupported
-    digest = desc.get("digest")
-    if not isinstance(digest, str) or not _DIGEST.fullmatch(digest):
-        raise ValueError("invalid sha256 digest")
-    member = members.get("blobs/sha256/" + digest[7:])
-    if member is None or type(desc.get("size")) is not int or member[1] != desc["size"]:
-        raise ValueError("missing or incorrectly sized blob")
-    return digest, member
-
-
 def _schema(doc, media_type):
     if (type(doc.get("schemaVersion")) is not int or doc["schemaVersion"] != 2 or
             doc.get("mediaType", media_type) != media_type or "artifactType" in doc or "subject" in doc):
@@ -142,59 +121,293 @@ def _runtime_user(config):
     return False, "image_user_unknown"
 
 
-def _inspect(stream, size):
-    members = _members(stream, size)
-    if _json(stream, members.get("oci-layout")).get("imageLayoutVersion") != "1.0.0":
+_MAX_BYTES = 8 * 1024**3
+_CHUNK = 128 * 1024
+
+
+@dataclass
+class Image:
+    digest: str
+    kind: str
+    config_digest: str
+    platform: str
+    tags: set[str]
+    root: bool
+    reason: str | None
+    archive: Path | None
+
+
+@contextmanager
+def _regular(path):
+    if not stat.S_ISREG(path.lstat().st_mode):
         raise _Unsupported
-    index = _json(stream, members.get("index.json"))
+    flags = getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOFOLLOW", 0)
+    with open(path, "rb", buffering=0, opener=lambda p, f: os.open(p, f | flags)) as stream:
+        info = os.fstat(stream.fileno())
+        if not stat.S_ISREG(info.st_mode):
+            raise _Unsupported
+        if info.st_size > _MAX_BYTES:
+            raise _Limit
+        yield stream, info.st_size
+
+
+@contextmanager
+def _directory_member(root, name):
+    # Only fixed OCI names and validated hex digests reach this function.
+    # Pin each parent on POSIX so concurrent renames cannot redirect a blob read.
+    if os.open in os.supports_dir_fd and hasattr(os, "O_NOFOLLOW"):
+        with ExitStack() as stack:
+            parent = None
+            for part in (root, *name.split("/")[:-1]):
+                parent = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
+                stack.callback(os.close, parent)
+            flags = os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW
+            fd = os.open(name.split("/")[-1], flags, dir_fd=parent)
+            with os.fdopen(fd, "rb") as stream:
+                info = os.fstat(fd)
+                if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                    raise _Unsupported
+                if info.st_size > _MAX_BYTES:
+                    raise _Limit
+                yield stream, info.st_size
+    else:
+        path = root
+        for part in name.split("/"):
+            path = path / part
+            info = path.lstat()
+            if stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+                raise _Unsupported
+        if info.st_nlink != 1:
+            raise _Unsupported
+        with _regular(path) as entry:
+            yield entry
+
+
+class _Reader:
+    def __init__(self, path, stream=None, size=None):
+        self.path = path
+        self.stream = stream
+        self.members = _members(stream, size) if stream else None
+        self.remaining = self.stored_remaining = _MAX_BYTES
+
+    @contextmanager
+    def member(self, name):
+        if self.members is None:
+            with _directory_member(self.path, name) as entry:
+                yield entry
+        else:
+            member = self.members.get(name)
+            if member is None:
+                raise ValueError("missing member")
+            start, size = member
+            self.stream.seek(start)
+            yield self.stream, size
+
+    def metadata(self, name, digest=None):
+        with self.member(name) as (stream, size):
+            if size > _MAX_JSON:
+                raise _Limit
+            raw = stream.read(size)
+            if len(raw) != size or (digest and _hash(raw) != digest):
+                raise ValueError("metadata integrity mismatch")
+            return json.loads(raw.decode("utf-8"), object_pairs_hook=_unique_object,
+                              parse_constant=reject_constant), raw
+
+    def descriptor(self, value, types):
+        desc = _struct(value)
+        if desc.keys() & {"urls", "data", "artifactType"} or desc.get("mediaType") not in types:
+            raise _Unsupported
+        digest = desc.get("digest")
+        if not isinstance(digest, str) or not _DIGEST.fullmatch(digest):
+            raise ValueError("invalid digest")
+        name = "blobs/sha256/" + digest[7:]
+        with self.member(name) as (_, size):
+            if type(desc.get("size")) is not int or size != desc["size"]:
+                raise ValueError("wrong descriptor size")
+        return name, digest
+
+
+def _hash(raw):
+    return "sha256:" + hashlib.sha256(raw).hexdigest()
+
+
+def _select(entries, selector, identity):
+    entries = array(entries)
+    if selector:
+        entries = [entry for entry in entries if identity(mapping(entry)) == selector]
+    if len(entries) != 1:
+        raise _Unsupported
+    return mapping(entries[0])
+
+
+def _oci(reader, selector):
+    if _struct(reader.metadata("oci-layout")[0]).get("imageLayoutVersion") != "1.0.0":
+        raise _Unsupported
+    index = _struct(reader.metadata("index.json")[0])
     _schema(index, _OCI + "index.v1+json")
-    images = array(index.get("manifests"))
-    if len(images) != 1:
-        raise _Unsupported
-    digest, member = _descriptor(images[0], (_MANIFEST,), members)
-    manifest = _json(stream, member, digest)
-    _schema(manifest, _MANIFEST)
-    config_digest, member = _descriptor(manifest.get("config"), (_CONFIG,), members)
-    config = _json(stream, member, config_digest)
-    layers = array(manifest.get("layers"))
-    rootfs = _struct(config.get("rootfs"))
-    diff_ids = array(rootfs.get("diff_ids"))
-    if rootfs.get("type") != "layers" or len(diff_ids) != len(layers):
-        raise ValueError("inconsistent layer configuration")
-    for layer, diff_id in zip(layers, diff_ids):
-        _descriptor(layer, _LAYERS, members)  # Check references, never read or hash layer data.
-        if not isinstance(diff_id, str) or not _DIGEST.fullmatch(diff_id):
-            raise ValueError("invalid layer identifier")
-    if not isinstance(config.get("architecture"), str) or not config["architecture"]:
-        raise ValueError("missing image architecture")
-    if "platform" in images[0]:
-        platform = _struct(images[0]["platform"])
-        if any(not platform.get(k) or platform[k] != config.get(k) for k in ("os", "architecture")):
+    entry = _select(index.get("manifests"), selector, lambda row: row.get("digest"))
+    name, digest = reader.descriptor(entry, (_MANIFEST, "application/vnd.docker.distribution.manifest.v2+json"))
+    manifest = _struct(reader.metadata(name, digest)[0])
+    _schema(manifest, entry["mediaType"])
+    configs = (_CONFIG, "application/vnd.docker.container.image.v1+json")
+    name, config_digest = reader.descriptor(manifest.get("config"), configs)
+    config, raw = reader.metadata(name, config_digest)
+    if "platform" in entry:
+        platform = _struct(entry["platform"])
+        if any(not platform.get(k) or platform[k] != mapping(config).get(k) for k in ("os", "architecture")):
             raise ValueError("inconsistent platform")
+        if platform.get("variant") != config.get("variant"):
+            raise _Unsupported
+    annotations = mapping(entry.get("annotations", {}))
+    tags = {ref for key in ("org.opencontainers.image.ref.name", "io.containerd.image.name")
+            if (ref := reference(annotations.get(key)))}
+    types = _LAYERS | {"application/vnd.docker.image.rootfs.diff.tar.gzip", "application/vnd.docker.image.rootfs.diff.tar"}
+    descriptors = array(manifest.get("layers"))
+    if len(descriptors) > 256:
+        raise _Limit
+    layers = [reader.descriptor(layer, types) for layer in descriptors]
+    return config, raw, digest, tags, layers
+
+
+def _docker(reader, selector):
+    def identity(row):
+        name = row["Config"]
+        if not isinstance(name, str) or not re.fullmatch(r"(?:[0-9a-f]{64}\.json|blobs/sha256/[0-9a-f]{64})", name):
+            raise _Unsupported
+        return "sha256:" + name.split("/")[-1].removesuffix(".json")
+
+    entry = _select(reader.metadata("manifest.json")[0], selector, identity)
+    digest = identity(entry)
+    config, raw = reader.metadata(entry["Config"], digest)
+    tags = {tag for tag in array(entry.get("RepoTags") or []) if reference(tag)}
+    layers = []
+    for name in array(entry.get("Layers")):
+        if not isinstance(name, str) or len(name) > 256 or reader.members.get(name) is None:
+            raise ValueError("missing layer")
+        blob = name.startswith("blobs/sha256/")
+        layers.append((name, "sha256:" + name.split("/")[-1] if blob else None))
+    return config, raw, digest, tags, layers
+
+
+def _add(archive, name, stream, size):
+    member = tarfile.TarInfo(name)
+    member.size = size
+    archive.addfile(member, stream)
+
+
+def _layer(reader, layer, diff_id, archive, name):
+    """Hash stored bytes and the bounded, decoded layer without extracting files."""
+    source, digest = layer
+    with tempfile.TemporaryFile() as stored:
+        with reader.member(source) as (stream, size):
+            reader.stored_remaining -= size
+            if reader.stored_remaining < 0:
+                raise _Limit
+            checksum = hashlib.sha256()
+            while size:
+                block = stream.read(min(size, _CHUNK))
+                if not block:
+                    raise ValueError("truncated layer")
+                size -= len(block)
+                checksum.update(block)
+                stored.write(block)
+            if digest and digest != "sha256:" + checksum.hexdigest():
+                raise ValueError("wrong layer digest")
+        stored.seek(0)
+        magic = stored.read(4)
+        stored.seek(0)
+        if magic == b"\x28\xb5\x2f\xfd":
+            raise _Unsupported
+        if not magic.startswith(b"\x1f\x8b"):
+            reader.remaining -= stored.seek(0, io.SEEK_END)
+            if reader.remaining < 0:
+                raise _Limit
+            if "sha256:" + checksum.hexdigest() != diff_id:
+                raise ValueError("wrong diff ID")
+            if archive:
+                size = stored.tell()
+                stored.seek(0)
+                _add(archive, name, stored, size)
+            return
+        with tempfile.TemporaryFile() as decoded, gzip.GzipFile(fileobj=stored) as data:
+            checksum = hashlib.sha256()
+            while block := data.read(_CHUNK):
+                reader.remaining -= len(block)
+                if reader.remaining < 0:
+                    raise _Limit
+                checksum.update(block)
+                if archive:
+                    decoded.write(block)
+            if "sha256:" + checksum.hexdigest() != diff_id:
+                raise ValueError("wrong diff ID")
+            if archive:
+                size = decoded.tell()
+                decoded.seek(0)
+                _add(archive, name, decoded, size)
+
+
+def _inspect(reader, selector, output, verify):
+    oci = reader.members is None or "oci-layout" in reader.members or "index.json" in reader.members
+    config, raw, digest, tags, layers = (_oci if oci else _docker)(reader, selector)
+    config = _struct(config)
+    rootfs = _struct(config.get("rootfs"))
+    ids = array(rootfs.get("diff_ids"))
+    if rootfs.get("type") != "layers" or len(ids) != len(layers) or any(
+            not isinstance(d, str) or not _DIGEST.fullmatch(d) for d in ids):
+        raise ValueError("invalid rootfs")
+    if len(ids) > 256:
+        raise _Limit
     root, reason = _runtime_user(config)
-    return digest, root, reason
+    arch = config.get("architecture")
+    if not isinstance(arch, str) or not re.fullmatch("[a-z0-9_.-]{1,32}", arch):
+        raise ValueError("invalid architecture")
+    platform = "linux/" + arch if config.get("os") == "linux" else "unsupported"
+    if "variant" in config:
+        if not re.fullmatch("[a-z0-9_.-]{1,32}", config["variant"]):
+            raise _Unsupported
+        platform += "/" + config["variant"]
+    image = Image(digest, "manifest" if oci else "config", _hash(raw), platform, tags, root, reason, output)
+    if output:
+        with tarfile.open(output, "x", format=tarfile.USTAR_FORMAT) as archive:
+            config_name = image.config_digest[7:] + ".json"
+            _add(archive, config_name, io.BytesIO(raw), len(raw))
+            names = []
+            for index, (layer, diff_id) in enumerate(zip(layers, ids)):
+                name = f"{index:064x}/layer.tar"
+                _layer(reader, layer, diff_id, archive, name)
+                names.append(name)
+            manifest = json.dumps([{"Config": config_name, "RepoTags": [], "Layers": names}]).encode()
+            _add(archive, "manifest.json", io.BytesIO(manifest), len(manifest))
+    elif verify or not oci:
+        for layer, diff_id in zip(layers, ids):
+            _layer(reader, layer, diff_id, None, None)
+    return image
+
+
+def prepare_image(path, *, selector=None, output=None, verify=True):
+    """Read one target. Never give an engine the original path or unselected members."""
+    try:
+        if network_path(os.fspath(path)):
+            raise _Unsupported
+        path = Path(path)
+        info = path.lstat()
+        if getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+            raise _Unsupported
+        if stat.S_ISDIR(info.st_mode):
+            return _inspect(_Reader(path), selector, output, verify), None
+        with _regular(path) as (stream, size):
+            return _inspect(_Reader(path, stream, size), selector, output, verify), None
+    except _Unsupported:
+        return None, "image_archive_unsupported"
+    except _Limit:
+        return None, "image_archive_limit"
+    except (gzip.BadGzipFile, zlib.error, EOFError, KeyError, ValueError, TypeError, RecursionError, tarfile.TarError):
+        return None, "image_archive_invalid"
+    except OSError:
+        return None, "image_archive_unreadable"
 
 
 def inspect_image(path: str | Path) -> tuple[str | None, bool, str | None]:
-    """Return (verified manifest digest, configured root, incomplete reason).
-
-    A false root flag is a non-root verdict only when the reason is None.
-    Supports regular uncompressed tar archives of single-manifest OCI layouts.
-    """
-    try:
-        if network_path(os.fspath(path)) or not stat.S_ISREG(Path(path).lstat().st_mode):
-            raise _Unsupported
-        flags = getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOFOLLOW", 0)
-        with open(path, "rb", buffering=0, opener=lambda p, f: os.open(p, f | flags)) as stream:
-            info = os.fstat(stream.fileno())
-            if not stat.S_ISREG(info.st_mode):
-                raise _Unsupported
-            return _inspect(stream, info.st_size)
-    except _Unsupported:
-        return None, False, "image_archive_unsupported"
-    except _Limit:
-        return None, False, "image_archive_limit"
-    except OSError:
-        return None, False, "image_archive_unreadable"
-    except (ValueError, TypeError, RecursionError, tarfile.HeaderError):
-        return None, False, "image_archive_invalid"
+    """Compatibility metadata probe. CLI engine handoffs always verify layer bytes."""
+    image, error = prepare_image(path, verify=False)
+    return (image.digest, image.root, image.reason) if image else (None, False, error)

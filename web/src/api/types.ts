@@ -137,8 +137,19 @@ export interface Comparison {
   unverified?: FixedFinding[];
 }
 
+/** A built-in scope: a parser family (sql, mojo, jinja) from `parser_coverage`, or a container scope
+ * (dockerfile, compose, image-config) from `container_coverage`. */
+export interface BuiltinScope {
+  status: string;
+  targets: number;
+  findings: number;
+  reasons: string[];
+}
+
 export interface ScanDetail extends ScanSummary {
   imports: ReportImport[];
+  parser_coverage?: Record<string, BuiltinScope>;
+  container_coverage?: Record<string, BuiltinScope>;
   errors: ReportError[];
   policy: PolicyResult & { passed: boolean; violations: PolicyViolation[] };
   comparison: Comparison | null;

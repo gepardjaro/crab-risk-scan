@@ -19,8 +19,23 @@ const DOWNLOADS: { format: ReportFormat; label: string; template?: "technical" |
   { format: "docx", label: "DOCX executive", template: "executive" },
 ];
 
-function Coverage({ scan }: { scan: Scan }) {
-  if (!scan.imports.length) return <Empty>No engines or imports were recorded.</Empty>;
+// Built-in scopes skipped only because nothing applied (no file, no image archive) carry no coverage information.
+const NOTHING_TO_SCAN = new Set(["not_applicable", "no_image_archive"]);
+
+function builtinRows(scan: Scan) {
+  return [...Object.entries(scan.container_coverage ?? {}), ...Object.entries(scan.parser_coverage ?? {})].filter(
+    ([, scope]) =>
+      !(
+        scope.status === "skipped" &&
+        scope.reasons.length === 1 &&
+        scope.reasons.every((reason) => NOTHING_TO_SCAN.has(reason))
+      ),
+  );
+}
+
+export function Coverage({ scan }: { scan: Scan }) {
+  const builtin = builtinRows(scan);
+  if (!scan.imports.length && !builtin.length) return <Empty>No engines or imports were recorded.</Empty>;
   return (
     <table className="table">
       <thead>
@@ -50,6 +65,20 @@ function Coverage({ scan }: { scan: Scan }) {
             <td className="mono">{item.producer_version ?? "—"}</td>
             <td className="mono">{item.rule_pack ?? "—"}</td>
             <td className="num">{item.targets ?? "—"}</td>
+          </tr>
+        ))}
+        {builtin.map(([name, scope]) => (
+          <tr key={`crab/${name}`}>
+            <td>—</td>
+            <td>crab/{name}</td>
+            <td>built-in</td>
+            <td>
+              <StatusBadge status={scope.status} />
+            </td>
+            <td>{scope.reasons.join(", ") || "—"}</td>
+            <td className="mono">{scan.tool.version}</td>
+            <td className="mono">pinch-v1</td>
+            <td className="num">{scope.targets}</td>
           </tr>
         ))}
       </tbody>
