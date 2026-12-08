@@ -116,6 +116,12 @@ def comparison_lines(model):
         return ["No base report was given, so new and fixed findings are not computed.", ""]
     lines = [f"Base revision: {esc(comparison.get('base_revision') or 'not recorded')}. "
              f"New: {comparison['new']}. Unchanged: {comparison['unchanged']}. Fixed: {len(comparison['fixed'])}. Unverified: {len(comparison.get('unverified', []))}.", ""]
+    if images := comparison.get("images"):
+        for role in ("base", "candidate"):
+            image = images.get(role)
+            lines += [f"Image {role}: " + (f"{esc(image['image_digest'])} ({esc(image['identity'])}, {esc(image['platform'])})"
+                                           if image else "unknown"), ""]
+        lines += [f"Image comparison: configuration {esc(images['configuration'])}; packages {esc(images['packages'])}.", ""]
     for key, heading in (("fixed", "Fixed since the base report"), ("unverified", "Missing comparable coverage")):
         if not comparison.get(key):
             continue
