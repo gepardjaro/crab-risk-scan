@@ -185,7 +185,6 @@
         "targets": {"type": "integer", "minimum": 0},
         "findings": {"type": "integer", "minimum": 0},
         "reasons": {"type": "array", "uniqueItems": true, "items": {"$ref": "#/$defs/identifier"}},
-        "runtime_assessment": {"$ref": "#/$defs/runtimeFinding"},
         "image_digest": {"type": "string", "pattern": "^sha256:[0-9a-f]{64}(?!\\n)$"}
       }
     },
@@ -318,6 +317,7 @@
         "cwe": {"type": "array", "items": {"type": "string", "pattern": "^CWE-[1-9][0-9]{0,5}(?!\\n)$"}, "uniqueItems": true},
         "help_uri": {"$ref": "#/$defs/httpUri"},
         "confidence": {"$ref": "#/$defs/identifier"},
+        "runtime_assessment": {"$ref": "#/$defs/runtimeFinding"},
         "resource": {"type": "string", "maxLength": 512},
         "framework": {"$ref": "#/$defs/identifier"},
         "byte_offset": {"type": "integer", "minimum": 0},

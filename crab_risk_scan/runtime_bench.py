@@ -6,7 +6,7 @@ import stat
 import time
 from pathlib import Path
 
-from .evidence import fingerprint
+from .evidence import fingerprint, network_path
 
 VERSION = "1.6.0"
 PRODUCER = "docker-bench-security"
@@ -47,6 +47,8 @@ def settings(paths, identity, checks, age, root):
         raise ValueError("Docker Bench maximum age must be 1–365 days")
     # Refuse evidence inside the checkout before repository scanning can read it.
     for path in paths:
+        if network_path(os.fspath(path)):
+            raise ValueError("Docker Bench report must be a local path")
         try:
             if path.resolve().is_relative_to(root.resolve()):
                 raise ValueError("Docker Bench report must be outside the scanned checkout")
@@ -71,8 +73,10 @@ def _constant(_):
 def read(path):
     try:
         # lstat + nonblocking open; reject devices, FIFOs, symlink files and replacement races.
+        if network_path(os.fspath(path)):
+            raise BenchError("runtime_bench_not_regular")
         info = path.lstat()
-        if not stat.S_ISREG(info.st_mode):
+        if not stat.S_ISREG(info.st_mode) or getattr(info, "st_file_attributes", 0) & 0x400:
             raise BenchError("runtime_bench_not_regular")
         if info.st_size > LIMIT:
             raise BenchError("runtime_bench_size_limit")
