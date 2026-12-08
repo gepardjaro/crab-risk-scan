@@ -134,14 +134,14 @@ python -m crab_risk_scan scan <dir> --output <tmp>/report.json [--sbom --output 
        [--engines E] [--fail-on L] [--revision SHA] [--branch REF] [--repository URL] [--network-policy FILE ...]
 ```
 
-Exit 0, 1 or 2 with a report completes the job and stores a scan. Other outcomes fail the job with a log tail of at most 64 KiB.
+The worker never passes `--keep-raw`. Exit 0, 1 or 2 with a report completes the job and stores a scan. Other outcomes fail the job with a log tail of at most 64 KiB.
 
 | Mechanism | Behaviour |
 |---|---|
 | Claim | A conditional update on the job status hands each queued job to exactly one worker |
 | Lease | `CRAB_LEASE_SECONDS`. The worker sends heartbeats every third of the lease. |
 | Lost worker | Expired leases return the job to the queue until `CRAB_JOB_MAX_ATTEMPTS`, then the job fails |
-| Cancellation | Cancelling a running job makes the next heartbeat stop the scan subprocess |
+| Cancellation and timeout | Cancelling a running job makes the next heartbeat stop the scan subprocess. The worker sends SIGTERM, so the scan stops its engine and removes its workspaces, and kills the scan after 15 seconds or when the wait is interrupted. On Windows it kills the scan's process tree, engines included, at once. The scan's `TMPDIR`, `TMP` and `TEMP` point inside the job's temporary directory, so the worker removes what a killed scan left behind. On POSIX an engine that outlives a killed scan can keep files there: the worker logs the directory it could not remove. |
 | Path sources | Must stay inside `CRAB_SCAN_ROOTS` on the server and inside `--scan-root` (or `CRAB_SCAN_ROOTS`) on the worker. Jobs and schedules created by non-admins must also stay inside the project's `scan_path`, which only admins set; without one they are rejected. UNC and device paths are rejected. A path must first lie lexically inside a root, as configured or as resolved (temporary folders are reached through aliases such as macOS `/var` and Windows 8.3 short names); only then is it resolved, and the result must stay inside the resolved root, which catches symlink escapes. |
 | Git sources | http or https URLs without credentials whose host is listed in `CRAB_GIT_HOSTS`. Only workers started with `--allow-git` receive them. `--git-host` (default `CRAB_GIT_HOSTS`) restricts hosts on the worker when set. The worker resolves the host, refuses loopback, link-local, unspecified, multicast and reserved addresses, and pins git to the checked address. Git runs with a minimal environment, no credential helpers, redirects, LFS filters, submodules, hooks or symlinks, and only the http and https protocols. Job logs contain a failure category, never git's output. |
 | Stop | SIGTERM finishes the current job, then exits |

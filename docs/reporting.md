@@ -189,7 +189,7 @@ Counts cover unsuppressed findings only. `gate` and `report` keep the per-findin
 
 | Format | Protection |
 |---|---|
-| All | Reports contain CRAB-curated messages and structured fields only. Producer descriptions, source fragments and secret values are never copied. |
+| All | Reports contain CRAB-curated messages and structured fields only. Producer descriptions, source fragments and secret values are never copied. The only exception is opt-in: `--keep-raw DIR` copies raw engine reports into a private folder that no report links to. |
 | Markdown | Untrusted values are on one line, Markdown punctuation is backslash-escaped (pipes, backticks, brackets, `@`), and `&`, `<`, `>` and `"` become entities. A crafted path cannot break a table, open a code span, inject HTML or mention a user. Link targets, including SARIF `help.markdown`, are percent-encoded except for URL delimiters, so a crafted `help_uri` cannot close the link, add an image or split a table cell. |
 | HTML | Data is JSON in a non-executable `<script type="application/json">` block with `<`, `>` and `&` written as `\u003c`, `\u003e` and `\u0026`. The page is built with DOM APIs and `textContent`; it never assigns data to `innerHTML`. Links are created only for `http` and `https` URLs. |
 | HTML | A Content-Security-Policy meta tag sets `default-src 'none'` and allows the inline script and stylesheet only by SHA-256 hash. Images, forms, frames and network requests are blocked. |

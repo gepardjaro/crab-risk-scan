@@ -22,6 +22,7 @@ crab-risk-scan ci . --policy .crab/policy.json --exceptions .crab/exceptions.jso
 | `--format vex\|docx` | none | Also write `report.vex.json` or `report.docx` into the folder |
 | `--output FILE` | none | Write an additional report file. The format follows the file name. |
 | `--template NAME` | technical | `technical`, `executive` or a `.docx` file for the Markdown, HTML and DOCX reports |
+| `--keep-raw DIR` | none | [Keep raw engine reports](integrations.md#keeping-raw-engine-reports) for debugging. DIR must be new and outside the artifact folder, the cache and the checkout. Never publish it. |
 
 For [ownership](reporting.md#ownership), `--service-map` and `--codeowners auto` work as with `scan`, but the ownership root defaults to the CI workspace (`GITHUB_WORKSPACE`, `CI_PROJECT_DIR`, `BUILD_SOURCESDIRECTORY` or `WORKSPACE`) when it contains the scanned directory. A monorepo job that scans `services/payments` therefore matches the repository's CODEOWNERS and service map paths from the checkout root. Pass `--ownership-root` to choose another root.
 
@@ -40,7 +41,7 @@ Install CRAB in a trusted environment and run the installed command from outside
 | `sbom.cdx.json` | CycloneDX SBOM, with `--sbom` |
 | `crab-run.json` | Run record: platform, run URL, start and finish times, `upload_id`, outputs, scan and final exit status, policy summary, severity counts and upload result |
 
-`crab-run.json` never contains the token. A scan that produced no report still writes `crab-run.json` with `scan_error`, unless CRAB refuses the results folder itself. The results folder and `--output` files must not pass through a link inside the checkout. A refused path fails the run with exit 2, even with `--no-fail`. See [output files and directories](reporting.md#output-files-and-directories).
+`crab-run.json` never contains the token. A scan that produced no report still writes `crab-run.json` with `scan_error`, unless CRAB refuses the results folder itself. The results folder and `--output` files must not pass through a link inside the checkout. A refused path fails the run with exit 2, even with `--no-fail`. See [output files and directories](reporting.md#output-files-and-directories). `raw_error` is `null`, or the reason `--keep-raw` could not keep the raw reports (exit 2); a `scan_error` record carries it too.
 
 ## Platform detection
 

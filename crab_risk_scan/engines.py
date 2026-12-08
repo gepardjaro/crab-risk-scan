@@ -18,6 +18,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import threading
 import time
 import urllib.request
 import zipfile
@@ -53,6 +54,7 @@ EXCLUDE = {".git", ".hg", ".svn"}
 FILE_LIMIT = 200_000
 DOWNLOAD_LIMIT = 2 * 1024 * 1024 * 1024
 WRITE_LIMIT = 4 * 1024 * 1024 * 1024
+STOP_SIGNALS = frozenset({signal.SIGTERM, signal.SIGINT})
 SHELLCHECK_BATCH = 200
 
 PASS_ENV = {"PATH", "PATHEXT", "SYSTEMROOT", "SYSTEMDRIVE", "WINDIR", "COMSPEC", "LANG", "LC_ALL", "TZ",
@@ -315,7 +317,19 @@ def private_workspace(target=None, parent=None):
             folder.mkdir(mode=0o700)
         yield work
     finally:
-        shutil.rmtree(root, ignore_errors=True)
+        with deferred_stop():
+            shutil.rmtree(root, ignore_errors=True)
+
+
+@contextlib.contextmanager
+def temporary_directory(prefix):
+    """tempfile.TemporaryDirectory whose removal a stop signal cannot cut short."""
+    folder = tempfile.TemporaryDirectory(prefix=prefix)
+    try:
+        yield folder.name
+    finally:
+        with deferred_stop():
+            folder.cleanup()
 
 
 @dataclass
@@ -347,6 +361,9 @@ def _limits(cpu_seconds, write_limit):
     def apply():
         import resource
 
+        # run_isolated holds stop signals while it spawns; the engine must not inherit that mask.
+        signal.pthread_sigmask(signal.SIG_UNBLOCK, STOP_SIGNALS)
+
         def lower(kind, soft, hard):
             # Never raise an inherited hard limit; an unprivileged process cannot.
             current = resource.getrlimit(kind)[1]
@@ -361,7 +378,11 @@ def _limits(cpu_seconds, write_limit):
     return apply
 
 
-def _kill_tree(process):
+def kill_tree(process):
+    """Kill a process and its process group; on Windows, its whole process tree.
+
+    On POSIX, engines that the process started with run_isolated run in their own sessions and
+    are not reached: the scan stops them itself (see stop_on_signals)."""
     if os.name == "nt":
         taskkill = Path(os.environ.get("SYSTEMROOT", r"C:\Windows")) / "System32" / "taskkill.exe"
         with contextlib.suppress(OSError, subprocess.SubprocessError):
@@ -386,13 +407,65 @@ def run_isolated(command, work, *, timeout, target=None, env=None, stdout=None, 
         options["preexec_fn"] = _limits(timeout + 30, write_limit)
     with contextlib.ExitStack() as stack:
         options["stdout"] = stack.enter_context(open(stdout, "wb")) if stdout else subprocess.DEVNULL
+        # A stop signal during the spawn would leave a started engine that nothing kills.
+        held = stack.enter_context(contextlib.ExitStack())
+        held.enter_context(deferred_stop())
         process = subprocess.Popen(command, **options)
         try:
+            held.close()  # a stop signal that arrived during the spawn is raised here
             return Outcome(process.wait(timeout=timeout))
         except subprocess.TimeoutExpired:
-            _kill_tree(process)
+            kill_tree(process)
             process.wait()
             return Outcome(None, timed_out=True)
+        except BaseException:
+            # SIGTERM or SIGINT (see stop_on_signals): the engine runs in its own session and would
+            # not see the signal, so stop it before its workspace is removed under it.
+            kill_tree(process)
+            process.wait()
+            raise
+
+
+@contextlib.contextmanager
+def stop_on_signals():
+    """Turn SIGTERM into SystemExit(143), and SIGINT into KeyboardInterrupt, while a command runs engines.
+
+    Without a handler SIGTERM ends Python at once: the running engine keeps going and the
+    crab-run-* and crab-engine-* workspaces, which hold raw engine reports, stay behind. The
+    exception kills the engine (run_isolated) and removes the workspaces on the way out. Later
+    stop signals are ignored so that they cannot interrupt that cleanup."""
+    if threading.current_thread() is not threading.main_thread():
+        yield
+        return
+
+    def stop(signum, _frame):
+        for each in STOP_SIGNALS:
+            signal.signal(each, signal.SIG_IGN)
+        if signum == signal.SIGINT:
+            raise KeyboardInterrupt
+        raise SystemExit(128 + signum)
+
+    previous = {each: signal.signal(each, stop) for each in STOP_SIGNALS}
+    try:
+        yield
+    finally:
+        for each, handler in previous.items():
+            signal.signal(each, signal.SIG_DFL if handler is None else handler)
+
+
+@contextlib.contextmanager
+def deferred_stop():
+    """Hold SIGTERM and SIGINT until the block ends; a pending one is raised when it ends.
+
+    POSIX only. The mask is per thread: this relies on the scan CLI running in a single thread."""
+    if os.name == "nt" or threading.current_thread() is not threading.main_thread():
+        yield
+        return
+    previous = signal.pthread_sigmask(signal.SIG_BLOCK, STOP_SIGNALS)
+    try:
+        yield
+    finally:
+        signal.pthread_sigmask(signal.SIG_SETMASK, previous)
 
 
 def probe(command, *, target=None, env=None, timeout=60):
@@ -840,8 +913,11 @@ def _prepare(engine, options, target, files, cache_dir, module_manifest=None):
     return meta, executable
 
 
-def run_engines(options, work_root, *, archive=None, omit_image=False):
-    """Run the selected engines for a scan. Returns collect() inputs with origin "engine"."""
+def run_engines(options, work_root, *, archive=None, omit_image=False, into=None):
+    """Run the selected engines for a scan. Returns collect() inputs with origin "engine".
+
+    With `into`, each input is appended to that list as its engine finishes, so a caller that is
+    interrupted still holds the engines that completed (--keep-raw copies them)."""
     names = selected(options.engines)
     if omit_image:
         names = [name for name in names if name != "trivy-image"]
@@ -851,7 +927,7 @@ def run_engines(options, work_root, *, archive=None, omit_image=False):
     files = inventory(target)
     cache_dir = Path(options.cache_dir or default_cache_dir()).resolve()
     unsafe = _inside(work_root, target)
-    results = []
+    results = [] if into is None else into
     for name in names:
         engine = REGISTRY[name]
         truncated = files.truncated and name != "trivy-image"
@@ -878,6 +954,12 @@ def run_engines(options, work_root, *, archive=None, omit_image=False):
         meta["status"] = status
         if reason:
             meta["reason"] = reason
+        if getattr(options, "keep_raw", None):
+            # --keep-raw: the report as the engine left it, plus ShellCheck's batches when merging failed.
+            batches = sorted(work.output.glob("shellcheck-*.json"), key=lambda p: int(p.stem.rpartition("-")[2]))
+            meta["raw_files"] = [("", ctx.report)] + [
+                (f".batch-{index}", path) for index, path in enumerate(batches)
+                if engine.name == "shellcheck" and status == "failed"]
         results.append((engine.producer, ctx.report if status in ("complete", "partial") else None, meta))
     return results
 

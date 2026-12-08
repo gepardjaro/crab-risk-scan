@@ -1,3 +1,4 @@
+import contextlib
 import importlib.util
 import json
 import shutil
@@ -6,6 +7,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 SCHEMA = ROOT / "crab_risk_scan/schemas/report-v3.schema.json"
@@ -378,6 +380,30 @@ class ScanTests(unittest.TestCase):
         for exc, reason in cases.items():
             self.assertEqual(parser_error(exc), reason)
             self.assertRegex(reason, re.compile(r"^[\w@.+:/~^!-]{1,256}$", re.ASCII))
+
+    def test_engine_commands_handle_stop_signals(self):
+        from crab_risk_scan import __main__ as cli
+        active = []
+
+        @contextlib.contextmanager
+        def guard():
+            active.append(True)
+            try:
+                yield
+            finally:
+                active.pop()
+
+        def handler(_args):
+            return bool(active)
+        cases = ((["scan", str(self.root)], True), (["sbom", str(self.root)], True), (["ci", str(self.root)], True),
+                 (["db", "update"], True), (["engines"], True), (["rules"], False))
+        with mock.patch.object(cli.engines, "stop_on_signals", guard), \
+                mock.patch.multiple(cli, run_scan=handler, run_sbom=handler, run_db_update=handler,
+                                    run_engines_list=handler, run_rules=handler), \
+                mock.patch.object(cli.runner, "run_ci", handler):
+            for argv, guarded in cases:
+                with self.subTest(command=argv[0]):
+                    self.assertEqual(cli.main(argv), guarded)
 
     def test_target_name_only(self):
         report = self.run_scan(0)
