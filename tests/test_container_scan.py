@@ -199,7 +199,36 @@ class ContainerScanTests(unittest.TestCase):
                                                   {"path": "app.Dockerfile", "stage": 2, "line": 7},
                                                   {"path": "compose.yaml", "service": "app", "line": 3}])
             self.assertEqual(len(report["image_archives"]), 1)
+            self.assertEqual(report["image_archives"][0]["packages"], "skipped")
             self.assertEqual(report["container_coverage"]["image-config"]["targets"], 1)
+
+    def test_malformed_image_and_platform_nodes_retain_findings(self):
+        # Explicit string tags do not turn YAML sequences or mappings into scalar nodes.
+        self.dockerfile.write_text("FROM scratch\nUSER root\n")
+        for value in ("!!str [demo]", "!!str {name: demo}"):
+            for field in ("image", "platform"):
+                with self.subTest(field=field, value=value):
+                    image = value if field == "image" else "demo:1"
+                    platform = value if field == "platform" else "linux/amd64"
+                    self.compose.write_text(f"services:\n  app:\n    image: {image}\n"
+                                            f"    platform: {platform}\n    privileged: true\n")
+                    for flags in ((), ("--discover-images",)):
+                        for report in self.commands(2, *flags):
+                            self.assertEqual({f["rule"] for f in report["findings"]},
+                                             {"CRAB-CTR-001", "CRAB-COMPOSE-001"})
+                            scope = report["container_coverage"]["compose"]
+                            self.assertEqual(scope["status"], "partial")
+                            self.assertIn("compose_invalid", scope["reasons"])
+                            self.assertIn({"path": "compose.yaml", "reason": "compose_invalid"},
+                                          report["errors"])
+                            target, = report["image_targets"]
+                            self.assertEqual(target["status"], "unresolved")
+                            self.assertEqual(target["sources"],
+                                             [{"path": "compose.yaml", "line": 3, "service": "app"}])
+                            if field == "image":
+                                self.assertIsNone(target["reference"])
+                            else:
+                                self.assertEqual(target["platform"], "unknown")
 
     def test_missing_and_unresolved_images_retain_findings(self):
         self.dockerfile.write_text("FROM $HOME\nFROM acme/app:1\nUSER root\n")

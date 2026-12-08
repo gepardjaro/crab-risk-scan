@@ -83,7 +83,7 @@ Both commands record `image_targets` in JSON when they find references. Each row
 | `unresolved` | CRAB could not determine a literal reference or platform. |
 | `ambiguous` | More than one image matched. Select the intended platform or supply only the relevant export. |
 
-By default, missing image inputs do not fail a source-only scan. With `--discover-images`, any unmatched target gives exit 2, even when findings also exist. A tag match uses local metadata and cannot establish what a registry would serve now. Pin a manifest digest when that distinction matters.
+By default, missing image inputs do not fail a source-only scan. With `--discover-images`, any unmatched target gives exit 2, even when findings also exist. Compose files require PyYAML in this mode; an archive match is not proof of package scanning. A tag match uses local metadata and cannot establish what a registry would serve now. Pin a manifest digest when that distinction matters.
 
 ### Accepted inputs and identity
 

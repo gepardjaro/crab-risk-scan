@@ -70,11 +70,17 @@ class Inventory:
         row["sources"].append(dict(path=path, line=line, **context))
 
     def compose(self, path, service, node, platform):
-        raw = node.value if node.tag == "tag:yaml.org,2002:str" else ""
-        arch = None
-        if platform is not None:
-            arch = platform.value if platform.tag == "tag:yaml.org,2002:str" else "unknown"
+        """Record a service reference; False means a declared field is not a YAML string scalar."""
+        def string_scalar(value):
+            return (value.id == "scalar" and value.tag == "tag:yaml.org,2002:str"
+                    and isinstance(value.value, str))
+
+        valid_image = string_scalar(node)
+        valid_platform = platform is None or string_scalar(platform)
+        raw = node.value if valid_image else ""
+        arch = None if platform is None else platform.value if valid_platform else "unknown"
         self.add(_expand(raw, {}), path, node.start_mark.line + 1, arch, service=service)
+        return valid_image and valid_platform
 
     def dockerfile(self, path, source):
         defaults, aliases = {}, set()

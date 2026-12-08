@@ -638,8 +638,8 @@ def _service(name, key_line, node, context, hits, volumes, reasons, inventory, p
     if inventory is not None and "image" in fields:
         if fields["image"] is None or ("platform" in fields and fields["platform"] is None):
             inventory.add(None, path, key_line, service=name)
-        else:
-            inventory.compose(path, name, fields["image"], fields.get("platform"))
+        elif not inventory.compose(path, name, fields["image"], fields.get("platform")):
+            reasons.add(_INVALID)
     if fields.keys() & {"extends", "volumes_from"}:
         reasons.add(_OVERRIDE)
     # Absence is evidence only for a literal service mapping that inherits nothing.
