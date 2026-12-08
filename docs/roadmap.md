@@ -111,6 +111,8 @@ of those jobs outside the project boundary, submit it again after upgrading. Set
 `scan_path` stores its canonical directory. Re-save a pre-upgrade project path that
 uses a filesystem alias so workers can compare it to the resolved scan directory.
 
+`PATCH /schedules/{id}` no longer re-validates a `source` equal to the stored one (an empty git `ref` is ignored) and no longer gives it to the caller. Previously any PATCH that carried the source, such as the WebUI's cron-only edit, re-validated it under the caller's role: maintainers got 422 on administrator path schedules, and an administrator's edit silently widened a maintainer schedule to the worker scope. An administrator who wants the wider scope now changes the source or re-creates the schedule. Clients that re-send the source unchanged need no change.
+
 ### Upgrading to finding history and ownership
 
 The server database moves to schema 3 on first start. New columns and the `history_streams` and `finding_history` tables are added without reading stored reports. Existing scans are attached to history in batches afterwards, by the scheduler and by the first history request for a project; until then `GET /projects/{key}/findings` answers `pending: true`. Upgrade every API instance before relying on history; scans stored by an older instance during a rolling upgrade are picked up the same way.
