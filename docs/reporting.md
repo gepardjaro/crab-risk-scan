@@ -46,7 +46,7 @@ When a scanner or framework was skipped for a reason other than `not_applicable`
 
 `--template technical` is the default. `--template executive` produces a short summary: posture, key metrics, top risks, recommendations and policy. A `.docx` path selects a custom DOCX template.
 
-The executive HTML embeds only the summary data it shows, with no finding locations, fingerprints, errors, coverage rows or inventory. The technical HTML and the JSON report carry the full dataset.
+The executive HTML embeds only the summary data it shows, with no finding locations, fingerprints, errors, coverage rows or inventory. The technical HTML embeds what its page renders: every finding, coverage, comparison, exceptions, errors and an inventory summary. Only the JSON report has every field.
 
 | Template | Markdown and HTML | DOCX |
 |---|---|---|

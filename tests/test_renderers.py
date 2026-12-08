@@ -66,8 +66,8 @@ def executive_script_reads():
     branch = js_block(script, branch_start)
     footer = script[script.index('add(root, el("footer"'):script.index('window.addEventListener("beforeprint"')]
     prelude = script[:script.index("function el(")]
-    bodies, pending = [prelude, branch, footer, functions["header"], functions["banner"]], [branch, footer]
-    seen = {"header", "banner"}
+    pending = [branch, footer, functions["header"], functions["banner"]]
+    bodies, seen = [prelude, *pending], {"header", "banner"}
     while pending:
         for name in re.findall(r"\b(\w+)\(", pending.pop()):
             if name in functions and name not in seen:
@@ -390,7 +390,7 @@ class HtmlTests(unittest.TestCase):
                     self.assertEqual(set(data[key]), nested)
                 elif isinstance(data[key], list) and nested:
                     for item in data[key]:
-                        self.assertTrue(nested <= set(item))
+                        self.assertEqual(set(item), nested)
 
     def test_executive_html_embeds_no_finding_locations(self):
         report = load()
