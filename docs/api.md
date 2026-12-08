@@ -10,7 +10,7 @@ List endpoints return `{"items": [...], "total": n}` and accept `page` (default 
 | 401 | Missing, invalid or expired credentials |
 | 403 | Authenticated, but the role or token scope is insufficient |
 | 404 | Not found, or not visible to the caller |
-| 409 | Conflict: duplicate name, last admin, job not held by this worker, job already finished, upload ID reused for a different report |
+| 409 | Conflict: duplicate name, last admin, job not held by this worker, job already finished, job cancelled, upload ID reused for a different report |
 | 413 | Request body, report or SBOM larger than 32 MiB |
 | 422 | Validation failure |
 | 429 | Sign-in temporarily locked for the account or the client address; see `Retry-After` |
@@ -129,7 +129,7 @@ Exception: `{fingerprint, status, justification, reason, reviewer, expires, tick
 | POST /jobs/{id}/fail | `{error, log?, worker?, attempt?}` | `{id, status}` | `worker` token holding the lease |
 | GET /workers | | `{name, last_seen_at, current_job, active, capabilities}` items | admin |
 
-Job: `{id, project, status: "queued"|"running"|"succeeded"|"failed"|"cancelled", source, options, worker, attempts, created_at, started_at, finished_at, scan_id, error, schedule_id}`. A claim with `lease_protocol: 2` supplies the generation in `job.attempts`. Send it as `attempt` on heartbeat, failure and completion requests. A duplicate completion for the same generation returns the stored scan ID. Legacy clients can finish an initial lease. Reassigned jobs require a generation. Claimed jobs also carry the project's `repository_url`. Path sources must be absolute, not UNC or device paths, and inside `CRAB_SCAN_ROOTS`. Non-admin callers must also stay inside the project's `scan_path`; without one, their path sources answer 422. Git URLs must be http or https without credentials, and their host must be listed in `CRAB_GIT_HOSTS` (otherwise 422). A project holds at most 100 queued jobs. The server authorizes an upload before reading its body. A complete call with an invalid report fails the job and answers 422. Logs keep the last 64 KiB. Any `worker` token can claim any project's job.
+Job: `{id, project, status: "queued"|"running"|"succeeded"|"failed"|"cancelled", source, options, worker, attempts, created_at, started_at, finished_at, scan_id, error, schedule_id}`. A claim with `lease_protocol: 2` supplies the generation in `job.attempts`. Send it as `attempt` on heartbeat, failure and completion requests. The heartbeat is also the worker's cancellation poll: for a cancelled job it answers `cancelled: true`. Complete and fail requests from the lease holder for a cancelled job answer 409 `job was cancelled`. A duplicate completion for the same generation returns the stored scan ID. Legacy clients can finish an initial lease. Reassigned jobs require a generation. Claimed jobs also carry the project's `repository_url`. Path sources must be absolute, not UNC or device paths, and inside `CRAB_SCAN_ROOTS`. Non-admin callers must also stay inside the project's `scan_path`; without one, their path sources answer 422. Git URLs must be http or https without credentials, and their host must be listed in `CRAB_GIT_HOSTS` (otherwise 422). A project holds at most 100 queued jobs. The server authorizes an upload before reading its body. A complete call with an invalid report fails the job and answers 422. Logs keep the last 64 KiB. Any `worker` token can claim any project's job.
 
 ## Schedules
 

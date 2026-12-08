@@ -773,6 +773,51 @@ class JobTests(ServerCase):
         self.assertEqual(self.ok("GET", "/projects/demo/jobs")["total"], 3)
         self.assertEqual(self.call("GET", "/jobs?status=bogus").status_code, 422)
 
+    def test_results_for_a_cancelled_job_are_refused_as_cancelled(self):
+        job = self.job()
+        self.claim()
+        self.ok("POST", f"/jobs/{job['id']}/cancel")
+        claim = {"worker": "w1", "attempt": 1}
+        calls = [("complete", {"report": fixture()}), ("fail", {"error": "scan timed out"})]
+        for route, body in calls:
+            for fields in ({}, claim):
+                with self.subTest(route=route, fields=fields):
+                    holder = self.call("POST", f"/jobs/{job['id']}/{route}", self.worker, json={**body, **fields})
+                    self.assertEqual((holder.status_code, holder.json()), (409, {"detail": "job was cancelled"}))
+                    other = self.call("POST", f"/jobs/{job['id']}/{route}", self.worker2, json={**body, **fields})
+                    self.assertEqual((other.status_code, other.json()),
+                                     (409, {"detail": "job lease is not held by this worker"}))
+        self.assertEqual(self.ok("POST", f"/jobs/{job['id']}/heartbeat", self.worker, json=claim),
+                         {"lease_seconds": 0, "cancelled": True})
+        detail = self.ok("GET", f"/jobs/{job['id']}")
+        self.assertEqual((detail["status"], detail["scan_id"], detail["error"]), ("cancelled", None, None))
+        self.assertEqual(self.ok("GET", "/projects/demo/scans")["total"], 0)
+
+    def test_cancel_while_complete_stores_the_scan_discards_it(self):
+        job = self.job()
+        self.claim()
+        store_scan = service.store_scan
+
+        def cancel_then_store(db, *args, **kwargs):
+            # The request holds SQLite's write lock (BEGIN IMMEDIATE) from its first held_job
+            # check, so a second session could not commit a cancel here. The request has only
+            # read so far: end its transaction, cancel from another session, then store.
+            self.assertFalse(db.new or db.dirty or db.deleted)
+            db.commit()
+            with self.app.state.sessions() as other:
+                service.cancel_job(other, other.get(Job, job["id"]))
+                other.commit()
+            return store_scan(db, *args, **kwargs)
+
+        with mock.patch.object(service, "store_scan", side_effect=cancel_then_store) as patched:
+            response = self.call("POST", f"/jobs/{job['id']}/complete", self.worker,
+                                 json={"report": fixture(), "worker": "w1", "attempt": 1})
+        self.assertEqual(patched.call_count, 1)
+        self.assertEqual((response.status_code, response.json()), (409, {"detail": "job was cancelled"}))
+        detail = self.ok("GET", f"/jobs/{job['id']}")
+        self.assertEqual((detail["status"], detail["scan_id"]), ("cancelled", None))
+        self.assertEqual(self.ok("GET", "/projects/demo/scans")["total"], 0)
+
     def test_invalid_report_fails_the_job(self):
         job = self.job()
         self.claim()

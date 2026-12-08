@@ -166,9 +166,12 @@ class Heartbeat(threading.Thread):
             return "error", str(exc)
         except OSError as exc:
             return "error", type(exc).__name__
-        if body.get("cancelled"):
-            return "cancelled", None
-        return "ok", float(body.get("lease_seconds") or 30)
+        try:
+            if body.get("cancelled"):
+                return "cancelled", None
+            return "ok", float(body.get("lease_seconds") or 30)
+        except (AttributeError, TypeError, ValueError) as exc:
+            return "error", f"unreadable answer ({type(exc).__name__})"
 
     def run(self):
         while not self._halt.wait(self.interval):
@@ -410,6 +413,8 @@ class Worker:
             try:
                 return self.client.request("POST", path, body)
             except ServerError as exc:
+                # A retry may reach a server that stored the first attempt and now refuses the job.
+                exc.retried = attempt > 0
                 if exc.status < 500 or attempt == attempts - 1:
                     raise
             except OSError:
@@ -462,6 +467,10 @@ class Worker:
         except (ServerError, OSError) as exc:
             # The server refuses a result for a job cancelled after the last heartbeat, so ask it why.
             reason = cancel_reason(heartbeat) if isinstance(exc, ServerError) and exc.status == 409 else None
+            # After a retry the job may have ended through our own first attempt, which also reads
+            # as a lost lease; only a cancel is unambiguous then.
+            if reason == "lease was lost" and getattr(exc, "retried", False):
+                reason = None
             if reason is None:
                 self.say(f"could not report the result of job {job_id}: {exc}")
                 return "failed"
