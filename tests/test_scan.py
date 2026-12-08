@@ -6,6 +6,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 SCHEMA = ROOT / "crab_risk_scan/schemas/report-v3.schema.json"
@@ -378,6 +379,17 @@ class ScanTests(unittest.TestCase):
         for exc, reason in cases.items():
             self.assertEqual(parser_error(exc), reason)
             self.assertRegex(reason, re.compile(r"^[\w@.+:/~^!-]{1,256}$", re.ASCII))
+
+    def test_engine_commands_handle_sigterm(self):
+        from crab_risk_scan import __main__ as cli
+        for argv, handled in ((["scan", str(self.root)], True), (["sbom", str(self.root)], True),
+                              (["rules"], False)):
+            with self.subTest(command=argv[0]), mock.patch.object(cli.engines, "stop_on_sigterm") as guard, \
+                    mock.patch.object(cli, "run_scan", return_value=0), \
+                    mock.patch.object(cli, "run_sbom", return_value=0), \
+                    mock.patch.object(cli, "run_rules", return_value=0):
+                self.assertEqual(cli.main(argv), 0)
+                self.assertEqual(guard.called, handled)
 
     def test_target_name_only(self):
         report = self.run_scan(0)

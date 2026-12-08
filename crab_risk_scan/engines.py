@@ -18,6 +18,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import threading
 import time
 import urllib.request
 import zipfile
@@ -361,7 +362,8 @@ def _limits(cpu_seconds, write_limit):
     return apply
 
 
-def _kill_tree(process):
+def kill_tree(process):
+    """Kill a process started by run_isolated (or the worker's scan child) and its descendants."""
     if os.name == "nt":
         taskkill = Path(os.environ.get("SYSTEMROOT", r"C:\Windows")) / "System32" / "taskkill.exe"
         with contextlib.suppress(OSError, subprocess.SubprocessError):
@@ -390,9 +392,37 @@ def run_isolated(command, work, *, timeout, target=None, env=None, stdout=None, 
         try:
             return Outcome(process.wait(timeout=timeout))
         except subprocess.TimeoutExpired:
-            _kill_tree(process)
+            kill_tree(process)
             process.wait()
             return Outcome(None, timed_out=True)
+        except BaseException:
+            # SIGTERM (see stop_on_sigterm) or Ctrl-C: the engine runs in its own session and would
+            # not see the signal, so stop it before its workspace is removed under it.
+            kill_tree(process)
+            process.wait()
+            raise
+
+
+@contextlib.contextmanager
+def stop_on_sigterm():
+    """Turn SIGTERM into SystemExit(143) while a command runs engines.
+
+    Without a handler SIGTERM ends Python at once: the running engine keeps going and the
+    crab-run-* and crab-engine-* workspaces, which hold raw engine reports, stay behind."""
+    if threading.current_thread() is not threading.main_thread():
+        yield
+        return
+
+    def stop(signum, _frame):
+        # A repeated SIGTERM must not interrupt the cleanup the first one started.
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        raise SystemExit(128 + signum)
+
+    previous = signal.signal(signal.SIGTERM, stop)
+    try:
+        yield
+    finally:
+        signal.signal(signal.SIGTERM, signal.SIG_DFL if previous is None else previous)
 
 
 def probe(command, *, target=None, env=None, timeout=60):

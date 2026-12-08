@@ -5,6 +5,8 @@ import io
 import json
 import os
 import re
+import signal
+import subprocess
 import sys
 import tarfile
 import tempfile
@@ -399,6 +401,36 @@ class IsolationTests(Folder):
         outcome = engines.run_isolated([sys.executable, "-c", "import time; time.sleep(30)"], work, timeout=1)
         self.assertTrue(outcome.timed_out)
         self.assertIsNone(outcome.returncode)
+
+    @unittest.skipIf(os.name == "nt", "POSIX signals")
+    def test_sigterm_stops_the_engine_and_removes_its_workspace(self):
+        temp = self.base / "tmp"
+        temp.mkdir()
+        pid_file = self.base / "engine.pid"
+        engine = "import os, sys, time; open(sys.argv[1], 'w').write(str(os.getpid())); time.sleep(60)"
+        driver = ("import sys, tempfile\n"
+                  "from crab_risk_scan import engines\n"
+                  "with engines.stop_on_sigterm(), tempfile.TemporaryDirectory(prefix='crab-run-') as run:\n"
+                  "    with engines.private_workspace(parent=run) as work:\n"
+                  "        (work.output / 'report.json').write_text('{}')\n"
+                  f"        engines.run_isolated([sys.executable, '-c', {engine!r}, sys.argv[1]], work, timeout=120)\n")
+        process = subprocess.Popen([sys.executable, "-c", driver, str(pid_file)], cwd=self.base,
+                                   env=dict(os.environ, TMPDIR=str(temp)))
+        try:
+            deadline = time.monotonic() + 30
+            while not (pid_file.is_file() and pid_file.read_text()):
+                self.assertLess(time.monotonic(), deadline, "the stub engine did not start")
+                self.assertIsNone(process.poll())
+                time.sleep(0.05)
+            process.send_signal(signal.SIGTERM)
+            self.assertEqual(process.wait(timeout=30), 128 + signal.SIGTERM)
+        finally:
+            if process.poll() is None:
+                process.kill()
+                process.wait()
+        with self.assertRaises(ProcessLookupError):
+            os.kill(int(pid_file.read_text()), 0)
+        self.assertEqual(list(temp.iterdir()), [])
 
     def test_workspace_outside_target(self):
         with self.assertRaises(engines.EngineError):

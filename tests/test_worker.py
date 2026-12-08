@@ -12,6 +12,7 @@ import unittest
 import urllib.request
 from email.message import Message
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
 from urllib.response import addinfourl
 
@@ -115,6 +116,53 @@ class WorkerUnitTests(unittest.TestCase):
             self.worker.command(self.root, output, {"engines": "auto --policy x"})
         with self.assertRaises(JobError):
             self.worker.command(self.root, output, {"fail_on": "severe"})
+
+    def test_scan_child_keeps_its_temporary_files_in_the_job_directory(self):
+        workdir = Path(self.temp.name) / "job"
+        workdir.mkdir()
+        script = "import sys, tempfile; open('temp.txt', 'w').write(tempfile.gettempdir())"
+        code, _ = self.worker.run_scan([sys.executable, "-c", script], workdir,
+                                       SimpleNamespace(cancelled=threading.Event()))
+        self.assertEqual(code, 0)
+        self.assertEqual(Path((workdir / "temp.txt").read_text()).resolve(), (workdir / "tmp").resolve())
+
+    @unittest.skipIf(os.name == "nt", "POSIX signals")
+    def test_cancelled_scan_removes_its_run_workspace(self):
+        leftovers = self.stop_scan(handle_sigterm=True)
+        self.assertEqual(leftovers, [])
+
+    @unittest.skipIf(os.name == "nt", "POSIX signals")
+    def test_scan_that_ignores_sigterm_is_killed_and_leaves_files_only_in_the_job_directory(self):
+        with mock.patch.object(worker_module, "STOP_GRACE", 1):
+            leftovers = self.stop_scan(handle_sigterm=False)
+        self.assertEqual([path.name[:9] for path in leftovers], ["crab-run-"])
+
+    def stop_scan(self, *, handle_sigterm):
+        """Cancel a stand-in scan that holds a crab-run-* directory; return what it left in its temp."""
+        workdir = Path(self.temp.name) / "job"
+        workdir.mkdir()
+        guard = "engines.stop_on_sigterm()" if handle_sigterm else "contextlib.nullcontext()"
+        script = ("import contextlib, signal, tempfile, time\n"
+                  "from crab_risk_scan import engines\n"
+                  "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+                  f"with {guard}, tempfile.TemporaryDirectory(prefix='crab-run-') as run:\n"
+                  "    open(run + '/report.json', 'w').write('{}')\n"
+                  "    open('started', 'w').close()\n"
+                  "    time.sleep(60)\n")
+        heartbeat = SimpleNamespace(cancelled=threading.Event())
+
+        def cancel():
+            deadline = time.monotonic() + 30
+            while not (workdir / "started").exists() and time.monotonic() < deadline:
+                time.sleep(0.05)
+            heartbeat.cancelled.set()
+        threading.Thread(target=cancel, daemon=True).start()
+        started = time.monotonic()
+        with self.assertRaisesRegex(JobError, "cancelled"):
+            self.worker.run_scan([sys.executable, "-c", script], workdir, heartbeat)
+        self.assertLess(time.monotonic() - started, 30)
+        self.assertTrue((workdir / "started").exists())
+        return sorted((workdir / "tmp").iterdir())
 
     def test_path_sources_reject_unc_and_device_paths_without_resolving(self):
         original = os.path.realpath

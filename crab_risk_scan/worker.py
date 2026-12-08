@@ -2,6 +2,7 @@
 
 Standard library only, so the stock scanner image can run workers without server dependencies.
 """
+import contextlib
 import ipaddress
 import json
 import os
@@ -19,13 +20,15 @@ import urllib.request
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from . import __version__, netpolicy
+from . import __version__, engines, netpolicy
 from .server.config import parse_git_hosts
 from .server.safety import blocked_address, host_allowed, resolve_contained, unc_or_device, within
 
 LOG_LIMIT = 64 * 1024
 ERROR_LIMIT = 2000
 GIT_TIMEOUT = 600
+# Seconds a cancelled or timed-out scan gets to stop its engine and remove its workspaces.
+STOP_GRACE = 15
 GIT_REF = re.compile(r"[A-Za-z0-9._/][A-Za-z0-9._/-]{0,199}")
 COMMIT = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
 ENGINES = re.compile(r"auto|all|none|[a-z][a-z-]{0,31}(,[a-z][a-z-]{0,31}){0,15}")
@@ -315,12 +318,20 @@ class Worker:
         return command
 
     def run_scan(self, command, workdir, heartbeat):
-        """Run the CLI with the private temp directory as cwd, so the target never lands on sys.path."""
+        """Run the CLI with the private temp directory as cwd, so the target never lands on sys.path.
+
+        The CLI's own temporary files (crab-run-*, crab-engine-*) go to workdir/tmp, so removing the
+        job directory also removes raw engine reports that a killed scan could not clean up."""
         log_path = workdir / "scan.log"
+        scratch = workdir / "tmp"
+        scratch.mkdir(mode=0o700)
+        options = {"cwd": workdir, "stdin": subprocess.DEVNULL, "stderr": subprocess.STDOUT,
+                   "env": scan_environment(scratch)}
+        if os.name != "nt":
+            options["start_new_session"] = True
         deadline = time.monotonic() + self.timeout
         with log_path.open("wb") as log:
-            process = subprocess.Popen(command, cwd=workdir, stdout=log, stderr=subprocess.STDOUT,
-                                       stdin=subprocess.DEVNULL)
+            process = subprocess.Popen(command, stdout=log, **options)
             try:
                 while True:
                     try:
@@ -333,8 +344,7 @@ class Worker:
                             raise JobError(f"scan timed out after {self.timeout} seconds") from None
             finally:
                 if process.poll() is None:
-                    process.kill()
-                    process.wait()
+                    stop_scan(process)
         return code, tail(log_path.read_bytes().decode("utf-8", "replace"))
 
     def execute(self, job, workdir, heartbeat):
@@ -394,14 +404,18 @@ class Worker:
                               attempt=job.get("attempts") if claim.get("lease_protocol") == 2 else None)
         heartbeat.start()
         result = error = None
+        # An engine that outlived its scan may still write here: report leftovers instead of crashing.
+        workspace = tempfile.TemporaryDirectory(prefix="crab-job-", ignore_cleanup_errors=True)
         try:
-            with tempfile.TemporaryDirectory(prefix="crab-job-") as tmp:
+            with workspace as tmp:
                 try:
                     result = self.execute(job, Path(tmp), heartbeat)
                 except JobError as exc:
                     error = exc
         finally:
             heartbeat.stop()
+        if os.path.lexists(workspace.name):
+            self.say(f"could not remove the workspace of job {job_id}: {workspace.name}")
         if heartbeat.cancelled.is_set():
             self.say(f"job {job_id} {'lease was lost' if heartbeat.lost else 'was cancelled'}; stopped")
             return "cancelled"
@@ -426,6 +440,30 @@ class Worker:
         except (ServerError, OSError) as exc:
             self.say(f"could not report the result of job {job_id}: {exc}")
         return "failed"
+
+
+def scan_environment(scratch):
+    env = dict(os.environ)
+    for name in ("TMPDIR", "TMP", "TEMP"):
+        env[name] = str(scratch)
+    return env
+
+
+def stop_scan(process):
+    """Stop a scan child: SIGTERM lets it stop its engine and remove its workspaces; then kill.
+
+    Windows has no SIGTERM for a child, so the whole tree, engines included, is killed at once
+    and the job directory cleanup removes what the scan left in its TEMP."""
+    if os.name != "nt":
+        with contextlib.suppress(OSError):
+            process.send_signal(signal.SIGTERM)
+        try:
+            process.wait(timeout=STOP_GRACE)
+            return
+        except subprocess.TimeoutExpired:
+            pass
+    engines.kill_tree(process)
+    process.wait()
 
 
 def default_name():
