@@ -26,6 +26,12 @@ _MAX_MEMBERS = 8192
 _MAX_JSON = 1024 * 1024
 _BLOCK = tarfile.BLOCKSIZE
 _END = bytes(_BLOCK)
+# Layer tar members: regular files, directories, links and device nodes. Extension headers are parsed separately.
+_LAYER_TYPES = frozenset({tarfile.REGTYPE, tarfile.AREGTYPE, tarfile.CONTTYPE, tarfile.DIRTYPE, tarfile.SYMTYPE,
+                          tarfile.LNKTYPE, tarfile.CHRTYPE, tarfile.BLKTYPE, tarfile.FIFOTYPE})
+_MAX_ENTRIES = 1_000_000  # layer members per image
+_MAX_EXTENSION = 64 * 1024  # PAX and GNU long-name bytes per member
+_MAX_NAME = 4096
 _STRUCT_KEYS = {key.casefold(): key for key in (
     "imageLayoutVersion", "schemaVersion", "mediaType", "artifactType", "subject", "manifests", "config",
     "layers", "digest", "size", "urls", "data", "platform", "os", "architecture", "rootfs", "type", "diff_ids", "User",
@@ -138,14 +144,20 @@ class Image:
 
 
 @contextmanager
-def _regular(path):
-    if not stat.S_ISREG(path.lstat().st_mode):
+def _regular(path, inspected=None):
+    # `inspected` is the lstat result the caller already checked; the opened handle must be that file.
+    inspected = inspected or path.lstat()
+    if (not stat.S_ISREG(inspected.st_mode)
+            or getattr(inspected, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT):
         raise _Unsupported
     flags = getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOFOLLOW", 0)
     with open(path, "rb", buffering=0, opener=lambda p, f: os.open(p, f | flags)) as stream:
         info = os.fstat(stream.fileno())
         if not stat.S_ISREG(info.st_mode):
             raise _Unsupported
+        # Without dir_fd (Windows) a file can be swapped between the checks and the open.
+        if (info.st_dev, info.st_ino) != (inspected.st_dev, inspected.st_ino):
+            raise ValueError("file replaced after inspection")
         if info.st_size > _MAX_BYTES:
             raise _Limit
         yield stream, info.st_size
@@ -179,7 +191,7 @@ def _directory_member(root, name):
                 raise _Unsupported
         if info.st_nlink != 1:
             raise _Unsupported
-        with _regular(path) as entry:
+        with _regular(path, info) as entry:
             yield entry
 
 
@@ -189,6 +201,7 @@ class _Reader:
         self.stream = stream
         self.members = _members(stream, size) if stream else None
         self.remaining = self.stored_remaining = _MAX_BYTES
+        self.entries = _MAX_ENTRIES
 
     @contextmanager
     def member(self, name):
@@ -224,7 +237,7 @@ class _Reader:
         with self.member(name) as (_, size):
             if type(desc.get("size")) is not int or size != desc["size"]:
                 raise ValueError("wrong descriptor size")
-        return name, digest
+        return name, digest, size
 
 
 def _hash(raw):
@@ -246,11 +259,11 @@ def _oci(reader, selector):
     index = _struct(reader.metadata("index.json")[0])
     _schema(index, _OCI + "index.v1+json")
     entry = _select(index.get("manifests"), selector, lambda row: row.get("digest"))
-    name, digest = reader.descriptor(entry, (_MANIFEST, "application/vnd.docker.distribution.manifest.v2+json"))
+    name, digest, _ = reader.descriptor(entry, (_MANIFEST, "application/vnd.docker.distribution.manifest.v2+json"))
     manifest = _struct(reader.metadata(name, digest)[0])
     _schema(manifest, entry["mediaType"])
     configs = (_CONFIG, "application/vnd.docker.container.image.v1+json")
-    name, config_digest = reader.descriptor(manifest.get("config"), configs)
+    name, config_digest, _ = reader.descriptor(manifest.get("config"), configs)
     config, raw = reader.metadata(name, config_digest)
     if "platform" in entry:
         platform = _struct(entry["platform"])
@@ -285,7 +298,7 @@ def _docker(reader, selector):
         if not isinstance(name, str) or len(name) > 256 or reader.members.get(name) is None:
             raise ValueError("missing layer")
         blob = name.startswith("blobs/sha256/")
-        layers.append((name, "sha256:" + name.split("/")[-1] if blob else None))
+        layers.append((name, "sha256:" + name.split("/")[-1] if blob else None, reader.members[name][1]))
     return config, raw, digest, tags, layers
 
 
@@ -295,12 +308,133 @@ def _add(archive, name, stream, size):
     archive.addfile(member, stream)
 
 
+def _exact(read, size):
+    data = read(size)
+    if len(data) != size:
+        raise ValueError("truncated layer")
+    return data
+
+
+def _pax(data):
+    records, position = {}, 0
+    while position < len(data):
+        length, space, _ = data[position:position + 32].partition(b" ")
+        if not space or not length.isdigit():
+            raise ValueError("invalid PAX header")
+        end = position + int(length)
+        record = data[position + len(length) + 1:end]
+        if end > len(data) or not record.endswith(b"\n") or b"=" not in record:
+            raise ValueError("invalid PAX header")
+        key, value = record[:-1].split(b"=", 1)
+        records[key.decode("utf-8", "surrogateescape")] = value.decode("utf-8", "surrogateescape")
+        position = end
+    if "size" in records and not records["size"].isdigit():
+        raise ValueError("invalid PAX size")
+    return records
+
+
+def _layer_name(name):
+    """Lexical, like an extracting consumer: no empty or `..` components. Leading `/` and `./` are stripped."""
+    if not name or len(name) > _MAX_NAME or "\0" in name:
+        raise ValueError("invalid layer member")
+    name = name.lstrip("/")
+    while name.startswith("./"):
+        name = name[2:]
+    name = name.rstrip("/")
+    if name in ("", "."):
+        return "."
+    if any(part in ("", "..") for part in name.split("/")):
+        raise ValueError("invalid layer member")
+    return name
+
+
+def _check_layer(read, reader):
+    """Validate every member header of one decoded layer without extracting it.
+
+    Engines that unpack layers then see no `..` names, no member below a non-directory such as a symlink,
+    no replaced or duplicate file, no hard link to anything but an earlier file of the layer, and only zero
+    padding after the end marker."""
+    names, files, parents = set(), set(), set()
+    pax, long_name, long_link = {}, None, None
+    while True:
+        header = _exact(read, _BLOCK)
+        if header == _END:
+            while block := read(_CHUNK):
+                if any(block):
+                    raise ValueError("data after layer end")
+            return
+        info = tarfile.TarInfo.frombuf(header, "utf-8", "surrogateescape")
+        if info.type in (tarfile.XHDTYPE, tarfile.GNUTYPE_LONGNAME, tarfile.GNUTYPE_LONGLINK):
+            if info.size > _MAX_EXTENSION:
+                raise _Limit
+            data = _exact(read, -(-info.size // _BLOCK) * _BLOCK)[:info.size]
+            if info.type == tarfile.XHDTYPE:
+                pax = _pax(data)
+            elif info.type == tarfile.GNUTYPE_LONGNAME:
+                long_name = data.rstrip(b"\0").decode("utf-8", "surrogateescape")
+            else:
+                long_link = data.rstrip(b"\0").decode("utf-8", "surrogateescape")
+            continue
+        if info.type not in _LAYER_TYPES:
+            raise _Unsupported
+        reader.entries -= 1
+        if reader.entries < 0:
+            raise _Limit
+        directory = info.type == tarfile.DIRTYPE
+        name = _layer_name(pax.get("path", info.name if long_name is None else long_name))
+        link = pax.get("linkpath", info.linkname if long_link is None else long_link)
+        size = int(pax["size"]) if "size" in pax else info.size
+        pax, long_name, long_link = {}, None, None
+        if size and info.type not in (tarfile.REGTYPE, tarfile.AREGTYPE, tarfile.CONTTYPE):
+            raise ValueError("content on a non-regular member")
+        if len(link) > _MAX_NAME or "\0" in link:
+            raise ValueError("invalid link")
+        parts = name.split("/")
+        ancestors = ["/".join(parts[:index]) for index in range(1, len(parts))]
+        if (name in files or (not directory and (name in names or name in parents))
+                or any(parent in files for parent in ancestors)):
+            raise ValueError("duplicate member or member below a non-directory")
+        if info.type == tarfile.LNKTYPE and _layer_name(link) not in files:
+            raise ValueError("hard link to no earlier file")
+        names.add(name)
+        parents.update(ancestors)
+        if not directory:
+            files.add(name)
+        size = -(-size // _BLOCK) * _BLOCK
+        while size:
+            size -= len(_exact(read, min(size, _CHUNK)))
+
+
+class _Decoded:
+    """Decoded layer bytes, hashed and counted against the decoded budget as they are read."""
+
+    def __init__(self, stream, reader, sink=None):
+        self.stream, self.reader, self.sink = stream, reader, sink
+        self.checksum = hashlib.sha256()
+
+    def read(self, size):
+        data = b""
+        while len(data) < size and (block := self.stream.read(size - len(data))):
+            data += block
+        self.reader.remaining -= len(data)
+        if self.reader.remaining < 0:
+            raise _Limit
+        self.checksum.update(data)
+        if self.sink:
+            self.sink.write(data)
+        return data
+
+
 def _layer(reader, layer, diff_id, archive, name):
-    """Hash stored bytes and the bounded, decoded layer without extracting files."""
-    source, digest = layer
+    """Hash stored bytes and the bounded, decoded layer, and validate its members without extracting files."""
+    source, digest, expected = layer
     with tempfile.TemporaryFile() as stored:
         with reader.member(source) as (stream, size):
-            reader.stored_remaining -= size
+            # A directory blob is reopened after its descriptor was checked and may have grown since. Copy
+            # only the validated size, and refuse before writing a byte beyond it or beyond the budget.
+            if size != expected:
+                raise ValueError("layer size changed")
+            reader.stored_remaining -= expected
             if reader.stored_remaining < 0:
                 raise _Limit
             checksum = hashlib.sha256()
@@ -311,6 +445,8 @@ def _layer(reader, layer, diff_id, archive, name):
                 size -= len(block)
                 checksum.update(block)
                 stored.write(block)
+            if reader.members is None and stream.read(1):
+                raise ValueError("layer size changed")
             if digest and digest != "sha256:" + checksum.hexdigest():
                 raise ValueError("wrong layer digest")
         stored.seek(0)
@@ -318,32 +454,21 @@ def _layer(reader, layer, diff_id, archive, name):
         stored.seek(0)
         if magic == b"\x28\xb5\x2f\xfd":
             raise _Unsupported
-        if not magic.startswith(b"\x1f\x8b"):
-            reader.remaining -= stored.seek(0, io.SEEK_END)
-            if reader.remaining < 0:
-                raise _Limit
-            if "sha256:" + checksum.hexdigest() != diff_id:
+        with ExitStack() as stack:
+            if magic.startswith(b"\x1f\x8b"):
+                data = stack.enter_context(gzip.GzipFile(fileobj=stored))
+                kept = stack.enter_context(tempfile.TemporaryFile()) if archive else None
+            else:
+                data, kept = stored, None
+            decoded = _Decoded(data, reader, kept)
+            _check_layer(decoded.read, reader)
+            if "sha256:" + decoded.checksum.hexdigest() != diff_id:
                 raise ValueError("wrong diff ID")
             if archive:
-                size = stored.tell()
-                stored.seek(0)
-                _add(archive, name, stored, size)
-            return
-        with tempfile.TemporaryFile() as decoded, gzip.GzipFile(fileobj=stored) as data:
-            checksum = hashlib.sha256()
-            while block := data.read(_CHUNK):
-                reader.remaining -= len(block)
-                if reader.remaining < 0:
-                    raise _Limit
-                checksum.update(block)
-                if archive:
-                    decoded.write(block)
-            if "sha256:" + checksum.hexdigest() != diff_id:
-                raise ValueError("wrong diff ID")
-            if archive:
-                size = decoded.tell()
-                decoded.seek(0)
-                _add(archive, name, decoded, size)
+                kept = kept or stored
+                size = kept.tell()
+                kept.seek(0)
+                _add(archive, name, kept, size)
 
 
 def _inspect(reader, selector, output, verify):
@@ -395,7 +520,7 @@ def prepare_image(path, *, selector=None, output=None, verify=True):
             raise _Unsupported
         if stat.S_ISDIR(info.st_mode):
             return _inspect(_Reader(path), selector, output, verify), None
-        with _regular(path) as (stream, size):
+        with _regular(path, info) as (stream, size):
             return _inspect(_Reader(path, stream, size), selector, output, verify), None
     except _Unsupported:
         return None, "image_archive_unsupported"
