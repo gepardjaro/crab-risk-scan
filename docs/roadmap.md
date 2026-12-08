@@ -18,6 +18,8 @@ flowchart TD
 
 Scripts that captured stdout from `admin create-token` must pass `--output-file FILE` and read the token from that new file in a private directory. See [server administration](server.md).
 
+`engines install` and `scan` behave as before without the new [engine manifest](integrations.md#engine-integrity-manifest) options. `engines install --manifest FILE` records an installation, and `--engine-manifest FILE` or `CRAB_ENGINE_MANIFEST` turns on strict mode. Existing installations need one `engines install --manifest FILE` run to get a manifest. Strict mode adds the import reasons `not_in_manifest`, `integrity_failed`, `manifest_outdated`, `manifest_invalid` and `version_unknown`, and the SBOM errors `sbom_integrity_failed`, `sbom_not_in_manifest` and `sbom_manifest_outdated`. Report schema 3 is unchanged. With `--output` SBOM files, CRAB now writes the report files first, so a failed inventory no longer prevents `report.json`. Syft runs with the scanned folder removed from its `PATH`, like the other engines.
+
 Output paths are now checked before writing ([output files and directories](reporting.md#output-files-and-directories)). These invocations fail with exit 2: an output folder or file reached through a symbolic link or junction inside the scanned directory, the CI workspace or the working directory; an existing destination that is a link, directory or special file; and on POSIX a link owned by another user. Pass a destination outside the checkout instead. New output directories are created with mode 0700, and `sbom --output` now creates a missing parent directory instead of failing. The GitHub Action writes to a new private folder under `$RUNNER_TEMP` unless `output-dir` is set; a chosen `output-dir` must be new or empty. The Azure Pipelines template refuses a non-empty results folder. The Jenkins scan stage fails when `ci` exits 2.
 
 ShellCheck now also receives files without a shell extension whose first line is a `sh`, `bash`, `dash` or `ksh` shebang, such as Git hooks or `deploy.prod` ([issue #163](https://github.com/jarhu/crab-risk-scan/issues/163)). Extensions that name another language, data, documents, media or archives are not probed. A target whose only shell scripts lack a shell extension previously recorded ShellCheck as `skipped/not_applicable`. Such a scan can now report new SC2046, SC2068, SC2086 or SC2294 findings or a `partial` row. Without ShellCheck installed, `auto` records `skipped/not_installed` and keeps the exit status, while `--engines all` or `--engines shellcheck` records `failed/not_installed` and exits 2. Engine runs now report pack revision `crab-shellcheck-v2` instead of `shellcheck-default`. A ShellCheck finding missing against a `shellcheck-default` baseline stays unverified until a comparable baseline is available. Against such a baseline, existing findings in unchanged scripts without a shell extension can appear as new and count towards new-only gates.
@@ -41,7 +43,7 @@ ShellCheck now also receives files without a shell extension whose first line is
 
 | Logical module | Location |
 |---|---|
-| crab-core | `crab_risk_scan/pipeline.py`, `engines.py`, `reporting.py`, `triage.py`, `enrich.py`, `netpolicy.py` |
+| crab-core | `crab_risk_scan/pipeline.py`, `engines.py`, `integrity.py`, `reporting.py`, `triage.py`, `enrich.py`, `netpolicy.py` |
 | crab-adapters | `crab_risk_scan/adapters.py`, `engines.lock.json`, `engines/` |
 | crab-cli | `crab_risk_scan/__main__.py` |
 | crab-runner | `crab_risk_scan/runner.py`, `integrations/` |
@@ -140,7 +142,10 @@ The same applies to Compose without the `compose` extra: `container_coverage.com
 `parser_not_installed` instead of one `compose_parser_unavailable` error per file, and `--engines all`,
 `--compose-hardening`, `--discover-images` or a custom `--compose-admin-ports` list (other than `none` or the
 default list) adds one `compose_parser_not_installed` error (exit 2).
-The server scan detail API adds `container_coverage`, and the WebUI lists applicable container scopes under Coverage. Pipelines that relied on exit 2 for a default install without the `pinch`,
+The server scan detail API adds `container_coverage`, and the WebUI lists applicable container scopes under Coverage.
+Server ScanSummary objects (scan lists, latest scans, uploads, compare and dashboards) add `coverage_complete`, computed
+from the stored coverage subset with the reports' rule; no report schema, database schema or CLI change. Many existing
+`auto` scans with a skipped engine or parser now show "coverage incomplete" beside an unchanged `status`. Pipelines that relied on exit 2 for a default install without the `pinch`,
 `templates` or `compose` extras should use `--engines all` or install the extras. Update strict report validators
 and the receiving CRAB server first.
 Checkov resource names outside the supported character set are now normalized instead of rejecting the report;

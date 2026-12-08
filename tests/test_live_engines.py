@@ -175,3 +175,17 @@ class LiveEngineTests(unittest.TestCase):
             self.assertEqual(statuses["shellcheck"], ("skipped", "not_applicable"))
             self.assertEqual(statuses["trivy-image"], ("skipped", "not_applicable"))
             self.assertTrue(all(i["origin"] == "engine" for i in report["imports"]))
+
+    @unittest.skipUnless(os.getenv("CRAB_TEST_ENGINE_MANIFEST"), "requires engines installed with --manifest")
+    def test_strict_mode_verifies_the_installed_engines(self):
+        manifest = os.environ["CRAB_TEST_ENGINE_MANIFEST"]
+        run = cli("engines", "--engine-manifest", manifest, "--json")
+        self.assertEqual(run.returncode, 0, run.stderr)
+        recorded = json.loads(Path(manifest).read_text(encoding="utf-8"))["engines"]
+        rows = {row["name"]: row["status"] for row in json.loads(run.stdout)}
+        self.assertEqual({tool: rows[tool] for tool in recorded}, {tool: "ok" for tool in recorded})
+        self.assertTrue({"bandit", "checkov", "gitleaks", "syft"} <= set(recorded))
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "client.py").write_text("import ssl\nssl._create_unverified_context()\n")
+            engine_run(self, root, "bandit,gitleaks", 1, "--engine-manifest", manifest)

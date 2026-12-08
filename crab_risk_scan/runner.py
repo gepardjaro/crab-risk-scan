@@ -800,6 +800,7 @@ def add_cli(subparsers):
 def run_ci(args):
     """`crab-risk-scan ci` handler."""
     from . import pipeline
+    from .integrity import IntegrityError
 
     for stream in (sys.stdout, sys.stderr):
         if hasattr(stream, "reconfigure"):
@@ -830,6 +831,12 @@ def run_ci(args):
         args.ownership_root = Path(platform.workspace)
     try:
         options = pipeline.options_from_args(args)
+    except IntegrityError as exc:
+        # Strict mode was requested but cannot be honoured: record why, like any scan without a report.
+        print(f"error: {plain(str(exc))}", file=sys.stderr)
+        _write_failed_run(args.output_dir, platform, started_at, exc.reason,
+                          untrusted=(args.directory, platform.workspace))
+        return 2
     except ValueError as exc:
         parser.error(str(exc))
     try:
