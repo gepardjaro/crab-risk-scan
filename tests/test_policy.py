@@ -10,7 +10,7 @@ from unittest import mock
 
 import jsonschema
 
-from crab_risk_scan import enrich
+from crab_risk_scan import engines, enrich
 from crab_risk_scan.policy import (PolicyError, exit_status, license_acceptable, parse_exceptions, parse_policy,
                                    reevaluate)
 from crab_risk_scan.reporting import collect
@@ -279,6 +279,23 @@ class EvaluationTests(unittest.TestCase):
         self.root.rename(other)
         args[1] = other
         self.assertEqual(cli(*args, "--repository", url, "--new-since", base).returncode, 1)
+
+    def test_shellcheck_fix_requires_the_same_rule_pack(self):
+        # Issue #163: the ShellCheck input set grew, so an older pack id is not comparable evidence.
+        finding = {"code": 2086, "level": "warning", "file": "run.sh", "line": 2, "endLine": 2, "column": 6,
+                   "endColumn": 8}
+        engine = {"origin": "engine", "status": "complete", "version": "0.11.0",
+                  "rule_pack": engines.REGISTRY["shellcheck"].rule_pack}
+        self.assertEqual(engine["rule_pack"], "crab-shellcheck-v2")
+        self.inputs = [("shellcheck", self.save("shellcheck.json", [finding]), engine)]
+        base = self.save("base.json", self.run_collect(repository=REPOSITORY))
+        self.inputs = [("shellcheck", self.save("shellcheck.json", []), dict(engine, rule_pack="shellcheck-default"))]
+        comparison = self.run_collect(new_since=base, repository=REPOSITORY)["comparison"]
+        self.assertEqual([f["rule"] for f in comparison["unverified"] if f["producer"] == "shellcheck"], ["SC2086"])
+        self.assertFalse([f for f in comparison["fixed"] if f["producer"] == "shellcheck"])
+        self.inputs = [("shellcheck", self.save("shellcheck.json", []), engine)]
+        comparison = self.run_collect(new_since=base, repository=REPOSITORY)["comparison"]
+        self.assertEqual([f["rule"] for f in comparison["fixed"] if f["producer"] == "shellcheck"], ["SC2086"])
 
     def test_checkov_fix_requires_evidence_for_the_same_framework(self):
         def block(framework, failed):

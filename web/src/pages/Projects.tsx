@@ -1,7 +1,7 @@
 import { useState, type FormEvent } from "react";
 import { Link, useNavigate } from "react-router";
 import { useAuth } from "../auth/AuthContext";
-import { CoverageMarker, SeverityInline } from "../components/scans";
+import { CoverageMarker, NewerScan, SeverityInline } from "../components/scans";
 import { Can, Empty, ErrorMessage, ExternalLink, Loading, Pagination, StatusBadge, useAction } from "../components/ui";
 import { formatDate } from "../lib/format";
 import { useAsync } from "../lib/useAsync";
@@ -93,31 +93,31 @@ export default function Projects() {
                   <th scope="col">Your role</th>
                   <th scope="col">Policy</th>
                   <th scope="col">Open findings</th>
-                  <th scope="col">Latest scan</th>
+                  <th scope="col">Posture scan</th>
                 </tr>
               </thead>
               <tbody>
-                {data.items.map((project) => (
-                  <tr key={project.key}>
-                    <td>
-                      <Link to={`/projects/${encodeURIComponent(project.key)}`}>{project.name}</Link>
-                    </td>
-                    <td className="mono">{project.key}</td>
-                    <td>{project.repository_url ? <ExternalLink href={project.repository_url} /> : "—"}</td>
-                    <td>{project.role ?? "—"}</td>
-                    <td>
-                      {project.latest_scan ? (
-                        <>
-                          <StatusBadge status={project.latest_scan.status} /> <CoverageMarker scan={project.latest_scan} />
-                        </>
-                      ) : (
-                        <span className="muted">no scans</span>
-                      )}
-                    </td>
-                    <td>{project.latest_scan ? <SeverityInline counts={project.latest_scan.counts} /> : "—"}</td>
-                    <td>{project.latest_scan ? formatDate(project.latest_scan.created_at) : "—"}</td>
-                  </tr>
-                ))}
+                {data.items.map((project) => {
+                  const scan = project.posture_scan ?? project.latest_scan;
+                  return (
+                    <tr key={project.key}>
+                      <td>
+                        <Link to={`/projects/${encodeURIComponent(project.key)}`}>{project.name}</Link>
+                      </td>
+                      <td className="mono">{project.key}</td>
+                      <td>{project.repository_url ? <ExternalLink href={project.repository_url} /> : "—"}</td>
+                      <td>{project.role ?? "—"}</td>
+                      <td>{scan ? <>
+                          <StatusBadge status={scan.status} /> <CoverageMarker scan={scan} />
+                        </> : <span className="muted">no scans</span>}</td>
+                      <td>{scan ? <SeverityInline counts={scan.counts} /> : "—"}</td>
+                      <td>
+                        {scan ? formatDate(scan.created_at) : "—"}
+                        <NewerScan latest={project.latest_scan} posture={scan} />
+                      </td>
+                    </tr>
+                  );
+                })}
               </tbody>
             </table>
             <Pagination page={page} pageSize={PAGE_SIZE} total={data.total} onPage={setPage} />
