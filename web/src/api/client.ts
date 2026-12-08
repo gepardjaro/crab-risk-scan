@@ -6,6 +6,7 @@ import type {
   ExceptionInput,
   Finding,
   FindingFilters,
+  FindingHistory,
   Job,
   JobInput,
   JobStatus,
@@ -15,6 +16,8 @@ import type {
   Project,
   ProjectDashboard,
   ProjectException,
+  ProjectFindingsPage,
+  ProjectFindingsQuery,
   ProjectInput,
   ProjectRole,
   ReportFormat,
@@ -344,6 +347,18 @@ export class ApiClient {
   }
   sbom(id: string | number): Promise<Download> {
     return this.download(`/scans/${seg(id)}/sbom`, undefined, `scan-${id}-sbom.cdx.json`);
+  }
+
+  // Finding history
+  async projectFindings(key: string, query: ProjectFindingsQuery = {}, page: PageRequest = {}): Promise<ProjectFindingsPage> {
+    const body = await this.request<unknown>("GET", `/projects/${seg(key)}/findings`, {
+      query: { page: 1, page_size: 50, ...page, status: query.status?.join(","), branch: query.branch, severity: query.severity },
+    });
+    const pending = Boolean(body && typeof body === "object" && "pending" in body && body.pending === true);
+    return { ...normalizePage<ProjectFindingsPage["items"][number]>(body), pending };
+  }
+  findingHistory(key: string, fingerprint: string): Promise<FindingHistory> {
+    return this.request("GET", `/projects/${seg(key)}/findings/${seg(fingerprint)}`);
   }
 
   // Exceptions

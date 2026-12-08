@@ -146,6 +146,33 @@ export interface BuiltinScope {
   reasons: string[];
 }
 
+export const OWNERSHIP_STATES = ["matched", "shared", "unmatched", "no_path"] as const;
+export type OwnershipState = (typeof OWNERSHIP_STATES)[number];
+
+/** The service-map and CODEOWNERS sources a scan's ownership came from. */
+export interface ScanOwnership {
+  root_prefix: string;
+  service_map: { version: number; sha256: string; services: number } | null;
+  codeowners: {
+    status: "complete" | "not_found";
+    path: string | null;
+    sha256?: string | null;
+    rules?: number;
+    ignored_lines?: number;
+  } | null;
+  /** Distinct service names over the whole scan. */
+  services: string[];
+  /** Distinct owners over the whole scan. */
+  owners: string[];
+}
+
+export interface FindingOwnership {
+  service: OwnershipState;
+  services: string[];
+  owners: string[];
+  owner_source: "codeowners" | "service_map" | null;
+}
+
 export interface ScanDetail extends ScanSummary {
   imports: ReportImport[];
   parser_coverage?: Record<string, BuiltinScope>;
@@ -158,6 +185,11 @@ export interface ScanDetail extends ScanSummary {
   tool: { name: string; version: string };
   has_sbom: boolean;
   producers: string[];
+  /** History stream of this scan; null while the server has not processed it yet. */
+  stream_id: number | null;
+  scanned_at: string;
+  /** Null when no finding of the scan carries ownership. */
+  ownership: ScanOwnership | null;
 }
 
 export interface FindingException {
@@ -205,6 +237,7 @@ export interface Finding {
   suppressed: boolean;
   status?: "open" | "suppressed";
   exception?: FindingException | null;
+  ownership?: FindingOwnership;
 }
 
 export interface CompareResult {
@@ -226,6 +259,65 @@ export interface ProjectException {
   ticket: string | null;
   created_at: string;
   updated_at: string;
+}
+
+export const HISTORY_STATUSES = ["open", "unverified", "resolved"] as const;
+export type HistoryStatus = (typeof HISTORY_STATUSES)[number];
+
+export interface HistoryStream {
+  id: number;
+  target: string;
+  repository: string | null;
+  branch: string | null;
+  /** "" for the repository root, "path:<dir>" for server path jobs, null for legacy uploads. */
+  scan_root: string | null;
+}
+
+export interface HistoryPoint {
+  scan_id: number;
+  at: string;
+}
+
+export interface HistoryEvent extends HistoryPoint {
+  event: "detected" | "present" | "missing" | "resolved" | "reopened";
+}
+
+/** One fingerprint's lifecycle in one history stream. */
+export interface FindingHistoryEntry {
+  fingerprint: string;
+  stream: HistoryStream;
+  status: HistoryStatus;
+  identity: "stable" | "tracking";
+  first_seen: HistoryPoint;
+  last_seen: HistoryPoint;
+  absent_since: HistoryPoint | null;
+  resolved: HistoryPoint | null;
+  reopened: number;
+  events: HistoryEvent[];
+  events_truncated: boolean;
+  rule: string;
+  producer: string;
+  severity: Severity;
+  category: Category;
+  path: string | null;
+  review: ProjectException | null;
+}
+
+export interface ProjectFindingsPage extends Page<FindingHistoryEntry> {
+  /** True while scans of the project still wait for history processing. */
+  pending: boolean;
+}
+
+export interface FindingHistory {
+  fingerprint: string;
+  review: ProjectException | null;
+  streams: FindingHistoryEntry[];
+}
+
+export interface ProjectFindingsQuery {
+  status?: readonly HistoryStatus[];
+  branch?: string;
+  severity?: Severity | "";
 }
 
 export interface ExceptionInput {
@@ -390,6 +482,10 @@ export interface FindingFilters {
   producer: string;
   kind: "vulnerability" | "review" | "";
   new: "true" | "false" | "";
+  service: string;
+  /** An owner, or "none" for unowned findings. */
+  owner: string;
+  ownership: OwnershipState | "";
   q: string;
 }
 
@@ -400,5 +496,8 @@ export const EMPTY_FILTERS: FindingFilters = {
   producer: "",
   kind: "",
   new: "",
+  service: "",
+  owner: "",
+  ownership: "",
   q: "",
 };

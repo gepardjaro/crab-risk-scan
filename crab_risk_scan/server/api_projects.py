@@ -8,10 +8,11 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import delete, select
 
-from . import service
+from . import history, service
+from .api_scans import choices
 from .auth import (Paging, Principal, get_db, get_principal, load_project, project_role, require_admin,
                    require_session, visible_projects)
-from .db import Job, Membership, Project, ProjectException, Scan, Schedule, User, utcnow
+from .db import FindingHistory, HistoryStream, Job, Membership, Project, ProjectException, Scan, Schedule, User, utcnow
 from .service import ApiError, iso
 
 router = APIRouter()
@@ -258,7 +259,9 @@ def authorize_upload(db, principal, key):
     return project
 
 
-def store_upload(db, project, body, settings, base_url):
+def store_upload(db, project, body, settings, base_url, metadata=None):
+    """Store an upload; returns (summary, created). A retried upload id returns the stored scan."""
+    metadata = metadata or {}
     unknown = set(body) - {"report", "sbom", "source", "ci"}
     if unknown:
         raise ApiError(422, "unknown upload fields: " + ", ".join(sorted(unknown)))
@@ -273,20 +276,31 @@ def store_upload(db, project, body, settings, base_url):
     if source not in ("runner", "upload"):
         raise ApiError(422, "source must be runner or upload")
     ci = service.validate_ci(body.get("ci"))
-    scan = service.store_scan(db, project, report, sbom=sbom, source=source, ci=ci)
+    digest = service.report_digest(report)
+    scan = None
+    if metadata.get("upload_id") is not None:
+        scan = service.uploaded_scan(db, project, metadata["upload_id"], digest)
+    created = scan is None
+    if created:
+        scan = service.store_scan(db, project, report, sbom=sbom, source=source, ci=ci, report_sha256=digest,
+                                  **metadata)
     db.commit()
     item = service.scan_summary(db, scan, project.key)
     item["url"] = f"{base_url}scans/{scan.id}"
-    return item
+    return item, created
 
 
 @router.post("/projects/{key}/scans", status_code=201)
 async def upload_scan(key: str, request: Request, db=Depends(get_db), principal: Principal = Depends(get_principal)):
     settings = request.app.state.settings
     project = await run_in_threadpool(authorize_upload, db, principal, key)
+    metadata = service.upload_metadata(request.headers)
     async with request.app.state.body_slots:
         body = await read_json(request, body_limit(settings))
-        return await run_in_threadpool(store_upload, db, project, body, settings, str(request.base_url))
+        item, created = await run_in_threadpool(store_upload, db, project, body, settings, str(request.base_url),
+                                                metadata)
+        # A retried upload id answers 200 with the scan the first attempt stored.
+        return item if created else JSONResponse(item, status_code=200)
 
 
 @router.get("/projects/{key}/scans")
@@ -298,6 +312,52 @@ def list_scans(key: str, branch: str | None = Query(None, max_length=256), pagin
         stmt = stmt.where(Scan.branch == branch)
     scans, total = paging.apply(db, stmt)
     return {"items": service.summaries(db, scans, {project.id: project.key}), "total": total}
+
+
+# Finding history ------------------------------------------------------------------------------
+
+def history_rows(project, *where):
+    return select(FindingHistory, HistoryStream).join(HistoryStream, HistoryStream.id == FindingHistory.stream_id) \
+        .where(FindingHistory.project_id == project.id, *where) \
+        .order_by(FindingHistory.last_seen_at.desc(), FindingHistory.id.desc())
+
+
+@router.get("/projects/{key}/findings")
+def list_finding_history(key: str, status: str | None = Query(None, max_length=100),
+                         branch: str | None = Query(None, max_length=256),
+                         severity: str | None = Query(None, max_length=200), paging: Paging = Depends(),
+                         db=Depends(get_db), principal: Principal = Depends(get_principal)):
+    project = load_project(db, principal, key)
+    statuses = choices(status or "open", history.STATUSES, "status")
+    where = [FindingHistory.status.in_(statuses)]
+    if (levels := choices(severity, service.SEVERITIES, "severity")) is not None:
+        where.append(FindingHistory.severity.in_(levels))
+    if branch is not None:
+        where.append(HistoryStream.branch == branch)
+    pending = history.refresh(db, project.id)
+    rows, total = paging.apply(db, history_rows(project, *where), scalars=False)
+    reviews = service.project_exceptions(db, project.id, {row.fingerprint for row, _ in rows})
+    return {"items": [history.entry(row, stream, review_item(reviews.get(row.fingerprint))) for row, stream in rows],
+            "total": total, "pending": pending}
+
+
+@router.get("/projects/{key}/findings/{fingerprint}")
+def get_finding_history(key: str, fingerprint: str, db=Depends(get_db),
+                        principal: Principal = Depends(get_principal)):
+    project = load_project(db, principal, key)
+    if not service.FINGERPRINT.fullmatch(fingerprint):
+        raise ApiError(404, "finding not found")
+    history.refresh(db, project.id)
+    rows = db.execute(history_rows(project, FindingHistory.fingerprint == fingerprint)).all()
+    if not rows:
+        raise ApiError(404, "finding not found")
+    review = review_item(service.project_exceptions(db, project.id, [fingerprint]).get(fingerprint))
+    return {"fingerprint": fingerprint, "review": review,
+            "streams": [history.entry(row, stream, review) for row, stream in rows]}
+
+
+def review_item(row):
+    return None if row is None else service.exception_item(row)
 
 
 # Exceptions -----------------------------------------------------------------------------------

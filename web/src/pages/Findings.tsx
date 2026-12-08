@@ -1,6 +1,6 @@
 import { useEffect, useState, type FormEvent } from "react";
 import { Link, useParams, useSearchParams } from "react-router";
-import { CATEGORIES, EMPTY_FILTERS, SEVERITIES, type Finding, type FindingFilters } from "../api/types";
+import { CATEGORIES, EMPTY_FILTERS, OWNERSHIP_STATES, SEVERITIES, type Finding, type FindingFilters, type FindingOwnership, type ScanOwnership } from "../api/types";
 import { useAuth } from "../auth/AuthContext";
 import { FindingDetail } from "../components/FindingDetail";
 import { Drawer, Empty, ErrorMessage, Loading, Notice, Pagination, SeverityBadge, StatusBadge } from "../components/ui";
@@ -13,13 +13,28 @@ const PAGE_SIZE = 50;
 export interface FindingFiltersFormProps {
   filters: FindingFilters;
   producers: string[];
+  /** Service and owner facets of the scan; the ownership selects show only with facets or an active ownership filter. */
+  ownership?: Pick<ScanOwnership, "services" | "owners"> | null;
   onChange: (filters: FindingFilters) => void;
 }
 
+const OWNERSHIP_LABELS: Record<FindingOwnership["service"], string> = {
+  matched: "One service",
+  shared: "Shared",
+  unmatched: "No service",
+  no_path: "No path",
+};
+
+/** Facet values plus the current filter value, so a value from the URL stays selectable. */
+function facetOptions(values: readonly string[] | undefined, current: string): string[] {
+  return [...new Set([...(values ?? []), ...(current ? [current] : [])])];
+}
+
 /** Filter controls; selects apply immediately, the text search applies on submit. */
-export function FindingFiltersForm({ filters, producers, onChange }: FindingFiltersFormProps) {
+export function FindingFiltersForm({ filters, producers, ownership, onChange }: FindingFiltersFormProps) {
   const [text, setText] = useState(filters.q);
   useEffect(() => setText(filters.q), [filters.q]);
+  const showOwnership = Boolean(ownership) || Boolean(filters.service || filters.owner || filters.ownership);
   const set = <K extends keyof FindingFilters>(key: K, value: FindingFilters[K]) => onChange({ ...filters, [key]: value });
   const submit = (event: FormEvent) => {
     event.preventDefault();
@@ -61,7 +76,7 @@ export function FindingFiltersForm({ filters, producers, onChange }: FindingFilt
         <span>Producer</span>
         <select value={filters.producer} onChange={(e) => set("producer", e.target.value)}>
           <option value="">Any</option>
-          {[...new Set([...producers, ...(filters.producer ? [filters.producer] : [])])].map((producer) => (
+          {facetOptions(producers, filters.producer).map((producer) => (
             <option key={producer} value={producer}>
               {producer}
             </option>
@@ -84,6 +99,46 @@ export function FindingFiltersForm({ filters, producers, onChange }: FindingFilt
           <option value="false">Existing only</option>
         </select>
       </label>
+      {showOwnership ? (
+        <>
+          <label className="field">
+            <span>Service</span>
+            <select value={filters.service} onChange={(e) => set("service", e.target.value)}>
+              <option value="">Any</option>
+              {facetOptions(ownership?.services, filters.service).map((service) => (
+                <option key={service} value={service}>
+                  {service}
+                </option>
+              ))}
+            </select>
+          </label>
+          <label className="field">
+            <span>Owner</span>
+            <select value={filters.owner} onChange={(e) => set("owner", e.target.value)}>
+              <option value="">Any</option>
+              <option value="none">Unowned</option>
+              {facetOptions(ownership?.owners, filters.owner)
+                .filter((owner) => owner !== "none")
+                .map((owner) => (
+                  <option key={owner} value={owner}>
+                    {owner}
+                  </option>
+                ))}
+            </select>
+          </label>
+          <label className="field">
+            <span>Ownership</span>
+            <select value={filters.ownership} onChange={(e) => set("ownership", OWNERSHIP_STATES.find((s) => s === e.target.value) ?? "")}>
+              <option value="">Any</option>
+              {OWNERSHIP_STATES.map((state) => (
+                <option key={state} value={state}>
+                  {OWNERSHIP_LABELS[state]}
+                </option>
+              ))}
+            </select>
+          </label>
+        </>
+      ) : null}
       <label className="field grow">
         <span>Text</span>
         <input type="search" placeholder="Rule, path or package" maxLength={200} value={text} onChange={(e) => setText(e.target.value)} />
@@ -102,7 +157,14 @@ export function FindingFiltersForm({ filters, producers, onChange }: FindingFilt
   );
 }
 
-export function FindingsTable({ findings, onSelect }: { findings: Finding[]; onSelect: (finding: Finding) => void }) {
+/** The services of a finding as table text: names for matched and shared findings, a short state otherwise. */
+export function serviceLabel(ownership: FindingOwnership | undefined): string {
+  if (!ownership) return "—";
+  if (ownership.services.length) return ownership.services.join(", ");
+  return ownership.service === "no_path" ? "no path" : "unmatched";
+}
+
+export function FindingsTable({ findings, onSelect, showService = false }: { findings: Finding[]; onSelect: (finding: Finding) => void; showService?: boolean }) {
   if (findings.length === 0) return <Empty>No findings match.</Empty>;
   return (
     <table className="table">
@@ -111,6 +173,7 @@ export function FindingsTable({ findings, onSelect }: { findings: Finding[]; onS
           <th scope="col">Severity</th>
           <th scope="col">Rule</th>
           <th scope="col">Location</th>
+          {showService ? <th scope="col">Service</th> : null}
           <th scope="col">Category</th>
           <th scope="col">Producer</th>
           <th scope="col">Status</th>
@@ -130,6 +193,7 @@ export function FindingsTable({ findings, onSelect }: { findings: Finding[]; onS
               {finding.kind === "review" ? <span className="badge">review</span> : null}
             </td>
             <td className="mono">{findingLocation(finding)}</td>
+            {showService ? <td className={finding.ownership?.services.length ? undefined : "muted"}>{serviceLabel(finding.ownership)}</td> : null}
             <td>{finding.category}</td>
             <td>{finding.producer}</td>
             <td>
@@ -157,6 +221,7 @@ export default function Findings() {
   const project = scan.data?.project ?? "";
   const maintain = project ? canMaintain(project) : false;
   const producers = scan.data?.producers ?? [];
+  const ownership = scan.data?.ownership ?? null;
 
   function afterTriage(message: string) {
     setSelected(null);
@@ -177,7 +242,7 @@ export default function Findings() {
         </p>
         <h1>Findings</h1>
       </div>
-      <FindingFiltersForm filters={filters} producers={producers} onChange={(next) => setParams(filtersToParams(next, 1))} />
+      <FindingFiltersForm filters={filters} producers={producers} ownership={ownership} onChange={(next) => setParams(filtersToParams(next, 1))} />
       {notice ? <Notice>{notice}</Notice> : null}
       <ErrorMessage error={list.error} />
       {list.loading && !list.data ? <Loading /> : null}
@@ -186,7 +251,7 @@ export default function Findings() {
           <p className="muted" aria-live="polite">
             {list.data.total} findings
           </p>
-          <FindingsTable findings={list.data.items} onSelect={setSelected} />
+          <FindingsTable findings={list.data.items} onSelect={setSelected} showService={ownership !== null} />
           <Pagination page={page} pageSize={PAGE_SIZE} total={list.data.total} onPage={(next) => setParams(filtersToParams(filters, next))} />
         </>
       ) : null}
@@ -195,6 +260,8 @@ export default function Findings() {
           <FindingDetail
             finding={selected}
             canTriage={maintain}
+            project={project}
+            streamId={scan.data?.stream_id ?? null}
             onTriage={async (payload) => {
               await api.putException(project, selected.fingerprint, payload);
               afterTriage("Exception saved. Findings were refreshed.");

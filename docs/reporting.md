@@ -114,6 +114,77 @@ The region is line 1. A `logicalLocations` entry names the package and its purl,
 | GitLab SARIF ingestion (Ultimate) | Ingests the finding with the synthetic path. The package segment keeps identities distinct, because GitLab builds finding identity from file, start line and end line. |
 | GitLab Code Quality | Excludes them; Code Quality needs a file in the merge request |
 
+## Ownership
+
+`scan` and `ci` can name the service and the owners of every finding. Ownership is opt-in: without `--service-map` or `--codeowners`, reports are unchanged. It is reporting metadata only. It never changes fingerprints, exceptions, policy gates or server authorization: a user named in CODEOWNERS gains no access to a project.
+
+| Flag | Effect |
+|---|---|
+| `--service-map FILE` | A service map v1 JSON file ([schema](../crab_risk_scan/schemas/service-map-v1.schema.json)). An invalid file adds the error `invalid_service_map` and the scan exits 2. |
+| `--codeowners FILE\|auto` | A CODEOWNERS file. `auto` uses the first of `.github/CODEOWNERS`, `CODEOWNERS`, `docs/CODEOWNERS` and `.gitlab/CODEOWNERS` under the ownership root; none found is recorded as `not_found` and is not an error. An unreadable, oversized or linked file adds `invalid_codeowners` and the scan exits 2. |
+| `--ownership-root DIR` | The checkout root that map and CODEOWNERS paths are relative to. It must contain the scanned directory. Default: the scanned directory for `scan`; for `ci`, the CI workspace when it contains the scanned directory. |
+
+A finding's path is matched as the scanned directory's path below the ownership root (`root_prefix`) plus the finding `path`. In a monorepo job that scans `services/payments`, the finding `src/app.py` is matched as `services/payments/src/app.py`. The stored `path` stays relative to the scanned directory.
+
+### Service map
+
+```json
+{"version": 1, "services": [
+  {"name": "payments", "paths": ["services/payments/"], "owners": ["@example/payments"]},
+  {"name": "payments-api", "paths": ["services/payments/api/", "openapi/payments.yaml"], "owners": ["api@example.com"]}
+]}
+```
+
+| Field | Rule |
+|---|---|
+| `name` | Lowercase letters, digits, `.`, `_` and `-`, at most 64 characters, starting with a letter or digit. Unique. |
+| `paths` | 1 to 200 paths relative to the ownership root, POSIX style. A path ending in `/` covers that directory tree; any other path names one file. No leading `/`, `.` or `..` segments, `\`, `:`, glob characters or control characters. |
+| `owners` | Optional, at most 50: `@user`, `@org/team` or an email address |
+| Limits | 1 MiB file, 1,000 services |
+
+The longest matching path wins, so nested services work: above, `services/payments/api/handler.py` belongs to `payments-api` only. Several services with the same longest path make the finding `shared` with all their names. No match is `unmatched`.
+
+### CODEOWNERS
+
+CRAB reads GitHub CODEOWNERS syntax. Each line is a pattern followed by owners. `#` at the start of a token begins a comment, and `\#` is a literal `#`. Patterns are gitignore style:
+
+| Pattern | Matches |
+|---|---|
+| `*.js` | A pattern without `/` (other than a trailing one) matches at any depth |
+| `/docs/` | A leading `/` anchors the pattern at the ownership root; a pattern with an inner `/` is anchored too |
+| `apps/` | A trailing `/` matches everything below a directory of that name |
+| `/apps/github` | A matching directory covers its whole tree |
+| `docs/*` | Files directly in `docs`, not in its subdirectories |
+| `**/logs`, `logs/**`, `a/**/b` | `**` matches any number of directories |
+| `?` | One character other than `/` |
+
+The last matching line wins. A line without owners marks its files as unowned. Lines with `!` or `[` (negation, character classes and GitLab section headers), an owner that is not `@user`, `@org/team` or an email address, or a pattern over 1,024 characters are ignored and counted in `ignored_lines`. A file over 3 MiB or with more than 10,000 rules is rejected. With `auto`, the file and every directory on the way to it must be inside the ownership root without symbolic links, junctions or other reparse points. Matching works segment by segment without backtracking regular expressions.
+
+### Precedence
+
+| Situation | `owners` | `owner_source` |
+|---|---|---|
+| A CODEOWNERS rule matches | The rule's owners, possibly none | `codeowners` |
+| No rule matches, the finding is in one or more services | The union of the services' owners | `service_map` |
+| Neither | none | `null` |
+
+A finding without a path, or with an `image_digest` (image findings describe the image, not a checkout file), is `no_path` with no services and no owners.
+
+### Report fields
+
+Each finding gets `ownership`: `service` (`matched`, `shared`, `unmatched` or `no_path`), `services`, `owners` and `owner_source`. The report gets an `ownership` block:
+
+| Field | Content |
+|---|---|
+| `root_prefix` | The scanned directory below the ownership root, `""` or ending in `/` |
+| `service_map` | `version`, `sha256` of the file and the number of `services`, or `null` |
+| `codeowners` | `status` (`complete` or `not_found`), `path` below the root for `auto` (`null` for an explicit file), `sha256`, `rules` and `ignored_lines`, or `null` |
+| `services` | Every service with its `owners` and open `findings`, busiest first |
+| `owners` | Every owner with open `findings`, busiest first |
+| `counts` | Open findings that are `matched`, `shared`, `unmatched`, `no_path` and `unowned` (no owners) |
+
+Counts cover unsuppressed findings only. `gate` and `report` keep the per-finding values of a saved report and recompute the counts after exceptions change. The Markdown report and the GitHub job summary add an Ownership section; the CI console summary adds `Ownership:` and `Owners:` lines with the ten busiest services and owners.
+
 ## Security notes
 
 | Format | Protection |

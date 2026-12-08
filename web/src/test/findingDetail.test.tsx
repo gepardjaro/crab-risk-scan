@@ -1,0 +1,102 @@
+import { screen, within } from "@testing-library/react";
+import { describe, expect, it } from "vitest";
+import type { Finding, FindingHistory, FindingHistoryEntry } from "../api/types";
+import { FindingDetail } from "../components/FindingDetail";
+import { MEMBER, fakeClient, jsonResponse, renderRoute } from "./helpers";
+
+const FP = "f".repeat(64);
+
+const finding: Finding = {
+  fingerprint: FP,
+  producer: "semgrep",
+  producer_version: null,
+  rule_pack: null,
+  module: "sast",
+  category: "sast",
+  kind: "vulnerability",
+  rule: "python.sql-injection",
+  severity: "high",
+  original_severity: "high",
+  message: "Query built from input",
+  path: "services/pay/db.py",
+  line: 12,
+  suppressed: false,
+  ownership: { service: "shared", services: ["billing", "payments"], owners: ["@org/pay", "ops@example.com"], owner_source: "codeowners" },
+};
+
+function entry(streamId: number, branch: string, overrides: Partial<FindingHistoryEntry> = {}): FindingHistoryEntry {
+  return {
+    fingerprint: FP,
+    stream: { id: streamId, target: "repo", repository: null, branch, scan_root: "" },
+    status: "open",
+    identity: "stable",
+    first_seen: { scan_id: 10, at: "2026-11-01T10:00:00Z" },
+    last_seen: { scan_id: 14, at: "2026-11-04T10:00:00Z" },
+    absent_since: null,
+    resolved: null,
+    reopened: 0,
+    events: [{ event: "detected", scan_id: 10, at: "2026-11-01T10:00:00Z" }],
+    events_truncated: false,
+    rule: finding.rule,
+    producer: finding.producer,
+    severity: "high",
+    category: "sast",
+    path: finding.path,
+    review: null,
+    ...overrides,
+  };
+}
+
+function renderDetail(handler: Parameters<typeof fakeClient>[0], streamId: number | null = 2) {
+  const { client, fetchSpy } = fakeClient(handler);
+  renderRoute(<FindingDetail finding={finding} canTriage={false} project="demo" streamId={streamId} />, { path: "/", url: "/", client, user: MEMBER });
+  return fetchSpy;
+}
+
+describe("finding detail ownership and history", () => {
+  it("shows the shared services and owners with their source", async () => {
+    renderDetail(() => jsonResponse({ detail: "Finding not found" }, 404));
+    const service = screen.getByText("Service").closest("div");
+    expect(service).toHaveTextContent("billing, payments (shared)");
+    const owners = screen.getByText("Owners").closest("div");
+    expect(owners).toHaveTextContent("@org/pay, ops@example.com (from CODEOWNERS)");
+    expect(await screen.findByText("No history yet.")).toBeInTheDocument();
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+  });
+
+  it("lists every stream with the current scan's stream first and links events to scans", async () => {
+    const history: FindingHistory = {
+      fingerprint: FP,
+      review: null,
+      streams: [
+        entry(1, "release", { status: "resolved", resolved: { scan_id: 9, at: "2026-10-02T10:00:00Z" } }),
+        entry(2, "main", {
+          status: "unverified",
+          reopened: 1,
+          absent_since: { scan_id: 15, at: "2026-11-05T10:00:00Z" },
+          events: [
+            { event: "detected", scan_id: 10, at: "2026-11-01T10:00:00Z" },
+            { event: "resolved", scan_id: 12, at: "2026-11-02T10:00:00Z" },
+            { event: "reopened", scan_id: 14, at: "2026-11-04T10:00:00Z" },
+            { event: "missing", scan_id: 15, at: "2026-11-05T10:00:00Z" },
+          ],
+          events_truncated: true,
+        }),
+      ],
+    };
+    const fetchSpy = renderDetail((url) => (url.pathname === `/api/v1/projects/demo/findings/${FP}` ? jsonResponse(history) : jsonResponse({}, 404)));
+    const section = await screen.findByRole("region", { name: "History" });
+    const streams = within(section).getAllByRole("region");
+    expect(streams.map((stream) => stream.getAttribute("aria-label"))).toEqual(["branch main · repo", "branch release · repo"]);
+    const current = streams[0]!;
+    expect(within(current).getByText("this scan")).toBeInTheDocument();
+    expect(within(current).getByText("Absent since").closest("div")).toHaveTextContent("Scan #15");
+    expect(within(current).getByText("Reopened").closest("div")).toHaveTextContent("1 time");
+    const events = within(within(current).getByRole("list", { name: "Events" })).getAllByRole("listitem");
+    expect(events.map((item) => item.textContent?.split(" ")[0])).toEqual(["detected", "resolved", "reopened", "missing"]);
+    expect(within(events[3]!).getByRole("link", { name: "Scan #15" })).toHaveAttribute("href", "/scans/15");
+    expect(within(current).getByText("Older events are not kept.")).toBeInTheDocument();
+    expect(within(streams[1]!).getByText("Resolved").closest("div")).toHaveTextContent("Scan #9");
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+  });
+});

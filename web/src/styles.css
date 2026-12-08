@@ -624,7 +624,8 @@ ul.plain {
 .badge-succeeded,
 .badge-open,
 .badge-active,
-.badge-enabled {
+.badge-enabled,
+.badge-resolved {
   background: var(--ok-bg);
   color: var(--ok-text);
 }
@@ -643,7 +644,10 @@ ul.plain {
 .badge-incomplete,
 .badge-partial,
 .badge-skipped,
-.badge-queued {
+.badge-queued,
+.badge-unverified,
+.badge-missing,
+.badge-reopened {
   background: var(--warn-bg);
   color: var(--warn-text);
 }
@@ -697,6 +701,24 @@ ul.plain {
 
 .expired {
   color: var(--fail-text);
+}
+
+.history-stream + .history-stream {
+  border-top: 1px solid var(--border);
+  padding-top: 0.75rem;
+}
+
+.history-stream h4 {
+  margin: 0 0 0.5rem;
+  overflow-wrap: anywhere;
+}
+
+.history-stream h4 .badge {
+  margin-left: 0.4rem;
+}
+
+.history-events li {
+  margin: 0.2rem 0;
 }
 
 /* Charts */

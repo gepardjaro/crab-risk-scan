@@ -1,4 +1,4 @@
-import { CATEGORIES, EMPTY_FILTERS, SEVERITIES, type FindingFilters } from "../api/types";
+import { CATEGORIES, EMPTY_FILTERS, OWNERSHIP_STATES, SEVERITIES, type FindingFilters } from "../api/types";
 
 const KINDS = ["vulnerability", "review"] as const;
 const STATUSES = ["open", "suppressed"] as const;
@@ -17,6 +17,9 @@ export function filtersFromParams(params: URLSearchParams): FindingFilters {
     producer: (params.get("producer") ?? "").slice(0, 64),
     kind: pick(params.get("kind"), KINDS),
     new: pick(params.get("new"), BOOLS),
+    service: (params.get("service") ?? "").slice(0, 64),
+    owner: (params.get("owner") ?? "").slice(0, 256),
+    ownership: pick(params.get("ownership"), OWNERSHIP_STATES),
     q: (params.get("q") ?? "").slice(0, 200),
   };
 }

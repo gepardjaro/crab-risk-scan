@@ -14,6 +14,7 @@ import sys
 import urllib.error
 import urllib.parse
 import urllib.request
+import uuid
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
@@ -40,6 +41,9 @@ CI_COMMAND_PREFIX = re.compile(r"##(?=(?:vso)?\[)", re.ASCII | re.IGNORECASE)
 LINE_COMMAND = re.compile(r"^(\s*):(?=:)")
 ERROR_LIMIT = 20  # error lines in console summaries
 IDENTIFIER = re.compile(r"[\w@.+:/~^!-]{1,256}", re.ASCII)
+SUMMARY_TOP = 10  # services and owners named in the console summary
+UPLOAD_ID = re.compile(r"[A-Za-z0-9._-]{1,64}", re.ASCII)
+SCAN_ROOT = re.compile(r"[\x21-\x7e]+(?: [\x21-\x7e]+)*/|", re.ASCII)
 FIELD_LIMIT = 256  # characters per error field in console summaries
 
 
@@ -292,6 +296,31 @@ def severity_counts(report):
     return counts
 
 
+def ownership_lines(report):
+    """`Ownership:` and `Owners:` console lines, bounded to the busiest services and owners."""
+    block = report.get("ownership")
+    if not isinstance(block, dict):
+        return []
+    counts = block.get("counts") or {}
+    services = [row for row in block.get("services") or [] if row.get("findings")]
+    parts = []
+    for row in services[:SUMMARY_TOP]:
+        owners = row.get("owners") or []
+        named = ", ".join(plain(o) for o in owners[:5]) + (f", +{len(owners) - 5}" if len(owners) > 5 else "")
+        parts.append(f"{plain(row.get('name'))} {row.get('findings')}" + (f" ({named})" if owners else ""))
+    if len(services) > SUMMARY_TOP:
+        parts.append(f"{len(services) - SUMMARY_TOP} more services")
+    tail = ", ".join(f"{label} {counts.get(key, 0)}" for key, label in
+                     (("shared", "shared"), ("unmatched", "unmatched"), ("no_path", "no path")))
+    lines = [f"Ownership: {'; '.join(parts) if parts else 'no open findings in a service'}; {tail}"]
+    owners = block.get("owners") or []
+    named = [f"{plain(row.get('owner'))} {row.get('findings')}" for row in owners[:SUMMARY_TOP]]
+    if len(owners) > SUMMARY_TOP:
+        named.append(f"{len(owners) - SUMMARY_TOP} more owners")
+    lines.append(f"Owners: {', '.join(named) if named else 'none'}; unowned {counts.get('unowned', 0)}")
+    return lines
+
+
 def write_github_outputs(path, values):
     """Append outputs using the delimiter syntax, which is safe for any value."""
     with open(path, "a", encoding="utf-8", newline="\n") as stream:
@@ -320,6 +349,7 @@ def summary_lines(report, *, exit_code, output_dir=None, upload=None):
                  f"({policy.get('actionable', 0)} actionable, {policy.get('suppressed', 0)} suppressed)"
                  + (f"; violations: {violations}" if violations else ""))
     lines.append("Unsuppressed findings: " + ", ".join(f"{level} {counts[level]}" for level in LEVELS))
+    lines += ownership_lines(report)
     imports = report.get("imports", [])
     done = summary.complete_inputs(imports)
     incomplete = [f"{plain(item.get('producer'))} {plain(item.get('status'))}"
@@ -386,11 +416,12 @@ def _loopback(host):
 
 
 def upload(server, project, token, report, sbom=None, *, platform=None, timeout=UPLOAD_TIMEOUT,
-           policy=netpolicy.NO_POLICY):
+           policy=netpolicy.NO_POLICY, scanned_at=None, upload_id=None, scan_root=None):
     """POST the report (and SBOM) to a CRAB server. Returns a JSON-safe result; never raises.
 
     The network policy is checked before any connection. Text that came from the server never
-    carries the token back into logs or the run record."""
+    carries the token back into logs or the run record. Scan metadata travels in X-Crab-* headers, which
+    servers without stream support ignore; a scan root that is not printable ASCII is left out."""
     result = {"server": safe_url(server or ""), "project": project, "status": "failed",
               "http_status": None, "scan_id": None, "url": None, "reason": None}
     base = result["server"]
@@ -427,9 +458,15 @@ def upload(server, project, token, report, sbom=None, *, platform=None, timeout=
         result["reason"] = "network_policy"
         result["detail"] = plain(str(exc))[:200]
         return result
-    request = urllib.request.Request(endpoint, data=data, method="POST", headers={
-        "Authorization": f"Bearer {token}", "Content-Type": "application/json",
-        "Accept": "application/json", "User-Agent": f"crab-risk-scan/{__version__}"})
+    headers = {"Authorization": f"Bearer {token}", "Content-Type": "application/json",
+               "Accept": "application/json", "User-Agent": f"crab-risk-scan/{__version__}"}
+    if scanned_at is not None:
+        headers["X-Crab-Scanned-At"] = scanned_at
+    if upload_id is not None and UPLOAD_ID.fullmatch(upload_id):
+        headers["X-Crab-Upload-Id"] = upload_id
+    if scan_root is not None and len(scan_root) <= 1024 and SCAN_ROOT.fullmatch(scan_root):
+        headers["X-Crab-Scan-Root"] = scan_root
+    request = urllib.request.Request(endpoint, data=data, method="POST", headers=headers)
     try:
         with policy.open(request, "upload", timeout=timeout) as response:
             result["http_status"] = response.status
@@ -544,10 +581,13 @@ def finish(result, *, directory, output_dir, platform, extra_formats=(), extra_o
         print(f"error: writing artifacts failed: {plain(artifact_error)}", file=stderr)
         exit_code = 2
 
+    upload_id = str(uuid.uuid4())
+    prefix = path_prefix(directory, platform.workspace)
     upload_result = None
     if server:
         upload_result = upload(server, project, token, report, (result.sboms or {}).get("cyclonedx-json"),
-                               platform=platform, policy=network_policy)
+                               platform=platform, policy=network_policy, scanned_at=started_at,
+                               upload_id=upload_id, scan_root=prefix)
         if upload_result["status"] != "uploaded":
             message = f"upload to {upload_result['server'] or 'the CRAB server'} failed: {upload_result['reason']}"
             if upload_result.get("detail"):
@@ -564,6 +604,7 @@ def finish(result, *, directory, output_dir, platform, extra_formats=(), extra_o
         "tool": {"name": "crab-risk-scan", "version": __version__},
         "platform": {key: value for key, value in asdict(platform).items() if key != "workspace"},
         "started_at": started_at,
+        "upload_id": upload_id,
         "finished_at": _now(),
         "target": report.get("target"),
         "revision": report.get("revision"),
@@ -590,7 +631,6 @@ def finish(result, *, directory, output_dir, platform, extra_formats=(), extra_o
         print(f"error: writing {RUN_FILE} failed: {type(exc).__name__}", file=stderr)
         exit_code = 2
 
-    prefix = path_prefix(directory, platform.workspace)
     if platform.name == "github":
         _publish_github(report, output_dir, written, exit_code, upload_result, annotations, prefix,
                         environ, stdout, stderr, template=template, generated_at=generated_at)
@@ -750,6 +790,10 @@ def run_ci(args):
     args.revision = args.revision or platform.revision
     args.branch = args.branch or platform.branch
     args.repository = args.repository or platform.repository
+    if (args.ownership_root is None and (args.service_map or args.codeowners) and platform.workspace
+            and Path(args.directory).resolve().is_relative_to(Path(platform.workspace).resolve())):
+        # Monorepo jobs scan a subdirectory; CODEOWNERS and service paths are relative to the checkout.
+        args.ownership_root = Path(platform.workspace)
     try:
         options = pipeline.options_from_args(args)
     except ValueError as exc:

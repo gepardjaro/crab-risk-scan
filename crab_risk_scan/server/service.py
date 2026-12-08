@@ -3,6 +3,7 @@
 Functions raise ApiError for client mistakes; the application maps it to `{"detail": ...}`.
 """
 import copy
+import hashlib
 import ipaddress
 import json
 import os
@@ -16,6 +17,7 @@ from urllib.parse import urlsplit
 from sqlalchemy import and_, delete, func, not_, or_, select, update
 
 from ..evidence import CREDENTIAL_RULES, exception_eligible
+from ..ownership import summarize as summarize_ownership
 from .cron import CronExpression
 from .db import Finding, Job, LoginFailure, Project, ProjectException, Scan, Schedule, Worker, utcnow
 from .safety import blocked_address, contained, host_allowed, resolve_contained, unc_or_device, within
@@ -37,6 +39,10 @@ ERROR_LIMIT = 2000
 CHUNK = 500
 MAX_SCHEDULES = 50
 MAX_QUEUED_JOBS = 100
+SCAN_ROOT_LIMIT = 1024
+SCANNED_AT = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z")
+UPLOAD_ID = re.compile(r"[A-Za-z0-9._-]{1,64}")
+OWNERSHIP_STATES = ("matched", "shared", "unmatched", "no_path")
 SCHEMA_PATH = Path(__file__).resolve().parent.parent / "schemas" / "report-v3.schema.json"
 
 
@@ -140,14 +146,83 @@ def scan_status(report):
     return "passed" if report["policy"]["passed"] else "failed"
 
 
-def store_scan(db, project, report, *, sbom=None, source="upload", ci=None, job_id=None):
+def lock_project(db, project_id):
+    """Row lock that serializes scan inserts and history writes of one project (lock order: job, project)."""
+    return db.scalar(select(Project).where(Project.id == project_id).with_for_update()
+                     .execution_options(populate_existing=True))
+
+
+def report_digest(report):
+    """SHA-256 of the canonical JSON form; identifies a retried upload of the same report."""
+    text = json.dumps(report, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def valid_scan_root(value):
+    """Relative POSIX prefix of the scanned directory: "" or segments ending in an optional "/"."""
+    if (not isinstance(value, str) or len(value) > SCAN_ROOT_LIMIT or value.startswith("/")
+            or any(ch in "\\:" or ord(ch) < 32 or ord(ch) == 127 for ch in value)):
+        return False
+    if value == "":
+        return True
+    parts = (value[:-1] if value.endswith("/") else value).split("/")
+    return all(part not in ("", ".", "..") for part in parts)
+
+
+def upload_metadata(headers, now=None):
+    """Validated X-Crab-Scanned-At, X-Crab-Upload-Id and X-Crab-Scan-Root upload headers."""
+    result = {}
+    scanned_at = headers.get("x-crab-scanned-at")
+    if scanned_at is not None:
+        try:
+            if not SCANNED_AT.fullmatch(scanned_at):
+                raise ValueError
+            moment = datetime.strptime(scanned_at, "%Y-%m-%dT%H:%M:%SZ")
+        except ValueError:
+            raise ApiError(422, "X-Crab-Scanned-At must be a UTC time as YYYY-MM-DDTHH:MM:SSZ") from None
+        result["scanned_at"] = min(moment, now or utcnow())
+    upload_id = headers.get("x-crab-upload-id")
+    if upload_id is not None:
+        if not UPLOAD_ID.fullmatch(upload_id):
+            raise ApiError(422, "X-Crab-Upload-Id must be 1 to 64 letters, digits, '.', '_' or '-'")
+        result["upload_id"] = upload_id
+    scan_root = headers.get("x-crab-scan-root")
+    if scan_root is not None:
+        if not valid_scan_root(scan_root):
+            raise ApiError(422, "X-Crab-Scan-Root must be a relative POSIX path without '..'")
+        result["scan_root"] = scan_root
+    return result
+
+
+def uploaded_scan(db, project, upload_id, digest):
+    """The scan an earlier attempt of this upload stored, or None. A reused id with another report is a conflict."""
+    lock_project(db, project.id)
+    scan = db.scalar(select(Scan).where(Scan.project_id == project.id, Scan.upload_id == upload_id))
+    if scan is not None and scan.report_sha256 != digest:
+        raise ApiError(409, "X-Crab-Upload-Id was already used for a different report")
+    return scan
+
+
+def job_scan_root(source):
+    """History scan root of a job: git checkouts are scanned whole, path jobs per source directory."""
+    return "" if source["type"] == "git" else "path:" + source["path"]
+
+
+def store_scan(db, project, report, *, sbom=None, source="upload", ci=None, job_id=None, scanned_at=None,
+               upload_id=None, scan_root=None, report_sha256=None):
+    from .history import coverage_subset, finding_columns, ingest
+    lock_project(db, project.id)
     comparison = report.get("comparison")
+    now = utcnow()
     scan = Scan(project_id=project.id, revision=report.get("revision"), branch=report.get("branch"),
-                source=source, status=scan_status(report), created_at=utcnow(), target=report["target"],
+                source=source, status=scan_status(report), created_at=now, target=report["target"],
                 tool_version=report["tool"]["version"], policy_passed=bool(report["policy"]["passed"]),
                 violations=report["policy"]["violations"], finding_total=len(report["findings"]),
                 new_count=comparison["new"] if comparison else None, report_gz=pack(report),
-                sbom_gz=pack(sbom) if sbom is not None else None, ci=ci, job_id=job_id)
+                sbom_gz=pack(sbom) if sbom is not None else None, ci=ci, job_id=job_id,
+                scanned_at=min(scanned_at, now) if scanned_at else now, upload_id=upload_id,
+                report_sha256=report_sha256 or report_digest(report), scan_root=scan_root,
+                repository=report.get("repository"), coverage=coverage_subset(report))
     db.add(scan)
     db.flush()
     rows = []
@@ -163,9 +238,11 @@ def store_scan(db, project, report, *, sbom=None, source="upload", ci=None, job_
             "is_new": finding.get("new"), "embedded_suppressed": bool(finding.get("suppressed")),
             "embedded_expires": exception.get("expires"), "credential_match": finding.get("credential_identity") == "hmac-sha256-v1",
             "data": json.dumps(finding, separators=(",", ":"), ensure_ascii=False),
+            **finding_columns(finding),
         })
     for batch in chunks(rows):
         db.execute(Finding.__table__.insert(), batch)
+    ingest(db, scan)
     return scan
 
 
@@ -251,8 +328,25 @@ def scan_detail(db, scan, key):
                    "comparison": report.get("comparison"), "target": report["target"],
                    "repository": report.get("repository"), "tool": report["tool"], "ci": scan.ci,
                    "job_id": scan.job_id, "has_sbom": scan.sbom_gz is not None,
-                   "producers": sorted(producers)})
+                   "producers": sorted(producers), "stream_id": scan.stream_id,
+                   "scanned_at": iso(scan.scanned_at or scan.created_at),
+                   "ownership": ownership_facets(db, scan, report)})
     return detail
+
+
+def ownership_facets(db, scan, report):
+    """Ownership sources and the distinct services and owners over the whole scan; None without ownership."""
+    if db.scalar(select(Finding.id).where(Finding.scan_id == scan.id, Finding.ownership.is_not(None)).limit(1)) is None:
+        return None
+    facets = {}
+    for name, column in (("services", Finding.services), ("owners", Finding.owners)):
+        values = set()
+        for wrapped in db.scalars(select(column).where(Finding.scan_id == scan.id, column.is_not(None)).distinct()):
+            values.update(part for part in wrapped.split("\n") if part)
+        facets[name] = sorted(values)
+    block = report.get("ownership") or {}
+    return {"root_prefix": block.get("root_prefix"), "service_map": block.get("service_map"),
+            "codeowners": block.get("codeowners"), **facets}
 
 
 def latest_scans(db, project_ids):
@@ -350,6 +444,8 @@ def apply_exceptions(report, rows, day=None):
     report = copy.deepcopy(report)
     report["findings"] = [overlay_finding(finding, rows.get(finding["fingerprint"]), day)
                           for finding in report["findings"]]
+    if "ownership" in report:
+        summarize_ownership(report)
     return report
 
 
