@@ -137,7 +137,8 @@ export interface Comparison {
   unverified?: FixedFinding[];
 }
 
-/** A built-in scope from the report's `container_coverage` or `parser_coverage`. */
+/** A built-in scope: a parser family (sql, mojo, jinja) from `parser_coverage`, or a container scope
+ * (dockerfile, compose, image-config) from `container_coverage`. */
 export interface BuiltinScope {
   status: string;
   targets: number;
@@ -147,8 +148,8 @@ export interface BuiltinScope {
 
 export interface ScanDetail extends ScanSummary {
   imports: ReportImport[];
-  container_coverage?: Record<string, BuiltinScope>;
   parser_coverage?: Record<string, BuiltinScope>;
+  container_coverage?: Record<string, BuiltinScope>;
   errors: ReportError[];
   policy: PolicyResult & { passed: boolean; violations: PolicyViolation[] };
   comparison: Comparison | null;

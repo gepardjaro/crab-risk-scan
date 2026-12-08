@@ -331,18 +331,17 @@ def complete_inputs(imports):
     return sum(entry["status"] in ("complete", "imported") and not coverage_gap(entry) for entry in imports)
 
 
-# Skip reasons that mean "nothing to evaluate", not "applicable input left unread".
-NOTHING_TO_EVALUATE = {"not_applicable", "no_image_archive"}
-
-
 def builtin_gap(scope):
-    """A built-in scope that had applicable input but did not evaluate all of it."""
-    return scope["status"] == "partial" or (scope["status"] == "skipped"
-                                            and not set(scope["reasons"]) <= NOTHING_TO_EVALUATE)
+    """A built-in scope that had applicable files but did not evaluate all of them."""
+    return scope["status"] == "partial" or (scope["status"] == "skipped" and scope["reasons"] != ["not_applicable"])
 
 
 def builtin_gaps(report):
-    scopes = [*report.get("container_coverage", {}).items(), *report.get("parser_coverage", {}).items()]
+    scopes = list(report.get("parser_coverage", {}).items())
+    # Compose without PyYAML is skipped like a parser family; other container scopes report errors instead.
+    compose = report.get("container_coverage", {}).get("compose")
+    if compose and "parser_not_installed" in compose["reasons"]:
+        scopes.append(("compose", compose))
     return [(name, scope) for name, scope in scopes if builtin_gap(scope)]
 
 
@@ -389,7 +388,7 @@ def recommendations(report):
         actions.append({"topic": "license", "count": found["license"], "text": SIGNAL_RECOMMENDATIONS["license"]})
     if report.get("errors"):
         actions.append({"topic": "errors", "count": len(report["errors"]), "text": SIGNAL_RECOMMENDATIONS["errors"]})
-    gaps = sum(1 for entry in report["imports"] if coverage_gap(entry))
+    gaps = sum(1 for entry in report["imports"] if coverage_gap(entry)) + len(builtin_gaps(report))
     if gaps:
         actions.append({"topic": "coverage", "count": gaps, "text": SIGNAL_RECOMMENDATIONS["coverage"]})
     if policy["expired_exceptions"]:

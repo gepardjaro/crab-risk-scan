@@ -1,5 +1,7 @@
 # CRAB architecture
 
+Copyright 2026 Jarno Hurme. This architecture description and its diagrams are licensed under [CC BY 4.0](LICENSE.md), except where otherwise noted.
+
 CRAB processes one local repository snapshot per scan. The same core serves three interfaces: the `scan` command, the `ci` runner and the self-hosted server with its workers. The core uses only the Python standard library. It never depends on the WebUI, an external API or a database.
 
 ```mermaid
@@ -38,7 +40,7 @@ Workers run the `scan` command in a subprocess, so every mode produces the same 
 
 ## Discovery and execution
 
-Built-in checks read regular UTF-8 files of up to 1 MiB and skip symlinks and common generated directories. Without its optional parser (SQL, Mojo, Jinja, Compose) a file family is not read and is recorded as `skipped` with `parser_not_installed` or `grammar_not_configured`, in `parser_coverage` or, for Compose, `container_coverage`; that is an error (exit 2) only with `--engines all`. Unparseable files, and installed parsers that fail, count as coverage errors.
+Built-in checks read regular UTF-8 files of up to 1 MiB and skip symlinks and common generated directories. Without its optional parser (SQL, Mojo, Jinja, Compose) a file family is not read and is recorded as `skipped` with `parser_not_installed` or `grammar_not_configured`, in `parser_coverage` or, for Compose, `container_coverage`; that is an error (exit 2) only with `--engines all` or, for Compose, a requested `--compose-hardening` or custom `--compose-admin-ports` check. Unparseable files, and installed parsers that fail, count as coverage errors.
 
 `--engines auto` runs each installed engine whose file types are present and records the others as skipped. `--engines all` treats a missing engine as a failure. Engines are found through `--engine-path`, then `CRAB_ENGINE_DIR`, then absolute `PATH` entries. An executable inside the scanned directory is always rejected. Each engine runs with a restricted environment, a private working directory and home, closed standard input, a timeout and, on POSIX, resource limits. Engines write their reports to a private directory outside the target. Offline flags are the default. `crab-risk-scan db update` is the only command that fetches vulnerability databases. Containers add network isolation.
 

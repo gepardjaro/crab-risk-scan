@@ -70,7 +70,7 @@ def licenses_of(item):
     return found
 
 
-def link_inventory(doc, findings):
+def link_inventory(doc, findings, *, image_digest=None):
     """Summarize a CycloneDX document: components, licenses and direct dependencies."""
     if doc["bomFormat"] != "CycloneDX" or not isinstance(doc["specVersion"], str) or len(doc["specVersion"]) > 32:
         raise ValueError("expected CycloneDX")
@@ -106,6 +106,8 @@ def link_inventory(doc, findings):
             raise ValueError("component limit")
         pending.extend(reversed(array(item.get("components", []))))
     inventory = {"format": "cyclonedx", "spec_version": doc["specVersion"], "components": components}
+    if image_digest:
+        inventory["image_digest"] = image_digest
     relink(inventory, findings)
     return inventory
 
@@ -123,7 +125,7 @@ def relink(inventory, findings):
             continue
         if hit.get("risk_type") == "license":
             linked = hit.get("inventory_components", [])
-        elif hit.get("image_digest"):
+        elif hit.get("image_digest") != inventory.get("image_digest"):
             linked = []
         else:
             pkg = hit["package"]

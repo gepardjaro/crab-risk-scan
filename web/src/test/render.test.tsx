@@ -58,8 +58,8 @@ describe("role-gated controls", () => {
 });
 
 describe("scan coverage", () => {
-  const scan = (parser_coverage?: ScanDetail["parser_coverage"], container_coverage?: ScanDetail["container_coverage"]) =>
-    ({ imports: [], tool: { name: "crab-risk-scan", version: "9.9.9" }, parser_coverage, container_coverage }) as unknown as ScanDetail;
+  const scan = (parser_coverage?: ScanDetail["parser_coverage"]) =>
+    ({ imports: [], tool: { name: "crab-risk-scan", version: "9.9.9" }, parser_coverage }) as unknown as ScanDetail;
   const skipped = { status: "skipped", targets: 0, findings: 0, reasons: ["not_applicable"] };
 
   it("lists built-in parser families that skipped applicable files", () => {
@@ -69,12 +69,21 @@ describe("scan coverage", () => {
     expect(screen.queryByText("crab/mojo")).not.toBeInTheDocument();
   });
 
-  it("lists a Compose scope skipped for a missing parser but not an idle image scope", () => {
-    const image = { ...skipped, reasons: ["no_image_archive"] };
-    render(<Coverage scan={scan(undefined, { dockerfile: skipped, compose: { ...skipped, reasons: ["parser_not_installed"] }, "image-config": image })} />);
+  it("lists a Compose scope skipped for a missing parser beside the families", () => {
+    const view = {
+      ...scan({ sql: skipped, mojo: skipped, jinja: skipped }),
+      container_coverage: {
+        dockerfile: skipped,
+        compose: { ...skipped, reasons: ["parser_not_installed"] },
+        "image-config": { ...skipped, reasons: ["no_image_archive"] },
+      },
+    } as ScanDetail;
+    render(<Coverage scan={view} />);
     expect(screen.getByText("crab/compose")).toBeInTheDocument();
-    expect(screen.queryByText("crab/image-config")).not.toBeInTheDocument();
+    expect(screen.getByText("parser_not_installed")).toBeInTheDocument();
     expect(screen.queryByText("crab/dockerfile")).not.toBeInTheDocument();
+    expect(screen.queryByText("crab/image-config")).not.toBeInTheDocument();
+    expect(screen.queryByText("No engines or imports were recorded.")).not.toBeInTheDocument();
   });
 
   it("stays empty without inputs or applicable built-in families", () => {
