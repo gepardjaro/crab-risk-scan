@@ -10,7 +10,7 @@ List endpoints return `{"items": [...], "total": n}` and accept `page` (default 
 | 401 | Missing, invalid or expired credentials |
 | 403 | Authenticated, but the role or token scope is insufficient |
 | 404 | Not found, or not visible to the caller |
-| 409 | Conflict: duplicate name, last admin, job not held by this worker, job already finished |
+| 409 | Conflict: duplicate name, last admin, job not held by this worker, job already finished, upload ID reused for a different report |
 | 413 | Request body, report or SBOM larger than 32 MiB |
 | 422 | Validation failure |
 | 429 | Sign-in temporarily locked for the account or the client address; see `Retry-After` |
@@ -62,21 +62,46 @@ Project: `{id, key, name, repository_url, default_branch, scan_path, created_at,
 
 | Method and path | Body or query | Response | Permission |
 |---|---|---|---|
-| POST /projects/{key}/scans | `{report, sbom?, source?: "runner"\|"upload", ci?: {platform, run_url}}` | 201 ScanSummary plus `url` | maintainer or `scan:upload` token |
+| POST /projects/{key}/scans | `{report, sbom?, source?: "runner"\|"upload", ci?: {platform, run_url}}`; optional `X-Crab-Scanned-At`, `X-Crab-Upload-Id` and `X-Crab-Scan-Root` headers | 201 ScanSummary plus `url`; 200 for a retried upload ID | maintainer or `scan:upload` token |
 | GET /projects/{key}/scans | `branch?` | ScanSummary items, newest first | viewer |
 | GET /scans/{id} | | ScanDetail | viewer |
-| GET /scans/{id}/findings | `severity`, `category`, `status=open\|suppressed`, `producer`, `kind=vulnerability\|review`, `new=true\|false`, `q` | Finding items in report order | viewer |
+| GET /scans/{id}/findings | `severity`, `category`, `status=open\|suppressed`, `producer`, `kind=vulnerability\|review`, `new=true\|false`, `q`, `service`, `owner`, `ownership=matched\|shared\|unmatched\|no_path` | Finding items in report order | viewer |
 | GET /scans/{id}/compare?base={id} | | `{base, head, new: [Finding], fixed: [Finding], unverified: [Finding], unchanged: n}` | viewer |
 | GET /scans/{id}/report | `format=json\|sarif\|markdown\|html\|csv\|docx\|codequality\|vex`, `template=technical\|executive` | File download | viewer |
 | GET /scans/{id}/sbom | | Stored SBOM download, or 404 | viewer |
 
 The report must validate against schema 3. Reports and SBOMs are limited to 32 MiB each. The SBOM must be CycloneDX or SPDX JSON. `url` points to the scan page of the WebUI.
 
+The CI runner sends three optional upload headers. Servers before schema 3 ignore them, and the JSON body does not change.
+
+| Header | Value | Effect |
+|---|---|---|
+| `X-Crab-Scanned-At` | `YYYY-MM-DDTHH:MM:SSZ` | When the scan ran. History orders scans by this time; a time in the future counts as the time of receipt. Without it, the time of receipt. |
+| `X-Crab-Upload-Id` | 1 to 64 letters, digits, `.`, `_` or `-` | Unique per project. A retry with the same report returns the stored scan with status 200; a different report answers 409. |
+| `X-Crab-Scan-Root` | Percent-encoded UTF-8 (as by `urllib.parse.quote(root, safe="/")`); decoded, a relative POSIX path, `""` or ending in `/`, at most 1024 characters, without `..`, `\`, `:` or control characters. An invalid escape or non-UTF-8 bytes return 422 | The scanned directory within the checkout. Scans with different roots keep separate history. |
+
 ScanSummary: `{id, project, revision, branch, source, status: "passed"|"failed"|"incomplete", created_at, counts: {critical, high, medium, low, info, unknown}, categories: {sast, secrets, iac, sca, container}, total, suppressed, new, policy: {passed, violations}}`. `counts`, `categories` and `total` cover unsuppressed findings under the current exceptions. `suppressed` counts the rest. `new` is the comparison's new count, or null without a comparison. `source` is `upload`, `runner` or `job`. `status` is `incomplete` when the report has errors.
 
-ScanDetail adds `imports`, `errors`, `comparison`, `target`, `repository`, `tool`, `ci`, `job_id`, `has_sbom`, `producers` (the distinct producers of the scan's findings, for filters), `container_coverage` and `parser_coverage` (the report's built-in scopes, `{}` when absent) and the full `policy` result.
+ScanDetail adds `imports`, `errors`, `comparison`, `target`, `repository`, `tool`, `ci`, `job_id`, `has_sbom`, `producers` (the distinct producers of the scan's findings, for filters), `container_coverage` and `parser_coverage` (the report's built-in scopes, `{}` when absent), the full `policy` result, `stream_id` (the scan's history stream, null until history processed the scan), `scanned_at` and `ownership`. `ownership` is null when no finding of the scan has ownership data. Otherwise it is `{root_prefix, service_map, codeowners, services, owners}`: the report's ownership sources and the distinct lowercased service names and owners over the whole scan, for filters.
 
-`severity`, `category` and `producer` filters accept comma-separated lists. `q` matches rule, path, package name and purl, case-insensitively. Finding items are schema-3 findings with the current `suppressed` flag, `status` (`open` or `suppressed`) and `exception` (or null). Report downloads apply the current project exceptions to every finding. The stored policy result is unchanged.
+`severity`, `category`, `producer` and `ownership` filters accept comma-separated lists. `service` and `owner` match one whole entry of the finding's ownership, case-insensitively; `owner=none` selects findings with ownership data and no owner. `q` matches rule, path, package name and purl, case-insensitively. Finding items are schema-3 findings with the current `suppressed` flag, `status` (`open` or `suppressed`) and `exception` (or null). Report downloads apply the current project exceptions to every finding. The stored policy result is unchanged.
+
+## Finding history
+
+| Method and path | Query | Response | Permission |
+|---|---|---|---|
+| GET /projects/{key}/findings | `status=open\|unverified\|resolved` (comma-separated, default `open`), `branch?`, `severity?` | `{items: [HistoryEntry], total, pending}`, most recently seen first | viewer |
+| GET /projects/{key}/findings/{fingerprint} | | `{fingerprint, review, streams: [HistoryEntry]}`, or 404 | viewer |
+
+History follows each fingerprint through a stream: the scans of one project with the same target, repository, branch and scan root. Runner uploads use the `X-Crab-Scan-Root` header, git jobs use `""`, path jobs use `path:` plus the source path, and uploads without the header share a stream with a null root. Scans replay in order of `scanned_at`; a re-run of a revision already in the stream sorts at that revision's first scan, so it never reopens or resolves findings.
+
+| Status | Meaning |
+|---|---|
+| `open` | Present in the latest scan of the stream |
+| `unverified` | Absent, but the scan cannot show it was fixed: the scan has errors, the producer's coverage changed, or the finding has a tracking identity, is a container, image or license finding |
+| `resolved` | Absent from a scan without errors whose coverage matches the baseline: the latest scan without errors that had the finding |
+
+HistoryEntry: `{fingerprint, stream: {id, target, repository, branch, scan_root}, status, identity: "stable"|"tracking", first_seen: {scan_id, at}, last_seen, absent_since, resolved, reopened, events: [{event, scan_id, at}], events_truncated, rule, producer, severity, category, path, review}`. Events are `detected`, `missing`, `present`, `resolved` and `reopened`; the last 200 are kept. `review` is the current project exception, or null. `pending` is true while scans stored before the upgrade, or by an older server during a rolling upgrade, still wait for processing. Each history request processes a bounded batch for its project, and the schedule loop processes the rest.
 
 ## Exceptions
 

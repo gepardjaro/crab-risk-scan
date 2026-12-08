@@ -316,7 +316,7 @@ class UploadTests(ServerCase):
             conn.exec_driver_sql("UPDATE crab_schema SET version=1")
             conn.exec_driver_sql("UPDATE scans SET job_id=?", (job_id,))
             conn.exec_driver_sql("UPDATE jobs SET scan_id=? WHERE id=?", (second, job_id))
-        self.assertEqual(schema_version(initialize(self.app.state.engine)), 2)
+        self.assertEqual(schema_version(initialize(self.app.state.engine)), 3)
         self.assertIsNone(self.ok("GET", f"/scans/{first}")["job_id"])
         self.assertEqual(self.ok("GET", f"/scans/{second}")["job_id"], job_id)
 

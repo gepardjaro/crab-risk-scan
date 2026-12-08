@@ -84,7 +84,7 @@ export default function Compare() {
       ) : null}
       {selected ? (
         <Drawer title={selected.rule} onClose={() => setSelected(null)}>
-          <FindingDetail finding={selected} canTriage={false} />
+          <FindingDetail finding={selected} canTriage={false} project={data?.head.project} />
         </Drawer>
       ) : null}
     </div>

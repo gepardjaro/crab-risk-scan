@@ -113,6 +113,14 @@ of those jobs outside the project boundary, submit it again after upgrading. Set
 `scan_path` stores its canonical directory. Re-save a pre-upgrade project path that
 uses a filesystem alias so workers can compare it to the resolved scan directory.
 
+### Upgrading to finding history and ownership
+
+The server database moves to schema 3 on first start. New columns and the `history_streams` and `finding_history` tables are added without reading stored reports. Existing scans are attached to history in batches afterwards, by the scheduler and by the first history request for a project; until then `GET /projects/{key}/findings` answers `pending: true`. Upgrade every API instance before relying on history; scans stored by an older instance during a rolling upgrade are picked up the same way.
+
+History groups scans by project, target, repository, branch and scan root. The runner reports the scan root and the scan start time in the `X-Crab-Scan-Root`, `X-Crab-Scanned-At` and `X-Crab-Upload-Id` headers, which older servers ignore; the upload body is unchanged. Scans uploaded before the upgrade, or by older runners, form their own stream per target and are ordered by receipt time. Worker scans and CI uploads of the same branch are separate streams.
+
+`--service-map`, `--codeowners` and `--ownership-root` are opt-in. Reports produced with them carry the optional schema-3 `ownership` fields, which strict validators and older CRAB servers reject: upgrade the receiving server first. Without these flags reports are unchanged.
+
 ### Upgrading stored scans and exceptions
 
 Schema 2 adds one scan per worker job. The upgrade keeps historical scans and preserves the result linked from each job. Any older duplicate scans remain in history with the redundant job association cleared. Upgrade workers alongside the API for retries after a lease expires.

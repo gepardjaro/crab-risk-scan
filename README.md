@@ -73,6 +73,8 @@ A versioned policy file sets the severity threshold and gates for secrets, malic
 crab-risk-scan scan . --repository https://git.example.com/team/app --policy crab-policy.json --exceptions crab-exceptions.json --new-since main-report.json --epss epss.csv.gz --kev kev.json
 ```
 
+`--service-map FILE` and `--codeowners FILE|auto` add the service and owners of every finding to the report, the Markdown summary and the CI console; `--ownership-root DIR` sets the checkout root for monorepo scans of a subdirectory. Ownership never changes fingerprints, exceptions or gates. See [ownership](docs/reporting.md#ownership).
+
 ## The CRAB ecosystem
 
 | Feature | Name | Implemented |

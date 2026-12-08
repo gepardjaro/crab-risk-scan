@@ -6,7 +6,7 @@ from dataclasses import dataclass, field
 from datetime import date
 from pathlib import Path
 
-from . import __version__, enrich
+from . import __version__, enrich, ownership as owners
 from .compose import unevaluated_rules
 from .evidence import CATEGORIES, INVALID, LEVELS, exception_eligible, fingerprint, load_json, purl_key, text, token
 from .triage import groups, relink
@@ -29,9 +29,10 @@ FINDING_ORDER = ("fingerprint", "producer", "producer_version", "rule_pack", "mo
                  "severity", "original_severity", "message", "path", "line", "end_line", "column", "end_column",
                  "cwe", "help_uri", "confidence", "resource", "framework", "byte_offset", "end_byte_offset",
                  "package", "manifest", "image_digest", "aliases", "risk_type", "fixed_version", "cvss", "epss",
-                 "kev", "license", "inputs", "inventory_components", "new", "credential_identity", "suppressed", "exception")
+                 "kev", "license", "inputs", "inventory_components", "new", "credential_identity", "ownership",
+                 "suppressed", "exception")
 REPORT_ORDER = ("schema_version", "tool", "target", "revision", "branch", "repository", "files_scanned",
-                "imports", "findings", "groups", "inventory", "comparison", "policy", "errors")
+                "imports", "findings", "groups", "inventory", "comparison", "ownership", "policy", "errors")
 V1_MESSAGE = ("exceptions file version 1 (the 0.2 baseline) is not supported: fingerprints changed with "
               "report schema 3. Regenerate the reviewed entries as an exceptions version 2 file.")
 
@@ -431,8 +432,11 @@ def warn(exc):
 
 
 def evaluate(report, *, policy=None, exceptions=None, fail_on=None, new_since=None, epss=None, kev=None,
-             today=None):
-    """Apply enrichment, rule profile, license findings, exceptions, comparison and gates in place."""
+             today=None, ownership=None):
+    """Apply enrichment, rule profile, license findings, ownership, exceptions, comparison and gates in place.
+
+    `ownership` is an ownership.Settings. Without it, a report that already has ownership keeps the
+    per-finding values and only its summary is recomputed; a report without ownership stays without it."""
     errors = report["errors"]
     today = today or date.today()
     previous = report.get("policy") or {}
@@ -455,6 +459,12 @@ def evaluate(report, *, policy=None, exceptions=None, fail_on=None, new_since=No
         except INVALID:
             warn(f"the {name.upper()} file could not be read")
             errors.append({"reason": "invalid_" + name})
+    model = None
+    if ownership is not None:
+        model, failures = owners.load(ownership)
+        for exc in failures:
+            warn(exc)
+            errors.append({"reason": exc.reason})
     rules = loaded.get("policy", rules)
     if fail_on is not None:
         if fail_on in (*LEVELS, "none"):
@@ -485,6 +495,15 @@ def evaluate(report, *, policy=None, exceptions=None, fail_on=None, new_since=No
     kept.sort(key=sort_key)
     if report.get("inventory"):
         relink(report["inventory"], kept)
+
+    # 2b. Ownership: reporting metadata only, assigned before exceptions so suppression keeps working.
+    if model is not None:
+        for hit in kept:
+            hit["ownership"] = model.assign(hit)
+        report["ownership"] = model.block()
+    elif "ownership" in report:
+        for hit in kept:
+            hit.setdefault("ownership", owners.no_path())
 
     # 3. Exceptions. Without a new file, keep the exceptions already attached to the report.
     if "exceptions" in loaded:
@@ -561,6 +580,8 @@ def evaluate(report, *, policy=None, exceptions=None, fail_on=None, new_since=No
                 violations.append({"gate": "max:" + level, "count": count, "limit": gates["max"][level]})
     report["findings"] = [ordered(f, FINDING_ORDER) for f in kept]
     report["groups"] = groups(report["findings"], report["revision"])
+    if "ownership" in report:
+        owners.summarize(report)
     report["policy"] = {"passed": not violations, "source": rules.source, "minimum_severity": rules.fail_on,
                         "new_only": rules.new_only, "include_review": rules.include_review,
                         "actionable": actionable, "suppressed": sum(f["suppressed"] for f in kept),
@@ -576,13 +597,13 @@ def evaluate(report, *, policy=None, exceptions=None, fail_on=None, new_since=No
 
 
 def reevaluate(report, *, policy=None, exceptions=None, fail_on=None, new_since=None, epss=None, kev=None,
-               today=None):
+               today=None, ownership=None):
     """Return a copy of a schema-3 report with enrichment, suppression, comparison and policy recomputed."""
     if not isinstance(report, dict) or report.get("schema_version") != 3:
         raise ValueError("expected a schema 3 CRAB report")
     result = copy.deepcopy(report)
     return evaluate(result, policy=policy, exceptions=exceptions, fail_on=fail_on, new_since=new_since,
-                    epss=epss, kev=kev, today=today)
+                    epss=epss, kev=kev, today=today, ownership=ownership)
 
 
 def exit_status(report):

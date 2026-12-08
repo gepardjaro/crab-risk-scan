@@ -244,6 +244,36 @@ def inventory_lines(model):
     return lines
 
 
+def ownership_lines(report):
+    """Services, owners and the findings no service or owner covers. Counts cover open findings only."""
+    block = report["ownership"]
+    counts = block["counts"]
+    lines = []
+    source = block.get("codeowners")
+    notes = []
+    if block.get("root_prefix"):
+        notes.append(f"Paths are matched below {esc(block['root_prefix'])} in the ownership root.")
+    if source:
+        where = f" ({esc(source['path'])})" if source.get("path") else ""
+        notes.append(f"CODEOWNERS: {esc(source['status'].replace('_', ' '))}{where}"
+                     + (f"; unsupported lines ignored: {source['ignored_lines']}" if source.get("ignored_lines") else "")
+                     + ".")
+    if notes:
+        lines += [" ".join(notes), ""]
+    if block["services"]:
+        lines += table(["Service", "Owners", "Open findings"],
+                       [[esc(row["name"]), esc(", ".join(row["owners"])) or "none", str(row["findings"])]
+                        for row in block["services"]])
+    if block["owners"]:
+        lines += table(["Owner", "Open findings"],
+                       [[esc(row["owner"]), str(row["findings"])] for row in block["owners"]])
+    lines += table(["Ownership", "Open findings"],
+                   [[label, str(counts[key])] for key, label in
+                    (("shared", "Shared by several services"), ("unmatched", "In no service"),
+                     ("no_path", "Without a repository path"), ("unowned", "Without an owner"))])
+    return lines
+
+
 def posture_lines(model):
     posture = model["posture"]
     return [f"**Posture: {posture['label']}.** {posture['description']}", ""]
@@ -256,6 +286,8 @@ def technical(report, generated_at=None):
     lines += policy_lines(model)
     lines += ["## Summary", ""] + posture_lines(model) + severity_lines(model) + category_lines(model)
     lines += ["## Coverage", ""] + coverage_lines(model)
+    if "ownership" in report:
+        lines += ["## Ownership", ""] + ownership_lines(report)
     lines += ["## Comparison", ""] + comparison_lines(model)
     lines += ["## Prioritized findings", "",
               "Order: known exploited and malicious first, then severity, EPSS and CVSS.", ""]
