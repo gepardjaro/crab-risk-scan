@@ -100,7 +100,7 @@ Projects that a principal cannot see answer 404. Visible projects with an insuff
 | `admin create-user NAME [--role admin\|member] [--password-stdin]` | Create a user. Prompts twice on a terminal. |
 | `admin set-password NAME [--password-stdin]` | Replace the password, revoke sessions and clear the sign-in lockout |
 | `admin unlock NAME` | Clear the account's failed sign-in counter and lockout |
-| `admin create-token NAME --scope SCOPE [--scope ...] [--project KEY] --output-file FILE` | Write the token to a new file in a private directory. Existing files are refused. On Windows, restrict the directory ACL to the operator. |
+| `admin create-token NAME --scope SCOPE [--scope ...] [--project KEY] --output-file FILE` | Write the token to a new file in a private directory. Existing files and a directory reached through a link inside the working directory are refused. If the token cannot be written or saved, the file is removed. On POSIX the file has mode 0600. On Windows it inherits the directory's ACL, so it is only as private as that directory: use a directory whose ACL admits only the operator. |
 | `admin list-tokens [--project KEY]` | List tokens with their 12-character prefix, never the secret |
 
 ## API tokens

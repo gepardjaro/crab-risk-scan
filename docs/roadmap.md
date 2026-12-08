@@ -18,6 +18,8 @@ flowchart TD
 
 Scripts that captured stdout from `admin create-token` must pass `--output-file FILE` and read the token from that new file in a private directory. See [server administration](server.md).
 
+Output paths are now checked before writing ([output files and directories](reporting.md#output-files-and-directories)). These invocations fail with exit 2: an output folder or file reached through a symbolic link or junction inside the scanned directory, the CI workspace or the working directory; an existing destination that is a link, directory or special file; and on POSIX a link owned by another user. Pass a destination outside the checkout instead. New output directories are created with mode 0700, and `sbom --output` now creates a missing parent directory instead of failing. The GitHub Action writes to a new private folder under `$RUNNER_TEMP` unless `output-dir` is set; a chosen `output-dir` must be new or empty. The Azure Pipelines template refuses a non-empty results folder. The Jenkins scan stage fails when `ci` exits 2.
+
 ## Decisions
 
 | Topic | Choice | Reason |
@@ -141,6 +143,8 @@ A `--new-since` baseline now needs the same repository URL and target as the sca
 Checkov now reports producer version `3.2.495+crab.1`. Against a baseline produced with `3.2.495`, missing Checkov findings are `unverified` instead of `fixed` until the baseline is regenerated.
 
 Opengrep now reports pack revision `crab-opengrep-v2`. A missing finding from a v1 baseline is unverified until a comparable baseline is available. The DOM and React rules keep their IDs and now locate the assigned value. Multi-line findings can change fingerprint. A traced HTML write supersedes its structural review and may require a new exception review.
+
+On Windows, the PSScriptAnalyzer engine no longer passes `-ExecutionPolicy Bypass`. Previously that Process-scope override ran the exporter despite a stricter `CurrentUser` or `LocalMachine` policy; Group Policy always took precedence. Under such a policy the input is now `failed` with reason `execution_policy` and the scan exits 2. To keep PowerShell coverage, choose one of the [supported options](integrations.md#powershell-execution-policy) for the scanner account or job.
 
 Compose scans now report `CRAB-COMPOSE-005` to `011` by default, and `use_api_socket: true` as `CRAB-COMPOSE-002`. Existing Compose files can therefore gain findings (exit 1). They can also become partial (exit 2) when a newly inspected field is interpolated or invalid: `user`, `ports`, `devices`, `device_cgroup_rules`, `security_opt` or `use_api_socket`, for example `user: "${UID}"`. `--compose-admin-ports none` turns off the administrative-port check, and policy `rules.disabled` drops a rule's findings. The opt-in hardening checks `CRAB-COMPOSE-012` to `015` stay off unless `--compose-hardening` enables them. Non-default Compose settings add the optional `container_coverage.compose.settings` object. Upgrade strict report validators, including the receiving CRAB server, before uploading reports that use these flags. Fingerprints of `CRAB-COMPOSE-001` to `004` are unchanged.
 

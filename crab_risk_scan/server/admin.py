@@ -1,8 +1,7 @@
 """Administrative operations behind `crab-risk-scan admin`."""
-import os
-
 from sqlalchemy import delete, select
 
+from ..reports.files import UnsafeOutputError, exclusive_file
 from .auth import SCOPES
 from .db import ApiToken, LoginFailure, Project, SessionToken, User, initialize, make_engine, utcnow
 from .security import TOKEN_PREFIX, digest, hash_password, new_secret, normalize_username, validate_password
@@ -81,20 +80,17 @@ def create_token(settings, name, scopes, project=None, *, output_file):
         secret = new_secret(TOKEN_PREFIX)
         db.add(ApiToken(name=name, token_hash=digest(secret), prefix=secret[:12], scopes=scopes,
                         project_id=project_id, created_at=utcnow()))
-        # Deliver the secret before committing so a failed write cannot activate it.
+        # Deliver the secret before committing so a failed write cannot activate it. The parent directory is
+        # checked for links first, and the file is removed again if the write or the commit fails.
         try:
-            fd = os.open(output_file, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            with exclusive_file(output_file) as stream:
+                stream.write((secret + "\n").encode("ascii"))
+                stream.flush()
+                db.commit()
+        except UnsafeOutputError as exc:
+            raise AdminError(f"cannot create token file: {exc}") from None
         except OSError as exc:
-            raise AdminError(f"cannot create token file: {exc.strerror}") from None
-        try:
-            with os.fdopen(fd, "w", encoding="ascii") as stream:
-                stream.write(secret + "\n")
-            db.commit()
-        except BaseException as exc:
-            output_file.unlink(missing_ok=True)
-            if isinstance(exc, OSError):
-                raise AdminError(f"cannot write token file: {exc.strerror}") from None
-            raise
+            raise AdminError(f"cannot create token file: {exc.strerror or type(exc).__name__}") from None
 
 
 def list_tokens(settings, project=None):

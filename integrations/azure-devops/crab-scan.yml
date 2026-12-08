@@ -98,7 +98,13 @@ steps:
         # An undefined secret variable stays as the literal macro text; treat it as no token.
         case "$CRAB_TOKEN" in '$('*')') CRAB_TOKEN="" ;; esac
         export CRAB_TOKEN
-        mkdir -p "$CRAB_RESULTS" "$CRAB_RESULTS/sarif"
+        # The results folder is bind-mounted, so CRAB cannot see a link in its host path. Earlier steps
+        # can write to the agent temp folder: accept only a new or empty real folder, created private.
+        if [ -L "$CRAB_RESULTS" ] || { [ -e "$CRAB_RESULTS" ] && { [ ! -d "$CRAB_RESULTS" ] || [ -n "$(ls -A -- "$CRAB_RESULTS")" ]; }; }; then
+          echo "##vso[task.logissue type=error]The results folder must be a new or empty directory, not a link."
+          exit 2
+        fi
+        (umask 077 && mkdir -p -- "$CRAB_RESULTS")
         # Relative cache paths resolve against $(Pipeline.Workspace), outside the scanned sources. Without
         # cacheDir the job uses its own empty cache: the image's cache belongs to uid 10001.
         cache="${CRAB_CACHE:-$AGENT_TEMPDIRECTORY/crab-cache}"
@@ -141,8 +147,12 @@ steps:
         fi
         status=0
         docker run "${docker_args[@]}" "$CRAB_IMAGE" "${scan_args[@]}" || status=$?
-        if [ -f "$CRAB_RESULTS/report.sarif" ]; then
-          cp "$CRAB_RESULTS/report.sarif" "$CRAB_RESULTS/sarif/crab-risk-scan.sarif"
+        # The scanner could write anything into the results folder: copy only a regular SARIF file into a
+        # folder created here, never through a link left behind.
+        rm -rf -- "$CRAB_RESULTS/sarif"
+        (umask 077 && mkdir -- "$CRAB_RESULTS/sarif")
+        if [ -f "$CRAB_RESULTS/report.sarif" ] && [ ! -L "$CRAB_RESULTS/report.sarif" ]; then
+          cp -- "$CRAB_RESULTS/report.sarif" "$CRAB_RESULTS/sarif/crab-risk-scan.sarif"
         fi
         echo "##vso[task.setvariable variable=CRAB_RESULTS]$CRAB_RESULTS"
         echo "##vso[task.setvariable variable=CRAB_SCAN_STATUS]$status"

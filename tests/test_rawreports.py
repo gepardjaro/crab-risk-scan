@@ -448,6 +448,16 @@ class OutputGuardTests(Folder):
         self.assertEqual(list((self.raw / "nested").iterdir()), [])
         pipeline.guard_output_dir(self.raw, self.base / "elsewhere")
 
+    def test_the_guard_never_follows_a_link_planted_in_the_checkout(self):
+        from crab_risk_scan.reports import UnsafeOutputError
+
+        outside = self.base / "outside"
+        outside.mkdir()
+        (self.target / "planted").symlink_to(outside)
+        with self.assertRaises(UnsafeOutputError):
+            pipeline.guard_output_dir(self.raw, self.target / "planted" / "out", untrusted=(self.target,))
+        self.assertEqual(list(outside.iterdir()), [])
+
     def test_ci_writes_nothing_into_an_overlapping_output_dir(self):
         from crab_risk_scan import runner
 

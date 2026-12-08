@@ -608,25 +608,33 @@ def write_report_outputs(report, args, sboms=None):
             if explicit is None:
                 raise
             other.append(path)
-    for path in {path.parent for path in paths}:
-        path.mkdir(parents=True, exist_ok=True)
-    written = reports.write_outputs(report, known, sboms=sboms, template=template, generated_at=generated_at)
+    # The scanned directory (scan) and the working directory must not redirect an output through a link.
+    untrusted = tuple(p for p in (getattr(args, "directory", None),) if p is not None)
+    written = reports.write_outputs(report, known, sboms=sboms, template=template, generated_at=generated_at,
+                                    untrusted=untrusted)
     for path in other:
-        reports.atomic_write(path, reports.render(report, explicit, template=template, generated_at=generated_at))
-        written.append(path)
+        written.append(reports.atomic_write(path, reports.render(report, explicit, template=template,
+                                                                 generated_at=generated_at), untrusted=untrusted))
     return written
 
 
 def write_scan_outputs(result, args):
     """Honour --output, --output-dir, --format/stdout and --template for a scan result."""
-    guard_output_dir(getattr(result, "raw_folder", None), getattr(args, "output_dir", None))
+    guard_output_dir(getattr(result, "raw_folder", None), getattr(args, "output_dir", None),
+                     untrusted=tuple(p for p in (getattr(args, "directory", None),) if p is not None))
     return write_report_outputs(result.report, args, result.sboms)
 
 
-def guard_output_dir(raw_folder, output_dir):
-    """Refuse an output folder that is, or overlaps, the --keep-raw folder: it would publish raw reports."""
+def guard_output_dir(raw_folder, output_dir, *, untrusted=()):
+    """Refuse an output folder that is, or overlaps, the --keep-raw folder: it would publish raw reports.
+
+    The folder is created through the same link checks as the outputs, so the guard never follows a
+    link planted in the checkout or the working directory."""
     if raw_folder is None or output_dir is None:
         return
-    Path(output_dir).mkdir(parents=True, exist_ok=True)
+    from .reports.files import checked_parent, normalize
+
+    with checked_parent(normalize(Path(output_dir) / "report.json"), untrusted=untrusted):
+        pass
     if rawreports.overlapping(raw_folder, output_dir):
         raise ValueError("--output-dir overlaps the --keep-raw folder")

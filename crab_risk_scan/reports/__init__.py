@@ -1,9 +1,9 @@
 """Reporting engine: render one CRAB report into every supported export format."""
 import json
-import tempfile
 from pathlib import Path
 
 from . import codequality, csv_report, html, markdown, sarif, vex
+from .files import UnsafeOutputError, atomic_write  # noqa: F401 (re-exported for callers)
 
 FORMATS = ("json", "sarif", "markdown", "html", "csv", "docx", "codequality", "vex")
 SBOM_FORMATS = ("cyclonedx-json", "spdx-json")
@@ -98,11 +98,12 @@ def template_for(fmt, template):
     return template
 
 
-def write_outputs(report, outputs, *, sboms=None, template=None, generated_at=None):
-    """Write each output atomically. The format follows the file name.
+def write_outputs(report, outputs, *, sboms=None, template=None, generated_at=None, untrusted=()):
+    """Write each output atomically. The format follows the file name. Returns the normalized paths written.
 
-    The template applies to the outputs that support it: technical or executive to
-    Markdown, HTML and DOCX, a .docx template to DOCX only.
+    `untrusted` names directories, besides the working directory, in which no output path component may be
+    a link (the scanned directory, the CI workspace). The template applies to the outputs that support it:
+    technical or executive to Markdown, HTML and DOCX, a .docx template to DOCX only.
     """
     if template is not None and template not in TEMPLATES and not is_docx_template(template):
         raise ValueError(f"unknown template: {template} (use technical, executive or a .docx file)")
@@ -116,21 +117,5 @@ def write_outputs(report, outputs, *, sboms=None, template=None, generated_at=No
             data = _json(document)
         else:
             data = render(report, kind, template=template_for(kind, template), generated_at=generated_at)
-        atomic_write(path, data)
-        written.append(path)
+        written.append(atomic_write(path, data, untrusted=untrusted))
     return written
-
-
-def atomic_write(path, data):
-    """Write bytes to path through a temporary file in the same directory."""
-    path = Path(path)
-    temp_path = None
-    try:
-        with tempfile.NamedTemporaryFile(delete=False, dir=path.parent, prefix=".crab-", suffix=".tmp") as stream:
-            temp_path = Path(stream.name)
-            stream.write(data)
-        temp_path.replace(path)
-        temp_path = None
-    finally:
-        if temp_path:
-            temp_path.unlink(missing_ok=True)
