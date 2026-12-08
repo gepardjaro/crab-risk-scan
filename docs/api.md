@@ -140,7 +140,7 @@ Job: `{id, project, status: "queued"|"running"|"succeeded"|"failed"|"cancelled",
 | PATCH /schedules/{id} | any of `{cron, source, options, enabled}` | Schedule | maintainer session |
 | DELETE /schedules/{id} | | 204 | maintainer session |
 
-Schedule: `{id, project, cron, source, options, enabled, next_run_at, last_run_at, last_job_id, created_at}`. Cron expressions have five fields evaluated in UTC. Disabled schedules have a null `next_run_at`. Sources follow the job rules for the caller who set them, and are checked again at every run. A PATCH whose `source` equals the stored one (ignoring an empty `ref`) leaves it unchanged: it is not re-validated and keeps its owner's scope. A changed source is validated under the caller's role, and the caller becomes its owner, so an administrator who wants the wider scope changes the source or re-creates the schedule. A project holds at most 50 schedules.
+Schedule: `{id, project, cron, source, options, enabled, next_run_at, last_run_at, last_job_id, created_at}`. Cron expressions have five fields evaluated in UTC. Disabled schedules have a null `next_run_at`. Sources follow the job rules for the caller who set them, and are checked again at every run. A PATCH whose `source` equals the stored one (ignoring an empty git `ref`) leaves it unchanged: it is not re-validated and keeps its owner's scope. A changed source is validated under the caller's role, and the caller becomes its owner, so an administrator who wants the wider scope changes the source or re-creates the schedule. A project holds at most 50 schedules.
 
 ## Dashboards
 

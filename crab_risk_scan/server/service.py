@@ -574,13 +574,15 @@ def validate_source(source, settings, *, scan_path=None, confined=False):
 
 
 def same_source(new, stored):
-    """Whether a submitted source equals the stored one, ignoring an empty `ref` that
-    `validate_source` would drop. Pure: no filesystem access and never raises."""
+    """Whether a submitted source equals the stored one, ignoring an empty git `ref` that
+    `validate_source` would drop. A path source carrying any `ref` counts as changed, so it is
+    validated and rejected as at creation. Pure: no filesystem access and never raises."""
     if not isinstance(new, dict) or not isinstance(stored, dict):
         return False
 
     def bare(source):
-        return {key: value for key, value in source.items() if not (key == "ref" and not value)}
+        git = source.get("type") == "git"
+        return {key: value for key, value in source.items() if not (git and key == "ref" and not value)}
 
     return bare(new) == bare(stored)
 

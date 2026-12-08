@@ -1113,6 +1113,30 @@ class PathSourceTests(ServerCase):
         self.assertEqual(response.status_code, 422)
         self.assertIn("scan_path", response.json()["detail"])
         self.assertTrue(self.admin_source(created["id"]))
+        inside = {"type": "path", "path": str(self.repos / "demo")}
+        edited = self.ok("PATCH", f"/schedules/{created['id']}", self.maintainer, json={"source": inside})
+        self.assertEqual(edited["source"], inside)
+        self.assertFalse(self.admin_source(created["id"]))
+        self.due_jobs()
+        with self.app.state.sessions() as db:
+            latest = db.scalars(select(Job).where(Job.schedule_id == created["id"]).order_by(Job.id.desc())).first()
+            self.assertEqual(latest.status, "queued")
+            self.assertEqual(latest.source["type"], "path")
+
+    def test_path_source_echo_with_a_ref_is_rejected(self):
+        """Only an empty git ref is ignored; a path source with any ref is validated as at creation."""
+        self.ok("PATCH", "/projects/demo", json={"scan_path": str(self.repos / "demo")})
+        created = self.ok("POST", "/projects/demo/schedules", self.maintainer, status=201, json={
+            "cron": "0 3 * * *", "source": {"type": "path", "path": str(self.repos / "demo")}})
+        for ref in ("", None, 0, False):
+            with self.subTest(ref=ref):
+                source = {**created["source"], "ref": ref}
+                self.assertEqual(self.call("POST", "/projects/demo/schedules", self.maintainer, json={
+                    "cron": "0 3 * * *", "source": source}).status_code, 422)
+                response = self.call("PATCH", f"/schedules/{created['id']}", self.maintainer, json={
+                    "cron": "0 4 * * *", "source": source})
+                self.assertEqual(response.status_code, 422)
+                self.assertIn("only type and path", response.json()["detail"])
 
     def test_admin_cron_edit_keeps_maintainer_source_scope(self):
         """#114: an admin editing only the cron does not take over a maintainer's source."""
@@ -1161,6 +1185,10 @@ class PathSourceTests(ServerCase):
         self.assertFalse(service.same_source({**path, "path": "/srv/repos/demo/"}, path))
         self.assertFalse(service.same_source({**path, "extra": 1}, path))
         self.assertFalse(service.same_source({**path, "ref": ""}, {**path, "ref": None, "x": 1}))
+        for ref in ("", None, 0, False):
+            with self.subTest(path_ref=ref):
+                self.assertFalse(service.same_source({**path, "ref": ref}, path))
+                self.assertFalse(service.same_source(path, {**path, "ref": ref}))
         for value in (None, "path", [path], 1):
             with self.subTest(value=value):
                 self.assertFalse(service.same_source(value, path))
