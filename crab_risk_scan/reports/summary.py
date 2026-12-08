@@ -162,6 +162,8 @@ def location(finding):
     runtime = finding.get("runtime_assessment")
     if runtime:
         return f'{runtime["target"]} ({runtime["scope"]}, check {runtime["check"]})'
+    if rendered := finding.get("rendered_compose"):
+        return f"rendered {rendered['deployment']}, service {finding.get('resource', '?')}, line {rendered['line']}"
     path = checkout_path(finding)
     if path:
         span = line_span(finding)
@@ -258,6 +260,8 @@ def violation_text(violation, policy):
     if gate.startswith("max:"):
         level = gate.removeprefix("max:")
         return f"{count} open {level} findings exceed the limit of {violation.get('limit')}"
+    if gate.startswith("image_origin:"):
+        return f"{count} open image vulnerabilities with {gate.split(':', 1)[1]} origin exceed the configured threshold"
     if gate == "severity":
         return f"{count} open findings at or above {policy.get('minimum_severity')}"
     return f"{count} {GATE_LABELS.get(gate, gate)}"

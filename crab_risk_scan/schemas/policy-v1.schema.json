@@ -19,6 +19,11 @@
         "kev": {"type": "boolean"},
         "epss": {"anyOf": [{"type": "number", "minimum": 0, "maximum": 1}, {"const": false}, {"type": "null"}]},
         "licenses": {"type": "boolean"},
+        "image_origin": {
+          "type": "object",
+          "propertyNames": {"enum": ["inherited", "build_changed", "application", "unknown"]},
+          "additionalProperties": {"$ref": "#/$defs/level"}
+        },
         "max": {
           "type": "object",
           "propertyNames": {"$ref": "#/$defs/level"},

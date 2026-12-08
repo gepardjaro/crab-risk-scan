@@ -208,4 +208,8 @@ def comparable(base, head):
             return None
         return row["target"], tuple(sorted(expected_ids)), tuple(sorted(checked))
     old, new = record(base), record(head)
-    return old is not None and old == new and not base.get("errors") and not head.get("errors")
+    gate_errors = ({"reason": "image_baseline_unverified"}, {"reason": "rendered_compose_baseline_unverified"},
+                   {"reason": "runtime_bench_baseline_unverified"})
+    return (old is not None and old == new
+            and not any(error not in gate_errors for error in base.get("errors", []))
+            and not head.get("errors"))

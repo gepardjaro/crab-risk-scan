@@ -145,7 +145,7 @@ def present_findings(db, scan_id):
             "severity": severity, "path": path,
             # Absence can never be verified for these; skipping them keeps every step cheap.
             "verifiable": (stable and category != "container" and rule != LICENSE_RULE
-                           and producer != "trivy-image" and image_digest is None),
+                           and producer != "trivy-image" and framework != "compose-rendered" and image_digest is None),
         }
     return present
 

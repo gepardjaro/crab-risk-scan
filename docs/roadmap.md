@@ -22,6 +22,22 @@ Scripts that captured stdout from `admin create-token` must pass `--output-file 
 
 Output paths are now checked before writing ([output files and directories](reporting.md#output-files-and-directories)). These invocations fail with exit 2: an output folder or file reached through a symbolic link or junction inside the scanned directory, the CI workspace or the working directory; an existing destination that is a link, directory or special file; and on POSIX a link owned by another user. Pass a destination outside the checkout instead. New output directories are created with mode 0700, and `sbom --output` now creates a missing parent directory instead of failing. The GitHub Action writes to a new private folder under `$RUNNER_TEMP` unless `output-dir` is set; a chosen `output-dir` must be new or empty. The Azure Pipelines template refuses a non-empty results folder. The Jenkins scan stage fails when `ci` exits 2.
 
+### Image baseline report compatibility (#83)
+
+Schema 3 remains the report format, but local archive scans now add `image_archives[].repository_names` even without `--new-since`, and may add `advisory_db`. Image comparisons add `comparison.images` and may report `image_baseline_unverified`. Older schema-3 validators reject these optional additions (including the receiving CRAB server, which returns HTTP 422). **Upgrade all receiving server instances and external report validators before upgrading scanners, workers or CI images.** Historical reports remain readable by the new consumers, but regenerate image baselines with the new scanner and comparable offline database evidence before using new-only image gates. Keep matching scanner and consumer versions during rollout; roll back the producers before rolling back consumers. Do not remove coverage fields to bypass validation.
+
+### Image layer and base provenance compatibility (#81, #82)
+
+Successful local archive scans now record `image_archives[].layers`, including verified stored digests, DiffIDs and optional history indices, even without `--base-image`. Archive records may also contain `base`, and image vulnerability findings may carry `image_layer` and `image_origin`. The report remains schema 3, but earlier strict validators reject these optional additions; older receiving CRAB servers return HTTP 422. **Upgrade every receiving server instance and external schema validator before upgrading scanner, worker or CI images.** Historical reports remain readable, but cannot provide the new provenance evidence. Rescan to obtain it rather than inferring missing origins. Policy v1 also gains optional `gates.image_origin` thresholds and report violation identifiers: upgrade policy validators before using these gates. If rolling back, roll back producers before consumers and stop using the new policy options.
+
+### Effective Compose report compatibility (#84)
+
+Reports using `--compose-rendered` add optional schema-3 `rendered_compose` deployment metadata, `container_coverage.compose-rendered`, finding-level `rendered_compose` evidence and comparison coverage. Older strict schema validators and receiving CRAB servers reject these additions (HTTP 422). Upgrade all receiving server instances and external validators before enabling rendered Compose in upgraded scanners, workers or CI images. Historical reports remain readable; regenerate rendered baselines with matching deployment, profiles and check settings before enabling new-only gates. SARIF uses synthetic deployment/service URIs and preserves the rendered line in result properties, not as a checkout location.
+
+### Saved Docker Bench report compatibility (#85)
+
+Reports using `--docker-bench` add optional schema-3 `runtime_assessments`, `container_coverage.runtime-bench`, finding-level `runtime_assessment` and `comparison.runtime_bench`. Older strict validators and receiving CRAB servers reject these additions (HTTP 422). Upgrade receiving servers and external report validators before enabling Docker Bench imports in scanners, workers or CI. Historical reports remain readable but lack runtime evidence; collect a fresh assessment with explicit expected checks before using runtime new-only gates. Roll back producers before consumers.
+
 ## Decisions
 
 | Topic | Choice | Reason |

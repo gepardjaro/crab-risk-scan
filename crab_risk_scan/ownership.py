@@ -431,9 +431,15 @@ class Ownership:
         if isinstance(runtime, dict):
             label = runtime["target"].split(":", 1)[1]
             if label in self.owners:
-                return {"service": "matched", "services": [label], "owners": self.owners[label],
+                return {"service": "matched", "services": [label], "owners": list(self.owners[label]),
                         "owner_source": "service_map"}
             return no_path()
+        if finding.get("rendered_compose"):
+            name = finding.get("resource")
+            if name in self.owners:
+                return {"service": "matched", "services": [name], "owners": list(self.owners[name]),
+                        "owner_source": "service_map"}
+            return {"service": "unmatched", "services": [], "owners": [], "owner_source": None}
         path = finding.get("path")
         if not isinstance(path, str) or not path or finding.get("image_digest"):
             return no_path()
