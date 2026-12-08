@@ -576,8 +576,9 @@ NOT_SHELL_SUFFIXES = frozenset({
     ".md", ".rst", ".txt", ".adoc", ".html", ".htm", ".css", ".scss", ".svg", ".pdf", ".doc", ".docx",
     ".png", ".jpg", ".jpeg", ".gif", ".ico", ".bmp", ".webp", ".mp3", ".mp4", ".woff", ".woff2", ".ttf",
     ".zip", ".gz", ".tgz", ".bz2", ".xz", ".zst", ".tar", ".jar", ".whl", ".so", ".dll", ".exe", ".bin",
-    ".o", ".a", ".class", ".pyc", ".map",
-})
+    ".o", ".a", ".class", ".pyc", ".map", ".7z", ".rar", ".wasm", ".dylib", ".tif", ".tiff", ".wav", ".mov",
+    ".otf", ".xls", ".xlsx", ".sqlite", ".db", ".parquet",
+} | {suffix for suffixes in LANGUAGE_SUFFIXES.values() for suffix in suffixes if suffix.startswith(".")}) - set(SHELL_SUFFIXES)
 SHELL_INTERPRETERS = frozenset({"sh", "bash", "dash", "ksh"})
 SHEBANG_LIMIT = 256  # CRAB policy: a first line longer than this is not treated as a shebang
 _HEAD_READ = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)
