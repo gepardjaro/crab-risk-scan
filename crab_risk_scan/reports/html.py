@@ -546,7 +546,7 @@ def payload(report, variant, generated_at):
         ["Fix available", str(found["fixable"])],
         ["New since base", str(found["new"]) if model["comparison"] else "not compared"],
         ["Suppressed by exception", str(counts["suppressed"])],
-        ["Scanner coverage", f"{model['complete_inputs']} of {len(model['coverage'])} inputs complete"],
+        ["Scanner coverage", f"{model['complete_inputs']} of {model['input_count']} inputs complete"],
     ]
     return {
         "variant": variant,

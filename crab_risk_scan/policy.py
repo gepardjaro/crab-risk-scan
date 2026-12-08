@@ -7,6 +7,7 @@ from datetime import date
 from pathlib import Path
 
 from . import __version__, enrich
+from .compose import unevaluated_rules
 from .evidence import CATEGORIES, INVALID, LEVELS, exception_eligible, fingerprint, load_json, purl_key, text, token
 from .triage import groups, relink
 
@@ -245,7 +246,10 @@ def comparable_scopes(base, head):
         return set()
     blocked = {e.get("producer", "crab") for e in head["errors"]}
     covered = set()
-    if base.get("tool") == head.get("tool") and "crab" not in blocked:
+    # A built-in family skipped for a missing parser has no evidence that its findings were fixed.
+    unevaluated = any(scope["status"] == "skipped" and scope["reasons"] != ["not_applicable"]
+                      for scope in head.get("parser_coverage", {}).values())
+    if base.get("tool") == head.get("tool") and "crab" not in blocked and not unevaluated:
         covered.add(("crab", None))
     for producer in {entry["producer"] for entry in head["imports"]} - blocked:
         old = [e for e in base.get("imports", []) if e["producer"] == producer]
@@ -515,8 +519,10 @@ def evaluate(report, *, policy=None, exceptions=None, fail_on=None, new_since=No
             hit["new"] = hit["fingerprint"] not in same
         missing = sorted((e for k, e in base.items() if k not in same), key=sort_key)
         fixed, unverified = [], []
+        # A configurable Compose rule that the head did not run cannot show that its finding was fixed.
+        skipped = disabled_rules | unevaluated_rules(base_report, report)
         for entry in missing:
-            bucket = fixed if verified_absence(entry, covered, stable, disabled_rules) else unverified
+            bucket = fixed if verified_absence(entry, covered, stable, skipped) else unverified
             bucket.append(entry)
         report["comparison"] = {"base_revision": base_revision, "new": sum(f["new"] for f in kept),
                                 "unchanged": sum(not f["new"] for f in kept), "fixed": fixed, "unverified": unverified}

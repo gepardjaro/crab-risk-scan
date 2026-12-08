@@ -18,6 +18,10 @@ BUILTIN_CWE = {"CRAB-PY-001": ["CWE-295"], "CRAB-CTR-001": ["CWE-250"], "CRAB-HT
                "CRAB-COMPOSE-001": ["CWE-250"], "CRAB-COMPOSE-002": ["CWE-668"],
                "CRAB-COMPOSE-003": ["CWE-668"], "CRAB-COMPOSE-004": ["CWE-250"]}
 BUILTIN_CWE.update({"CRAB-JINJA-" + context.upper(): ["CWE-79"] for context in JINJA_CONTEXTS})
+BUILTIN_CWE.update({"CRAB-COMPOSE-" + rule: [cwe] for rule, cwe in (
+    ("005", "CWE-668"), ("006", "CWE-668"), ("007", "CWE-668"), ("008", "CWE-732"), ("009", "CWE-693"),
+    ("010", "CWE-250"), ("011", "CWE-1327"), ("012", "CWE-250"), ("013", "CWE-693"), ("014", "CWE-770"),
+    ("015", "CWE-770"))})
 STATUSES = {"complete", "partial", "failed", "skipped"}
 
 
@@ -214,8 +218,9 @@ def collect(local, *, root, inputs=(), run_manifest=None, revision=None, branch=
               "target": target, "revision": revision, "branch": branch, "repository": repository,
               "files_scanned": local["files_scanned"], "imports": imports, "findings": observations,
               "groups": [], "errors": errors}
-    if "container_coverage" in local:
-        report["container_coverage"] = local["container_coverage"]
+    for key in ("container_coverage", "parser_coverage"):
+        if key in local:
+            report[key] = local[key]
     for key in ("image_targets", "image_archives"):
         if key in local:
             report[key] = local[key]

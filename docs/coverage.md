@@ -19,7 +19,7 @@ Use the [detection rule reference](detection-rules.md) to look up an emitted ID,
 | Kubernetes | Offline Checkov (`3.2.495+crab.1`, upstream 3.2.495 checks) reports `CKV_K8S_21` on a ConfigMap in the default namespace. The [corrected ConfigMap](../tests/fixtures/checkov/corrected/configmap.yaml) produces zero Kubernetes findings. | Literal manifests only in this test; Helm templates were not rendered and no cluster was queried. |
 | CloudFormation | The same engine reports `CKV_AWS_21` on an S3 bucket with suspended versioning. The [corrected template](../tests/fixtures/checkov/corrected/bucket.yaml) removes that finding. | This verifies the literal versioning property, not other bucket checks, unresolved parameters or deployed AWS state. |
 | Dockerfile | Final explicit `USER` in `Dockerfile`, `Dockerfile.*` and `*.Dockerfile`; pinned Checkov findings retain their upstream IDs. | A missing or unresolved final user is unknown, not evidence of root. |
-| Compose | Service-scoped privileged mode, socket mounts, host namespaces and explicit capability additions. | Requires the `compose` extra. Checks declarations, not the result of interpolation or merging deployment files. |
+| Compose | Service-scoped privileged mode, Docker and runtime socket mounts, writable sensitive host paths, device passthrough and broad device cgroup rules, disabled seccomp, AppArmor or SELinux confinement, explicit root, host namespaces, explicit capability additions and administrative ports published on all interfaces. Opt-in `--compose-hardening` checks report missing `no-new-privileges`, read-only root filesystems and CPU or memory limits. | Requires the `compose` extra. Checks declarations, not the result of interpolation or merging deployment files. Relative host paths are not resolved against the project directory. |
 | Image discovery | Dockerfile stages, external COPY sources and Compose services retain line-level evidence in `image_targets`. | Dynamic values and heredoc bodies can remain unresolved. Use `--discover-images` to require local matches. |
 | Docker and OCI archives | [Local exports](integrations.md#offline-image-discovery-and-archive-scanning) support Linux runtime-user checks, offline Trivy advisories and a single-image Syft SBOM. | Nested indexes and zstd layers are unsupported. Image secret coverage is reported separately as unsupported. |
 
@@ -27,6 +27,10 @@ Use the [detection rule reference](detection-rules.md) to look up an emitted ID,
 in JSON. `complete` with zero findings means evaluated; `skipped` means no applicable file or no archive
 supplied; `partial` records why the scope could not be fully evaluated and sets exit 2 even when another
 scope found a risk. Counts precede policy filtering. Checkov and Trivy keep their separate `imports` entries.
+`parser_coverage` records the parser-backed SQL, Mojo and Jinja families the same way. `skipped` with
+`parser_not_installed` or `grammar_not_configured` means applicable files were present but not read; it
+fails the scan only with `--engines all`. Reports then say coverage is incomplete, SARIF adds a
+`coverage/skipped` notification, and the server's scan page lists the family under Coverage.
 See the [rule catalog](detection-rules.md), [mixed scan/CI fixture](../tests/test_container_scan.py),
 [live Checkov regression](../tests/test_live_infrastructure.py) and [network-isolated harness](../tests/deployment/smoke.py).
 

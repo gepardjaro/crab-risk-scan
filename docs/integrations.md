@@ -147,10 +147,10 @@ Paths in imported reports are checked without touching the file system. An absol
 | `--bandit` | Bandit JSON with results and errors | Keeps test_id, confidence and byte extent |
 | `--opengrep` | Opengrep native JSON with version, results and errors | Use the packaged pack (`crab-risk-scan rules`) or a trusted external pack |
 | `--osv` | OSV-Scanner JSON with lockfile sources | Keeps advisory IDs and aliases |
-| `--trivy` | Trivy schema 2 filesystem JSON with language-package results | Use `--scanners vuln --pkg-types library` |
+| `--trivy` | Trivy schema 2 filesystem JSON with language-package results (`ArtifactType` `filesystem`, or `repository` for a Git working tree) | Use `--scanners vuln --pkg-types library` |
 | `--trivy-image` | Trivy schema 2 `container_image` JSON | Requires one manifest digest in `Metadata.RepoDigests` |
 | `--gitleaks` | Gitleaks v8 JSON array | Secret values, matches and commit metadata are discarded |
-| `--checkov` | Checkov JSON block or array of framework blocks | Imports failed checks and [coverage by framework](coverage.md#checkov-framework-coverage); parsing errors mark the input partial |
+| `--checkov` | Checkov JSON block or array of framework blocks | Imports failed checks and [coverage by framework](coverage.md#checkov-framework-coverage); parsing errors mark the input partial. Characters in `resource` outside letters, digits, spaces and `.:/@+[]"'=()-` become `_` (512 characters at most), e.g. GitHub Actions workflow names. A `file_line_range` starting at 0 is a file-level result without a line |
 | `--shellcheck` | ShellCheck JSON array | Imports a security-relevant subset |
 | `--psscriptanalyzer` | JSON from the packaged exporter | `pwsh -NoProfile -File "$(dirname "$(crab-risk-scan rules)")/engines/psscriptanalyzer.ps1" "$TARGET" ps.json -ModuleManifest "$TRUSTED_PSSA_MANIFEST"` |
 | `--sarif` | SARIF 2.1.0 from any producer | Normalized into findings by rule ID, level and location |
@@ -196,7 +196,7 @@ If a supplied trace is malformed, refers outside the checkout, or lacks a source
 
 ## Pinch parsers
 
-Install `python -m pip install '.[pinch]'` from the trusted scanner checkout. PostgreSQL parsing uses SQLFluff 4.2.0. For Mojo, pass the absolute path to a compiled trusted grammar with `--mojo-grammar`. CI builds commit `99fe918e69f087f910ef3b11eba31eb0d7e54edf` of HerringtonDarkholme/tree-sitter-mojo and uses py-tree-sitter 0.25.2. Keep the library outside the scanned snapshot. A missing parser, a missing grammar or unsupported syntax gives exit 2 for eligible files.
+Install `python -m pip install '.[pinch]'` from the trusted scanner checkout. PostgreSQL parsing uses SQLFluff 4.2.0. For Mojo, pass the absolute path to a compiled trusted grammar with `--mojo-grammar`. CI builds commit `99fe918e69f087f910ef3b11eba31eb0d7e54edf` of HerringtonDarkholme/tree-sitter-mojo and uses py-tree-sitter 0.25.2. Keep the library outside the scanned snapshot. Unsupported syntax gives exit 2 for eligible files. A missing parser or grammar is recorded as skipped in `parser_coverage`, and fails the scan only with `--engines all`.
 
 ```sh
 cc -O2 -fPIC -Isrc -c src/parser.c -o parser.o

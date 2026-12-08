@@ -18,6 +18,20 @@ else:
     VALIDATOR = Draft202012Validator(json.loads(
         files("crab_risk_scan").joinpath("schemas/report-v3.schema.json").read_bytes()))
 
+FIXTURES = Path(__file__).resolve().parent / "fixtures" / "compose"
+HARDENING = ("--compose-hardening", "all", "--compose-admin-ports", "22,3389")
+
+
+def marked(path, *rows):
+    """(rule, service, line) rows; a text marker names the first line that contains it."""
+    lines = path.read_text(encoding="utf-8").splitlines()
+    return sorted((f"CRAB-COMPOSE-{rule}", service,
+                   next(number for number, line in enumerate(lines, 1) if marker in line)) for rule, service, marker in rows)
+
+
+def rows(report):
+    return sorted((f["rule"], f["resource"], f["line"]) for f in report["findings"])
+
 
 class ContainerScanTests(unittest.TestCase):
     def setUp(self):
@@ -98,6 +112,77 @@ class ContainerScanTests(unittest.TestCase):
             for row in report["container_coverage"].values():
                 self.assertEqual(row["status"], "partial")
                 self.assertTrue(row["reasons"])
+
+    def test_compose_fixtures_through_scan_and_ci(self):
+        unsafe = FIXTURES / "unsafe" / "compose.yaml"
+        self.compose.write_bytes(unsafe.read_bytes())
+        found = marked(unsafe, ("005", "agent", "/etc:/host/etc:rw"), ("005", "agent", "source: /var/lib/docker"),
+                       ("006", "agent", "containerd.sock"), ("007", "agent", "/dev/kmsg"), ("008", "agent", "a *:* rwm"),
+                       ("009", "agent", "seccomp=unconfined"), ("010", "agent", "user: root"),
+                       ("011", "agent", '"2222:22"'), ("011", "agent", "target: 3389"))
+        for report in self.commands(1):
+            self.assertEqual(rows(report), found)
+            self.assertNotIn("settings", report["container_coverage"]["compose"])
+        hardened = sorted(found + marked(unsafe, *((rule, "agent", "agent:") for rule in ("012", "013", "014", "015"))))
+        for report in self.commands(1, *HARDENING):
+            self.assertEqual(rows(report), hardened)
+            self.assertEqual({f["severity"] for f in report["findings"] if f["rule"] >= "CRAB-COMPOSE-012"}, {"low"})
+            self.assertEqual(report["container_coverage"]["compose"]["settings"],
+                             {"hardening": ["cpu-limit", "memory-limit", "no-new-privileges", "read-only"],
+                              "admin_ports": ["22", "3389"]})
+        self.compose.write_bytes((FIXTURES / "corrected" / "compose.yaml").read_bytes())
+        for args in ((), HARDENING):
+            for report in self.commands(0, *args):
+                self.assertEqual(report["findings"], [])
+        # The opt-in checks alone decide this service.
+        hardening = FIXTURES / "hardening" / "compose.yaml"
+        self.compose.write_bytes(hardening.read_bytes())
+        self.commands(0)
+        for report in self.commands(1, "--compose-hardening", "all"):
+            self.assertEqual(rows(report), marked(hardening, *((rule, "worker", "worker:")
+                                                               for rule in ("012", "013", "014", "015"))))
+        for flag, value in (("--compose-hardening", "everything"), ("--compose-admin-ports", "70000")):
+            run = subprocess.run([sys.executable, "-m", "crab_risk_scan", "scan", str(self.repo), flag, value],
+                                 capture_output=True, text=True)
+            self.assertEqual(run.returncode, 2)
+            self.assertIn(flag, run.stderr)
+
+    def scan(self, *args):
+        out = self.work / "report.json"
+        run = subprocess.run([sys.executable, "-m", "crab_risk_scan", "scan", str(self.repo), "--engines", "none",
+                              "--offline", "--repository", "https://example.test/repo", "--output", str(out),
+                              *map(str, args)], capture_output=True, text=True)
+        report = json.loads(out.read_bytes())
+        return run.returncode, report
+
+    def test_check_switched_off_in_head_cannot_verify_a_fix(self):
+        self.compose.write_text("services:\n  web:\n    privileged: true\n")
+        status, base = self.scan("--compose-hardening", "read-only")
+        self.assertEqual((status, [f["rule"] for f in base["findings"]]), (1, ["CRAB-COMPOSE-001", "CRAB-COMPOSE-013"]))
+        baseline = self.work / "base.json"
+        baseline.write_text(json.dumps(base))
+        self.compose.write_text("services:\n  web:\n    privileged: false\n")
+        status, head = self.scan("--new-since", baseline)
+        self.assertEqual(status, 0)
+        comparison = head["comparison"]
+        self.assertEqual([f["rule"] for f in comparison["fixed"]], ["CRAB-COMPOSE-001"])
+        self.assertEqual([f["rule"] for f in comparison["unverified"]], ["CRAB-COMPOSE-013"])
+
+    def test_exception_survives_inserted_lines_for_a_new_rule(self):
+        service = "services:\n  web:\n    volumes:\n      - /etc:/host/etc\n"
+        self.compose.write_text(service)
+        status, first = self.scan()
+        finding, = first["findings"]
+        self.assertEqual((status, finding["rule"], finding["line"]), (1, "CRAB-COMPOSE-005", 4))
+        exceptions = self.work / "exceptions.json"
+        exceptions.write_text(json.dumps({"version": 2, "exceptions": [
+            {"fingerprint": finding["fingerprint"], "status": "accepted", "reason": "Reviewed fixture",
+             "reviewer": "maintainer"}]}))
+        self.compose.write_text("# Reviewed host mount.\nx-note: unrelated\n" + service)
+        status, second = self.scan("--exceptions", exceptions)
+        moved, = second["findings"]
+        self.assertEqual((status, moved["line"], moved["fingerprint"], moved["suppressed"]),
+                         (0, 6, finding["fingerprint"], True))
 
     def test_discovery_pins_sources_and_deduplicates(self):
         digest = write_image_archive(self.archive, "1000")

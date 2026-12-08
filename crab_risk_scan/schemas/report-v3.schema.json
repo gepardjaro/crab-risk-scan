@@ -26,8 +26,17 @@
       "required": ["dockerfile", "compose", "image-config"],
       "properties": {
         "dockerfile": {"$ref": "#/$defs/containerScope"},
-        "compose": {"$ref": "#/$defs/containerScope"},
+        "compose": {"$ref": "#/$defs/composeScope"},
         "image-config": {"$ref": "#/$defs/containerScope"}
+      }
+    },
+    "parser_coverage": {
+      "type": "object", "additionalProperties": false,
+      "required": ["sql", "mojo", "jinja"],
+      "properties": {
+        "sql": {"$ref": "#/$defs/containerScope"},
+        "mojo": {"$ref": "#/$defs/containerScope"},
+        "jinja": {"$ref": "#/$defs/containerScope"}
       }
     },
     "imports": {"type": "array", "items": {"$ref": "#/$defs/import"}},
@@ -88,6 +97,26 @@
         "findings": {"type": "integer", "minimum": 0},
         "reasons": {"type": "array", "uniqueItems": true, "items": {"$ref": "#/$defs/identifier"}},
         "image_digest": {"type": "string", "pattern": "^sha256:[0-9a-f]{64}(?!\\n)$"}
+      }
+    },
+    "composeScope": {
+      "type": "object", "additionalProperties": false,
+      "required": ["status", "targets", "findings", "reasons"],
+      "properties": {
+        "status": {"enum": ["complete", "skipped", "partial"]},
+        "targets": {"type": "integer", "minimum": 0},
+        "findings": {"type": "integer", "minimum": 0},
+        "reasons": {"type": "array", "uniqueItems": true, "items": {"$ref": "#/$defs/identifier"}},
+        "settings": {
+          "type": "object", "additionalProperties": false,
+          "required": ["hardening", "admin_ports"],
+          "properties": {
+            "hardening": {"type": "array", "uniqueItems": true,
+                          "items": {"enum": ["cpu-limit", "memory-limit", "no-new-privileges", "read-only"]}},
+            "admin_ports": {"type": "array", "uniqueItems": true, "maxItems": 64,
+                            "items": {"type": "string", "pattern": "^[0-9]{1,5}(-[0-9]{1,5})?(?!\\n)$"}}
+          }
+        }
       }
     },
     "level": {"enum": ["critical", "high", "medium", "low", "info", "unknown"]},
