@@ -3,7 +3,7 @@ import { Link, useParams, useSearchParams } from "react-router";
 import type { Finding, ScanSummary } from "../api/types";
 import { useAuth } from "../auth/AuthContext";
 import { FindingDetail } from "../components/FindingDetail";
-import { SeverityInline } from "../components/scans";
+import { CoverageMarker, SeverityInline } from "../components/scans";
 import { Drawer, ErrorMessage, Loading, StatusBadge } from "../components/ui";
 import { formatDate, shortId } from "../lib/format";
 import { useAsync } from "../lib/useAsync";
@@ -14,7 +14,8 @@ function ScanCard({ label, scan }: { label: string; scan: ScanSummary }) {
     <div className="card">
       <h2>{label}</h2>
       <p>
-        <Link to={`/scans/${encodeURIComponent(String(scan.id))}`}>Scan #{scan.id}</Link> <StatusBadge status={scan.status} />
+        <Link to={`/scans/${encodeURIComponent(String(scan.id))}`}>Scan #{scan.id}</Link> <StatusBadge status={scan.status} />{" "}
+        <CoverageMarker scan={scan} />
       </p>
       <p className="muted">
         <span className="mono">{shortId(scan.revision)}</span> {scan.branch ?? ""} · {formatDate(scan.created_at)}

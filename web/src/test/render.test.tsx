@@ -1,9 +1,15 @@
 import { render, screen, waitFor } from "@testing-library/react";
+import { MemoryRouter, Outlet, Route, Routes } from "react-router";
 import { describe, expect, it } from "vitest";
 import { SeverityCards } from "../components/charts";
+import { CoverageMarker, ScanTable } from "../components/scans";
 import { ExternalLink } from "../components/ui";
 import { safeHref } from "../lib/safe";
-import type { ScanDetail } from "../api/types";
+import type { Project, ScanDetail, ScanSummary } from "../api/types";
+import { AuthProvider } from "../auth/AuthContext";
+import Compare from "../pages/Compare";
+import Dashboard from "../pages/Dashboard";
+import ProjectOverview from "../pages/ProjectOverview";
 import Projects from "../pages/Projects";
 import { Coverage } from "../pages/ScanDetail";
 import { ADMIN, MEMBER, fakeClient, jsonResponse, renderRoute } from "./helpers";
@@ -89,5 +95,103 @@ describe("scan coverage", () => {
   it("stays empty without inputs or applicable built-in families", () => {
     render(<Coverage scan={scan({ sql: skipped, mojo: skipped, jinja: skipped })} />);
     expect(screen.getByText("No engines or imports were recorded.")).toBeInTheDocument();
+  });
+});
+
+describe("scan coverage marker", () => {
+  const counts = { critical: 0, high: 0, medium: 0, low: 0, info: 0, unknown: 0 };
+  const categories = { sast: 0, secrets: 0, iac: 0, sca: 0, container: 0 };
+  const summary = (id: number, extra: Partial<ScanSummary> = {}): ScanSummary => ({
+    id,
+    project: "demo",
+    revision: null,
+    branch: "main",
+    source: "upload",
+    status: "passed",
+    created_at: "2026-01-01T00:00:00Z",
+    counts,
+    categories,
+    total: 0,
+    suppressed: 0,
+    new: 0,
+    policy: { passed: true, violations: [] },
+    ...extra,
+  });
+  const marker = () => screen.queryByText("coverage incomplete");
+  const breakdown = { counts, categories, policy: { passed: 1, failed: 0, incomplete: 0 }, trend: [], top_rules: [], top_packages: [] };
+
+  it("marks a passed scan whose coverage is incomplete", () => {
+    render(<CoverageMarker scan={summary(1, { coverage_complete: false })} />);
+    expect(marker()).toHaveClass("badge", "badge-partial");
+    expect(marker()).toHaveAttribute("title", expect.stringMatching(/^Coverage incomplete/));
+  });
+
+  it.each([true, null, undefined])("shows nothing for coverage_complete %s", (value) => {
+    render(<CoverageMarker scan={summary(1, { coverage_complete: value })} />);
+    expect(marker()).toBeNull();
+  });
+
+  it("does not repeat the incomplete status of a scan with errors", () => {
+    render(<CoverageMarker scan={summary(1, { status: "incomplete", coverage_complete: false })} />);
+    expect(marker()).toBeNull();
+  });
+
+  it("marks only the affected rows of a scan table", () => {
+    render(
+      <MemoryRouter>
+        <ScanTable scans={[summary(1, { coverage_complete: false }), summary(2, { coverage_complete: true }), summary(3)]} />
+      </MemoryRouter>,
+    );
+    expect(screen.getAllByText("coverage incomplete")).toHaveLength(1);
+    expect(marker()?.closest("tr")).toHaveTextContent("#1");
+  });
+
+  it("shows a notice on the scan detail coverage section", () => {
+    const scan = { ...summary(1, { coverage_complete: false }), imports: [], errors: [], tool: { name: "crab-risk-scan", version: "9.9.9" } } as unknown as ScanDetail;
+    const { rerender } = render(<Coverage scan={scan} />);
+    expect(screen.getByText(/^Coverage is incomplete/)).toBeInTheDocument();
+    rerender(<Coverage scan={{ ...scan, coverage_complete: true }} />);
+    expect(screen.queryByText(/^Coverage is incomplete/)).not.toBeInTheDocument();
+    rerender(<Coverage scan={{ ...scan, status: "incomplete" }} />);
+    expect(screen.queryByText(/^Coverage is incomplete/)).not.toBeInTheDocument();
+  });
+
+  it("marks the compared scans", async () => {
+    const body = { base: summary(1, { coverage_complete: true }), head: summary(2, { coverage_complete: false }), new: [], fixed: [], unverified: [], unchanged: 0 };
+    const { client } = fakeClient(() => jsonResponse(body));
+    renderRoute(<Compare />, { path: "/scans/:id/compare", url: "/scans/2/compare?base=1", client, user: ADMIN });
+    expect(await screen.findByText("coverage incomplete")).toBeInTheDocument();
+    expect(screen.getAllByText("coverage incomplete")).toHaveLength(1);
+    expect(marker()?.closest(".card")).toHaveTextContent("Head");
+  });
+
+  it("marks the latest scan on the dashboard and the projects list", async () => {
+    const latest = summary(1, { coverage_complete: false });
+    const dashboard = fakeClient(() => jsonResponse({ ...breakdown, projects: 1, scans: 1, projects_summary: [{ key: "demo", name: "Demo", latest_scan: latest }] }));
+    const { unmount } = renderRoute(<Dashboard />, { path: "/", url: "/", client: dashboard.client, user: ADMIN });
+    expect(await screen.findByText("coverage incomplete")).toBeInTheDocument();
+    unmount();
+    const projects = fakeClient(() => jsonResponse({ items: [{ key: "demo", name: "Demo", repository_url: null, latest_scan: latest, role: "viewer" }], total: 1 }));
+    renderRoute(<Projects />, { path: "/projects", url: "/projects", client: projects.client, user: MEMBER });
+    expect(await screen.findByText("coverage incomplete")).toBeInTheDocument();
+  });
+
+  it("marks the latest scan on the project overview", async () => {
+    const latest = summary(1, { coverage_complete: false });
+    const project = { key: "demo", name: "Demo", repository_url: null, default_branch: "main", latest_scan: latest, role: "viewer" } satisfies Project;
+    const { client } = fakeClient(() => jsonResponse({ ...breakdown, project: "demo", latest_scan: latest, recent_scans: [latest] }));
+    render(
+      <MemoryRouter initialEntries={["/projects/demo"]}>
+        <AuthProvider client={client} initialUser={MEMBER}>
+          <Routes>
+            <Route path="/projects/:key" element={<Outlet context={{ project, reloadProject: () => undefined }} />}>
+              <Route index element={<ProjectOverview />} />
+            </Route>
+          </Routes>
+        </AuthProvider>
+      </MemoryRouter>,
+    );
+    // Facts, policy status and the recent scans table each mark the latest scan.
+    await waitFor(() => expect(screen.getAllByText("coverage incomplete")).toHaveLength(3));
   });
 });

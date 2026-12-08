@@ -69,6 +69,8 @@ export interface ScanSummary {
   branch: string | null;
   source: string | null;
   status: "passed" | "failed" | "incomplete";
+  /** Same rule as the report's coverage summary; null while the server has not processed the scan, absent on older servers. */
+  coverage_complete?: boolean | null;
   created_at: string;
   counts: SeverityCounts;
   categories: CategoryCounts;

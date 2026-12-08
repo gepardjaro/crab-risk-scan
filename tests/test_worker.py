@@ -331,7 +331,7 @@ class WorkerUnitTests(unittest.TestCase):
     @staticmethod
     def server_args(server, **extra):
         values = dict(server=server, token="crab_synthetic_TOKEN", allow_insecure_server=False, name=None, once=True,
-                      poll_interval=1, allow_git=False, scan_root=[], git_host=[], timeout=10, network_policy=[])
+                      poll_interval=1, allow_git=False, scan_root=[], git_host=[], timeout=10, network_policy=[], engine_manifest=None)
         values.update(extra)
         return argparse.Namespace(**values)
 

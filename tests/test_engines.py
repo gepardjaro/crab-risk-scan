@@ -614,12 +614,12 @@ class IsolationTests(Folder):
     @unittest.skipIf(os.name == "nt", "POSIX signals")
     def test_sigterm_during_cleanup_does_not_cut_it_short(self):
         temp = self.run_driver(
-            "rmtree = engines.shutil.rmtree\n"
-            "def slow(path, **kwargs):\n"
+            "cleanup = tempfile.TemporaryDirectory.cleanup\n"
+            "def slow(folder):\n"
             "    open(sys.argv[1] + '/removing', 'w').write('1')\n"
             "    time.sleep(1)\n"
-            "    rmtree(path, **kwargs)\n"
-            "engines.shutil.rmtree = slow\n"
+            "    cleanup(folder)\n"
+            "tempfile.TemporaryDirectory.cleanup = slow\n"
             "with engines.stop_on_signals():\n"
             "    with engines.temporary_directory('crab-run-') as run:\n"  # the outermost tree: nothing retries
             "        open(run + '/report.json', 'w').write('{}')\n"
