@@ -40,9 +40,12 @@ def framework_report():
 
 EXECUTIVE_KEYS = {"variant", "meta", "metaRows", "policy", "posture", "metrics", "frameworkHeaders", "frameworks",
                   "recommendations", "findings", "top", "executiveTop", "labels"}
-TECHNICAL_KEYS = {"variant", "meta", "metaRows", "policy", "posture", "metrics", "frameworkHeaders", "frameworks",
-                  "recommendations", "executiveTop", "counts", "coverage", "coverage_complete", "comparison",
+TECHNICAL_KEYS = {"variant", "meta", "metaRows", "policy", "posture", "frameworkHeaders", "frameworks",
+                  "recommendations", "counts", "coverage", "coverage_complete", "comparison",
                   "exceptions", "errors", "inventory", "findings", "top", "priorityLimit", "labels"}
+TECHNICAL_FINDING_KEYS = {"severity", "severityRank", "riskRank", "category", "categoryLabel", "kind", "kindLabel",
+                          "rule", "title", "location", "message", "details", "signals", "status", "suppressed",
+                          "fingerprint", "help", "search"}
 
 
 def crab_data(page):
@@ -395,8 +398,6 @@ class HtmlTests(unittest.TestCase):
             self.assertEqual(set(finding), {"severity", "title", "categoryLabel", "signals"})
         self.assertEqual(set(data["policy"]),
                          {"status", "headline", "minimum_severity", "actionable", "suppressed", "violations"})
-        for key in ("expired_exceptions", "stale_exceptions", "source", "disabled_findings"):
-            self.assertNotIn(key, data["policy"])
         self.assertEqual(set(data["meta"]), {"target", "tool", "tool_version"})
 
     def test_executive_payload_covers_what_the_script_reads(self):
@@ -424,7 +425,7 @@ class HtmlTests(unittest.TestCase):
         self.assertIsNotNone(data["inventory"])
         self.assertTrue({"findings", "top", "priorityLimit", "counts", "coverage", "comparison", "exceptions",
                          "errors", "inventory", "labels"} <= set(reads))
-        self.assertLessEqual(set(reads), set(data))
+        self.assertEqual(set(reads), set(data))
         for key, nested in reads.items():
             with self.subTest(key=key):
                 value = data[key]
@@ -432,6 +433,23 @@ class HtmlTests(unittest.TestCase):
                 for item in items:
                     if isinstance(item, dict):
                         self.assertLessEqual(nested, set(item))
+
+    def test_technical_finding_views_exceptions_and_order(self):
+        # script_reads() does not follow callback or helper parameters, so pin these fields directly.
+        report = load()
+        data = crab_data(reports.render(report, "html").decode("utf-8"))
+        self.assertEqual(len(data["findings"]), len(report["findings"]))
+        for view in data["findings"]:
+            self.assertEqual(set(view), TECHNICAL_FINDING_KEYS)
+        index = {finding["fingerprint"]: position for position, finding in enumerate(report["findings"])}
+        expected = [index[finding["fingerprint"]] for finding in summary.top_risks(report)]
+        self.assertNotEqual(expected, sorted(expected))
+        self.assertEqual(data["top"], expected)
+        self.assertEqual([data["findings"][i]["riskRank"] for i in data["top"]], list(range(len(expected))))
+        self.assertTrue(data["exceptions"])
+        for row in data["exceptions"]:
+            label = summary.EXCEPTION_LABELS.get(row["status"], row["status"])
+            self.assertEqual(row["statusLabel"], label + ("" if row["suppressed"] else " (not applied)"))
 
     def test_executive_html_embeds_no_finding_locations(self):
         report = load()
@@ -471,8 +489,9 @@ class HtmlTests(unittest.TestCase):
         self.assertEqual([f["title"] for f in data["findings"]], expected)
         self.assertIn("gosec/G204", expected)
         markdown = reports.render(report, "markdown", template="executive").decode("utf-8")
-        for title in expected:
-            self.assertIn(title, markdown)
+        section = markdown[markdown.index("## Top risks"):]
+        positions = [section.index(title) for title in expected]
+        self.assertEqual(positions, sorted(positions))
 
     def test_executive_size_does_not_grow_with_findings(self):
         report = load()

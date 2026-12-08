@@ -6,11 +6,13 @@ as ``\\u003c``, ``\\u003e`` and ``\\u0026``. The inline script builds the page w
 DOM APIs and ``textContent`` only. A Content-Security-Policy meta tag allows
 exactly the inline script and stylesheet by SHA-256 hash and nothing else.
 
-The technical variant embeds the full dataset the page renders: every finding,
-coverage, comparison, exceptions, errors and inventory. The executive variant
-embeds only the summary it shows: header, policy banner, posture, metrics,
-frameworks, recommendations and reduced views of the top risks, with no finding
-locations, fingerprints, errors, coverage rows or inventory.
+Both variants embed the header, policy banner, posture, frameworks and
+recommendations. The technical variant adds the full dataset its page renders:
+every finding, coverage, comparison, exceptions, errors and inventory. The
+executive variant adds only what its summary shows: key metrics and reduced
+views of the top risks, with no finding locations, fingerprints, errors,
+coverage rows or inventory, and with meta, policy and posture trimmed to the
+keys its page reads.
 """
 import base64
 import hashlib
@@ -21,8 +23,6 @@ from . import summary
 
 EXECUTIVE_TOP = 10
 PRIORITY_LIMIT = 25
-# Policy keys the banner reads; the rest, such as exception fingerprints, stay out of the executive page.
-EXECUTIVE_POLICY_KEYS = ("status", "headline", "minimum_severity", "actionable", "suppressed", "violations")
 
 STYLE = """
 :root{--bg:#f6f7f9;--fg:#1d2330;--muted:#5b6475;--card:#fff;--line:#d9dde5;--accent:#2457c5;
@@ -568,12 +568,30 @@ def technical_payload(report, model):
 
 def executive_payload(model):
     views = [executive_view(finding) for finding in model["top"][:EXECUTIVE_TOP]]
+    counts = model["counts"]
+    found = model["signals"]
+    metrics = [
+        ["Open findings", str(counts["total"])],
+        ["Critical and high", str(counts["severity"]["critical"] + counts["severity"]["high"])],
+        ["Known exploited (KEV)", str(found["kev"])],
+        ["Malicious packages", str(found["malicious"])],
+        ["Exposed secrets", str(found["secrets"])],
+        ["Fix available", str(found["fixable"])],
+        ["New since base", str(found["new"]) if model["comparison"] else "not compared"],
+        ["Suppressed by exception", str(counts["suppressed"])],
+        ["Scanner coverage", f"{model['complete_inputs']} of {model['input_count']} inputs complete"],
+    ]
+    # Allow-lists of the keys the executive page reads. The rest, such as repository, revision and
+    # exception fingerprints in the policy, stay out of the executive page.
     return {
         "meta": {key: model["meta"][key] for key in ("target", "tool", "tool_version")},
-        "policy": {key: model["policy"][key] for key in EXECUTIVE_POLICY_KEYS},
+        "policy": {key: model["policy"][key]
+                   for key in ("status", "headline", "minimum_severity", "actionable", "suppressed", "violations")},
         "posture": {key: model["posture"][key] for key in ("rating", "label", "description")},
+        "metrics": metrics,
         "findings": views,
         "top": list(range(len(views))),
+        "executiveTop": EXECUTIVE_TOP,
         "labels": {"severity": summary.SEVERITY_LABELS},
     }
 
@@ -596,31 +614,16 @@ def payload(report, variant, generated_at):
                           "incomplete": "Scan incomplete. Errors occurred, so the result is not conclusive."}[
         policy["status"]]
     model = {**model, "policy": policy}
-    counts = model["counts"]
-    found = model["signals"]
-    metrics = [
-        ["Open findings", str(counts["total"])],
-        ["Critical and high", str(counts["severity"]["critical"] + counts["severity"]["high"])],
-        ["Known exploited (KEV)", str(found["kev"])],
-        ["Malicious packages", str(found["malicious"])],
-        ["Exposed secrets", str(found["secrets"])],
-        ["Fix available", str(found["fixable"])],
-        ["New since base", str(found["new"]) if model["comparison"] else "not compared"],
-        ["Suppressed by exception", str(counts["suppressed"])],
-        ["Scanner coverage", f"{model['complete_inputs']} of {model['input_count']} inputs complete"],
-    ]
     data = {
         "variant": variant,
         "meta": meta,
         "metaRows": meta_rows,
         "policy": policy,
         "posture": model["posture"],
-        "metrics": metrics,
         "frameworkHeaders": summary.FRAMEWORK_HEADERS,
         "frameworks": model["frameworks"],
         "recommendations": [{"label": summary.TOPIC_LABELS[r["topic"]], "count": r["count"], "text": r["text"]}
                             for r in model["recommendations"]],
-        "executiveTop": EXECUTIVE_TOP,
     }
     if variant == "executive":
         data.update(executive_payload(model))
