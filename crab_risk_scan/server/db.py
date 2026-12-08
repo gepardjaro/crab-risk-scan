@@ -296,13 +296,23 @@ def make_engine(url):
     return engine
 
 
+# Arbitrary constant key for the PostgreSQL advisory lock that serializes schema creation across instances.
+SCHEMA_LOCK = 0x43524142
+
+
 def initialize(engine):
     """Create missing tables and record the schema version. Refuses newer databases."""
-    try:
-        Base.metadata.create_all(engine)
-    except OperationalError:
-        # Another instance created the tables concurrently; a second pass sees them.
-        Base.metadata.create_all(engine)
+    if engine.dialect.name == "postgresql":
+        # Concurrent CREATE TABLE races on the catalog (UniqueViolation), so instances take turns.
+        with engine.begin() as connection:
+            connection.exec_driver_sql(f"SELECT pg_advisory_xact_lock({SCHEMA_LOCK})")
+            Base.metadata.create_all(connection)
+    else:
+        try:
+            Base.metadata.create_all(engine)
+        except OperationalError:
+            # Another instance created the tables concurrently; a second pass sees them.
+            Base.metadata.create_all(engine)
     factory = sessionmaker(engine, expire_on_commit=False)
     with factory() as session:
         info = session.scalar(select(SchemaInfo).where(SchemaInfo.id == 1).with_for_update())
