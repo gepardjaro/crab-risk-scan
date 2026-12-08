@@ -427,6 +427,12 @@ class Ownership:
                 "owners": [], "counts": dict.fromkeys(COUNT_KEYS, 0)}
 
     def assign(self, finding):
+        if finding.get("rendered_compose"):
+            name = finding.get("resource")
+            if name in self.owners:
+                return {"service": "matched", "services": [name], "owners": list(self.owners[name]),
+                        "owner_source": "service_map"}
+            return {"service": "unmatched", "services": [], "owners": [], "owner_source": None}
         path = finding.get("path")
         if not isinstance(path, str) or not path or finding.get("image_digest"):
             return no_path()

@@ -9,7 +9,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from . import engines, integrity, netpolicy, ownership, rawreports, reports
+from . import engines, integrity, netpolicy, ownership, rawreports, rendered_compose, reports
 from .compose import (DEFAULT_ADMIN_PORTS, ComposeSettings, inspect_compose, is_compose, parse_admin_ports,
                       parse_hardening)
 from .evidence import LEVELS, token
@@ -76,6 +76,8 @@ class ScanOptions:
     image_sbom: bool = False
     network_policy: netpolicy.NetworkPolicy | None = None
     compose: ComposeSettings = field(default_factory=ComposeSettings)
+    compose_rendered: Path | None = None
+    compose_metadata: dict | None = None
     engine_manifest: integrity.Manifest | None = None
     ownership: "ownership.Settings | None" = None  # quoted: the field name shadows the module in the class body
     keep_raw: Path | None = None
@@ -356,6 +358,12 @@ def add_scan_arguments(parser):
                         help="expected immutable manifest digest or Docker config ID of the base")
     parser.add_argument("--discover-images", action="store_true",
                         help="require local archive coverage for all discovered image references")
+    parser.add_argument("--compose-rendered", type=Path, metavar="FILE",
+                        help="explicit pre-rendered Compose deployment outside the scanned checkout")
+    parser.add_argument("--compose-deployment", metavar="ID", help="stable identity of the rendered deployment")
+    parser.add_argument("--compose-profile", action="append", default=[], metavar="NAME",
+                        help="record selected profiles (repeatable); no profile resolution is performed")
+    parser.add_argument("--compose-provenance", metavar="ID", help="optional nonsecret provenance label")
     parser.add_argument("--compose-hardening", type=compose_hardening, default=frozenset(), metavar="CHECKS",
                         help="also check Compose services for missing hardening: all or a comma list of "
                              "no-new-privileges, read-only, memory-limit, cpu-limit (default: off)")
@@ -495,6 +503,9 @@ def options_from_args(args):
         kev=args.kev, offline=args.offline, cache_dir=args.cache_dir, engine_paths=paths,
         engine_timeout=args.engine_timeout, mojo_grammar=grammar, network_policy=policy,
         compose=ComposeSettings(args.compose_hardening, args.compose_admin_ports),
+        compose_rendered=args.compose_rendered,
+        compose_metadata=rendered_compose.settings(args.compose_rendered, args.compose_deployment,
+                                                   args.compose_profile, args.compose_provenance),
         ownership=ownership_settings(args), keep_raw=keep_raw,
         engine_manifest=load_engine_manifest(args.engine_manifest, directory, conflicts=bool(paths)))
 
@@ -603,6 +614,9 @@ def execute(options):
     images = Inventory()
     local = scan(root, grammar=options.mojo_grammar, strict=options.engines == "all",
                  compose=options.compose, images=images, discover_images=options.discover_images)
+    if options.compose_rendered is not None:
+        metadata = options.compose_metadata or rendered_compose.settings(options.compose_rendered, None, [], None)
+        rendered_compose.analyze(options.compose_rendered, root, metadata, options.compose, local)
     sboms = {}
     inventory = options.inventory
     raw_error = None

@@ -148,7 +148,8 @@ def compare(base, head, kept, identified):
     if not same_digest and not (len(old_names) == 1 and old_names == new_names):
         return empty
     # A failed/incomplete scan or a filtered base cannot establish safe absence or suppress new risks.
-    if (any(error != {"reason": "image_baseline_unverified"} for error in base.get("errors", []))
+    if (any(error not in ({"reason": "image_baseline_unverified"}, {"reason": "rendered_compose_baseline_unverified"})
+            for error in base.get("errors", []))
             or head.get("errors") or base.get("policy", {}).get("disabled_findings")):
         return empty
     config = (old.get("configuration") == new.get("configuration") == "complete"

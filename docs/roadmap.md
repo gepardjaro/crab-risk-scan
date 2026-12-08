@@ -30,6 +30,10 @@ Schema 3 remains the report format, but local archive scans now add `image_archi
 
 Successful local archive scans now record `image_archives[].layers`, including verified stored digests, DiffIDs and optional history indices, even without `--base-image`. Archive records may also contain `base`, and image vulnerability findings may carry `image_layer` and `image_origin`. The report remains schema 3, but earlier strict validators reject these optional additions; older receiving CRAB servers return HTTP 422. **Upgrade every receiving server instance and external schema validator before upgrading scanner, worker or CI images.** Historical reports remain readable, but cannot provide the new provenance evidence. Rescan to obtain it rather than inferring missing origins. Policy v1 also gains optional `gates.image_origin` thresholds and report violation identifiers: upgrade policy validators before using these gates. If rolling back, roll back producers before consumers and stop using the new policy options.
 
+### Effective Compose report compatibility (#84)
+
+Reports using `--compose-rendered` add optional schema-3 `rendered_compose` deployment metadata, `container_coverage.compose-rendered`, finding-level `rendered_compose` evidence and comparison coverage. Older strict schema validators and receiving CRAB servers reject these additions (HTTP 422). Upgrade all receiving server instances and external validators before enabling rendered Compose in upgraded scanners, workers or CI images. Historical reports remain readable; regenerate rendered baselines with matching deployment, profiles and check settings before enabling new-only gates. SARIF uses synthetic deployment/service URIs and preserves the rendered line in result properties, not as a checkout location.
+
 ## Decisions
 
 | Topic | Choice | Reason |
