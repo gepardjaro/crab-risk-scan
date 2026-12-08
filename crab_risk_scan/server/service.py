@@ -246,6 +246,8 @@ def scan_detail(db, scan, key):
     detail["policy"] = report["policy"]
     producers = db.scalars(select(Finding.producer).where(Finding.scan_id == scan.id).distinct())
     detail.update({"imports": report["imports"], "errors": report["errors"],
+                   "parser_coverage": report.get("parser_coverage") or {},
+                   "container_coverage": report.get("container_coverage") or {},
                    "comparison": report.get("comparison"), "target": report["target"],
                    "repository": report.get("repository"), "tool": report["tool"], "ci": scan.ci,
                    "job_id": scan.job_id, "has_sbom": scan.sbom_gz is not None,
