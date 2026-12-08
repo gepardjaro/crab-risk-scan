@@ -1,8 +1,10 @@
 import argparse
+import contextlib
 import io
 import json
 import os
 import shutil
+import signal
 import socket
 import subprocess
 import sys
@@ -19,6 +21,7 @@ from urllib.response import addinfourl
 
 from crab_risk_scan import worker as worker_module
 from crab_risk_scan.worker import Client, Heartbeat, JobError, Worker
+from test_engines import gone_within, kill_quietly
 
 ROOT = Path(__file__).resolve().parents[1]
 ADMIN_PASSWORD = "admin-password-1"
@@ -333,6 +336,95 @@ def free_port():
 
 
 @unittest.skipUnless(SERVER, "server extra not installed")
+@unittest.skipIf(os.name == "nt", "POSIX engine guard")
+class EngineStopTests(unittest.TestCase):
+    """The real scan CLI with a stand-in engine that forks a child and sleeps (#106)."""
+
+    def setUp(self):
+        from test_rawreports import fake_engine
+        temp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        self.addCleanup(temp.cleanup)
+        self.base = Path(os.path.realpath(temp.name))
+        self.target = self.base / "repo"
+        self.target.mkdir()
+        (self.target / "a.py").write_text("x = 1\n")
+        self.pids = self.base / "engine.pids"
+        self.stub = fake_engine(self.base / "bin" / "bandit",
+                                "child = os.fork()\n"
+                                "if child == 0:\n"
+                                "    time.sleep(60); os._exit(0)\n"
+                                f"open({str(self.pids)!r} + '.tmp', 'w').write(f'{{os.getpid()}} {{child}}')\n"
+                                f"os.replace({str(self.pids)!r} + '.tmp', {str(self.pids)!r})\n"
+                                "time.sleep(60)\n")
+        self.workdir = self.base / "job"
+        self.workdir.mkdir()
+        self.worker = Worker(Client("http://127.0.0.1:9", "crab_x"), "unit", stream=io.StringIO())
+
+    def scan_args(self):
+        return ["scan", str(self.target), "--engines", "bandit", "--engine-path", f"bandit={self.stub}",
+                "--cache-dir", str(self.base / "cache"), "--output", str(self.base / "report.json")]
+
+    def engine_pids(self):
+        deadline = time.monotonic() + 60
+        while not self.pids.exists():
+            if time.monotonic() > deadline:
+                raise AssertionError("the stand-in engine did not start")
+            time.sleep(0.05)
+        pids = [int(pid) for pid in self.pids.read_text().split()]
+        self.addCleanup(kill_quietly, *pids)
+        return pids
+
+    def assert_engine_gone(self):
+        engine, child = self.engine_pids()
+        self.assertTrue(gone_within(engine), "the engine outlived the scan")
+        self.assertTrue(gone_within(child), "the engine's child outlived the scan")
+
+    def cancel_when_started(self, heartbeat):
+        def cancel():
+            with contextlib.suppress(AssertionError):
+                self.engine_pids()
+            heartbeat.cancelled.set()
+        threading.Thread(target=cancel, daemon=True).start()
+
+    def test_cancel_stops_the_engine(self):
+        heartbeat = SimpleNamespace(cancelled=threading.Event())
+        self.cancel_when_started(heartbeat)
+        with self.assertRaisesRegex(JobError, "cancelled"):
+            self.worker.run_scan([sys.executable, "-m", "crab_risk_scan", *self.scan_args()], self.workdir,
+                                 heartbeat)
+        self.assert_engine_gone()
+        self.assertEqual(list((self.workdir / "tmp").iterdir()), [])
+
+    def test_killed_scan_stops_its_engine(self):
+        started = []
+        real = subprocess.Popen
+
+        def spy(*args, **kwargs):
+            started.append(real(*args, **kwargs))
+            return started[-1]
+
+        def kill():
+            with contextlib.suppress(AssertionError):
+                self.engine_pids()
+            started[0].kill()  # like the OOM killer: the scan gets no chance to clean up
+        threading.Thread(target=kill, daemon=True).start()
+        with mock.patch.object(worker_module.subprocess, "Popen", side_effect=spy):
+            code, _ = self.worker.run_scan([sys.executable, "-m", "crab_risk_scan", *self.scan_args()],
+                                           self.workdir, SimpleNamespace(cancelled=threading.Event()))
+        self.assertEqual(code, -signal.SIGKILL)
+        self.assert_engine_gone()
+
+    def test_scan_that_outlives_the_grace_still_stops_its_engine(self):
+        blocked = ("import runpy, signal, sys; signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGTERM}); "
+                   "sys.argv = ['crab_risk_scan', *sys.argv[1:]]; runpy.run_module('crab_risk_scan', "
+                   "run_name='__main__', alter_sys=True)")
+        heartbeat = SimpleNamespace(cancelled=threading.Event())
+        self.cancel_when_started(heartbeat)
+        with mock.patch.object(worker_module, "STOP_GRACE", 1), self.assertRaisesRegex(JobError, "cancelled"):
+            self.worker.run_scan([sys.executable, "-c", blocked, *self.scan_args()], self.workdir, heartbeat)
+        self.assert_engine_gone()
+
+
 class WorkerEndToEndTests(unittest.TestCase):
     """A live uvicorn server and the real worker command running `scan --engines none`."""
 
