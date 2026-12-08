@@ -5,6 +5,12 @@ Report data is embedded as JSON inside a non-executable
 as ``\\u003c``, ``\\u003e`` and ``\\u0026``. The inline script builds the page with
 DOM APIs and ``textContent`` only. A Content-Security-Policy meta tag allows
 exactly the inline script and stylesheet by SHA-256 hash and nothing else.
+
+The technical variant embeds the full dataset the page renders: every finding,
+coverage, comparison, exceptions, errors and inventory. The executive variant
+embeds only the summary it shows: header, policy banner, posture, metrics,
+frameworks, recommendations and reduced views of the top risks, with no finding
+locations, fingerprints, errors, coverage rows or inventory.
 """
 import base64
 import hashlib
@@ -15,6 +21,8 @@ from . import summary
 
 EXECUTIVE_TOP = 10
 PRIORITY_LIMIT = 25
+# Policy keys the banner reads; the rest, such as exception fingerprints, stay out of the executive page.
+EXECUTIVE_POLICY_KEYS = ("status", "headline", "minimum_severity", "actionable", "suppressed", "violations")
 
 STYLE = """
 :root{--bg:#f6f7f9;--fg:#1d2330;--muted:#5b6475;--card:#fff;--line:#d9dde5;--accent:#2457c5;
@@ -493,8 +501,16 @@ def finding_view(finding, risk_rank):
     return view
 
 
-def payload(report, variant, generated_at):
-    model = summary.build(report, generated_at)
+def executive_view(finding):
+    return {
+        "severity": finding["severity"],
+        "title": summary.title(finding),
+        "categoryLabel": summary.CATEGORY_LABELS[finding["category"]],
+        "signals": summary.signal_labels(finding),
+    }
+
+
+def technical_payload(report, model):
     order = {id(finding): rank for rank, finding in enumerate(model["top"])}
     findings = report["findings"]
     open_count = len(model["top"])
@@ -508,20 +524,6 @@ def payload(report, variant, generated_at):
             extra += 1
     views = [finding_view(finding, rank) for finding, rank in zip(findings, ranks)]
     top = sorted((index for index, finding in enumerate(findings) if id(finding) in order), key=lambda i: ranks[i])
-    meta = model["meta"]
-    meta_rows = [["Target", meta["target"], False]]
-    if meta["repository"]:
-        meta_rows.append(["Repository", meta["repository"], True])
-    meta_rows += [["Revision", meta["revision"] or "not recorded", False],
-                  ["Branch", meta["branch"] or "not recorded", False],
-                  ["Tool", f"{meta['tool']} {meta['tool_version']}", False],
-                  ["Files checked by built-in rules", str(meta["files_scanned"]), False]]
-    if meta["generated_at"]:
-        meta_rows.append(["Generated", meta["generated_at"], False])
-    policy = dict(model["policy"])
-    policy["headline"] = {"passed": "Policy passed.", "failed": "Policy failed.",
-                          "incomplete": "Scan incomplete. Errors occurred, so the result is not conclusive."}[
-        policy["status"]]
     comparison = model["comparison"]
     if comparison:
         comparison = {
@@ -536,6 +538,54 @@ def payload(report, variant, generated_at):
                        "fingerprint": f["fingerprint"]} for f in comparison["fixed"]],
         }
     counts = model["counts"]
+    return {
+        "counts": {key: counts[key] for key in ("severity", "category", "kind", "total", "suppressed")},
+        "coverage": model["coverage"],
+        "coverage_complete": model["coverage_complete"],
+        "comparison": comparison,
+        "exceptions": [{**row, "statusLabel": summary.EXCEPTION_LABELS.get(row["status"], row["status"])
+                        + ("" if row["suppressed"] else " (not applied)")} for row in model["exceptions"]],
+        "errors": model["errors"],
+        "inventory": model["inventory"],
+        "findings": views,
+        "top": top,
+        "priorityLimit": PRIORITY_LIMIT,
+        "labels": {"severities": list(summary.SEVERITIES), "categories": list(summary.CATEGORIES),
+                   "severity": summary.SEVERITY_LABELS, "category": summary.CATEGORY_LABELS},
+    }
+
+
+def executive_payload(model):
+    views = [executive_view(finding) for finding in model["top"][:EXECUTIVE_TOP]]
+    return {
+        "meta": {key: model["meta"][key] for key in ("target", "tool", "tool_version")},
+        "policy": {key: model["policy"][key] for key in EXECUTIVE_POLICY_KEYS},
+        "posture": {key: model["posture"][key] for key in ("rating", "label", "description")},
+        "findings": views,
+        "top": list(range(len(views))),
+        "labels": {"severity": summary.SEVERITY_LABELS},
+    }
+
+
+def payload(report, variant, generated_at):
+    """The JSON the page script reads; the executive variant gets only what its branch renders."""
+    model = summary.build(report, generated_at)
+    meta = model["meta"]
+    meta_rows = [["Target", meta["target"], False]]
+    if meta["repository"]:
+        meta_rows.append(["Repository", meta["repository"], True])
+    meta_rows += [["Revision", meta["revision"] or "not recorded", False],
+                  ["Branch", meta["branch"] or "not recorded", False],
+                  ["Tool", f"{meta['tool']} {meta['tool_version']}", False],
+                  ["Files checked by built-in rules", str(meta["files_scanned"]), False]]
+    if meta["generated_at"]:
+        meta_rows.append(["Generated", meta["generated_at"], False])
+    policy = dict(model["policy"])
+    policy["headline"] = {"passed": "Policy passed.", "failed": "Policy failed.",
+                          "incomplete": "Scan incomplete. Errors occurred, so the result is not conclusive."}[
+        policy["status"]]
+    model = {**model, "policy": policy}
+    counts = model["counts"]
     found = model["signals"]
     metrics = [
         ["Open findings", str(counts["total"])],
@@ -548,32 +598,24 @@ def payload(report, variant, generated_at):
         ["Suppressed by exception", str(counts["suppressed"])],
         ["Scanner coverage", f"{model['complete_inputs']} of {model['input_count']} inputs complete"],
     ]
-    return {
+    data = {
         "variant": variant,
         "meta": meta,
         "metaRows": meta_rows,
         "policy": policy,
         "posture": model["posture"],
-        "counts": {key: counts[key] for key in ("severity", "category", "kind", "total", "suppressed")},
         "metrics": metrics,
-        "coverage": model["coverage"],
         "frameworkHeaders": summary.FRAMEWORK_HEADERS,
         "frameworks": model["frameworks"],
-        "coverage_complete": model["coverage_complete"],
-        "comparison": comparison,
         "recommendations": [{"label": summary.TOPIC_LABELS[r["topic"]], "count": r["count"], "text": r["text"]}
                             for r in model["recommendations"]],
-        "exceptions": [{**row, "statusLabel": summary.EXCEPTION_LABELS.get(row["status"], row["status"])
-                        + ("" if row["suppressed"] else " (not applied)")} for row in model["exceptions"]],
-        "errors": model["errors"],
-        "inventory": model["inventory"],
-        "findings": views,
-        "top": top,
         "executiveTop": EXECUTIVE_TOP,
-        "priorityLimit": PRIORITY_LIMIT,
-        "labels": {"severities": list(summary.SEVERITIES), "categories": list(summary.CATEGORIES),
-                   "severity": summary.SEVERITY_LABELS, "category": summary.CATEGORY_LABELS},
     }
+    if variant == "executive":
+        data.update(executive_payload(model))
+    else:
+        data.update(technical_payload(report, model))
+    return data
 
 
 def render(report, *, template="technical", generated_at=None):

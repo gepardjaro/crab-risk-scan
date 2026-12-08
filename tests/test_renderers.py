@@ -38,6 +38,59 @@ def framework_report():
     return report
 
 
+EXECUTIVE_KEYS = {"variant", "meta", "metaRows", "policy", "posture", "metrics", "frameworkHeaders", "frameworks",
+                  "recommendations", "findings", "top", "executiveTop", "labels"}
+
+
+def crab_data(page):
+    return json.loads(re.search(r'id="crab-data">(.*?)</script>', page, re.S).group(1))
+
+
+def js_block(script, start):
+    """The text from ``start`` to its matching closing brace."""
+    begin = script.index("{", start)
+    depth = 0
+    for index in range(begin, len(script)):
+        depth += {"{": 1, "}": -1}.get(script[index], 0)
+        if depth == 0:
+            return script[begin:index + 1]
+    raise AssertionError("unbalanced script")
+
+
+def executive_script_reads():
+    """Map each top-level ``data`` key the executive path reads to the nested keys it reads."""
+    script = reports.html.SCRIPT
+    functions = {name: js_block(script, match.end())
+                 for match in re.finditer(r"function (\w+)\(", script) for name in [match.group(1)]}
+    branch_start = script.index('if (data.variant === "executive")')
+    branch = js_block(script, branch_start)
+    footer = script[script.index('add(root, el("footer"'):script.index('window.addEventListener("beforeprint"')]
+    prelude = script[:script.index("function el(")]
+    bodies, pending = [prelude, branch, footer, functions["header"], functions["banner"]], [branch, footer]
+    seen = {"header", "banner"}
+    while pending:
+        for name in re.findall(r"\b(\w+)\(", pending.pop()):
+            if name in functions and name not in seen:
+                seen.add(name)
+                bodies.append(functions[name])
+                pending.append(functions[name])
+    reads = {}
+    for body in bodies:
+        for key, nested in re.findall(r"\bdata\.(\w+)(?:\.(\w+))?", body):
+            reads.setdefault(key, set())
+            if nested and nested not in ("length", "slice", "forEach", "map"):
+                reads[key].add(nested)
+        aliases = dict(re.findall(r"var (\w+) = data\.(\w+)(?:;|\[)", body))
+        for key, alias in re.findall(r"data\.(\w+)\.forEach\(function \((\w+)\)", body):
+            aliases[alias] = key
+        for alias, key in aliases.items():
+            for nested in re.findall(rf"\b{alias}\.(\w+)", body):
+                if nested not in ("length", "slice", "forEach", "map"):
+                    reads.setdefault(key, set()).add(nested)
+    reads["labels"] |= set(re.findall(r"\bL\.(\w+)", "".join(bodies)))
+    return reads
+
+
 class RenderAllFormatsTests(unittest.TestCase):
     def test_every_format_renders_the_fixture_deterministically(self):
         report = load()
@@ -310,9 +363,91 @@ class HtmlTests(unittest.TestCase):
 
     def test_executive_variant(self):
         page = reports.render(load(), "html", template="executive").decode("utf-8")
-        data = json.loads(re.search(r'id="crab-data">(.*?)</script>', page, re.S).group(1))
+        data = crab_data(page)
         self.assertEqual(data["variant"], "executive")
         self.assertEqual(data["posture"]["rating"], "critical")
+        self.assertEqual(set(data), EXECUTIVE_KEYS)
+        self.assertTrue(data["findings"])
+        for finding in data["findings"]:
+            self.assertEqual(set(finding), {"severity", "title", "categoryLabel", "signals"})
+        self.assertEqual(set(data["policy"]),
+                         {"status", "headline", "minimum_severity", "actionable", "suppressed", "violations"})
+        for key in ("expired_exceptions", "stale_exceptions", "source", "disabled_findings"):
+            self.assertNotIn(key, data["policy"])
+        self.assertEqual(set(data["meta"]), {"target", "tool", "tool_version"})
+
+    def test_executive_payload_covers_what_the_script_reads(self):
+        reads = executive_script_reads()
+        data = crab_data(reports.render(load(), "html", template="executive").decode("utf-8"))
+        self.assertTrue({"findings", "top", "policy", "metrics", "labels"} <= set(reads))
+        self.assertEqual(set(reads), set(data))
+        for key, nested in reads.items():
+            with self.subTest(key=key):
+                if key == "findings":
+                    for finding in data["findings"]:
+                        self.assertEqual(set(finding), nested)
+                elif isinstance(data[key], dict):
+                    self.assertEqual(set(data[key]), nested)
+                elif isinstance(data[key], list) and nested:
+                    for item in data[key]:
+                        self.assertTrue(nested <= set(item))
+
+    def test_executive_html_embeds_no_finding_locations(self):
+        report = load()
+        for index, finding in enumerate(report["findings"]):
+            finding["path"] = f"synthetic-secret-path-{index}.env"
+            finding["fingerprint"] = f"synthfp{index:02d}" + "e" * 56
+            finding["message"] = f"synthetic-guidance-{index}"
+        report["errors"] = [{"reason": "synthetic-error", "producer": "crab", "path": "synthetic-error-path.txt"}]
+        report["comparison"]["fixed"][0].update(path="synthetic-fixed-path.py", fingerprint="synthfixed" + "f" * 54)
+        report["policy"]["stale_exceptions"] = ["synthstale" + "a" * 54]
+        report["policy"]["expired_exceptions"] = [{"fingerprint": "synthexpired" + "b" * 52, "expires": "2026-01-01"}]
+        self.assertTrue(any(f.get("suppressed") for f in report["findings"]))
+        executive = reports.render(report, "html", template="executive").decode("utf-8")
+        technical = reports.render(report, "html").decode("utf-8")
+        markers = ["synthetic-secret-path", "synthfp", "synthetic-guidance", "synthetic-error",
+                   "synthfixed", "synthetic-fixed-path", "synthstale", "synthexpired"]
+        for marker in markers:
+            with self.subTest(marker=marker):
+                self.assertNotIn(marker, executive)
+                self.assertIn(marker, technical)
+        for index, finding in enumerate(report["findings"]):
+            self.assertIn(f"synthetic-secret-path-{index}.env", technical)
+            self.assertIn(finding["fingerprint"], technical)
+
+    def test_executive_top_risks_are_limited_and_ordered(self):
+        report = load()
+        template = by_rule(report, "B323")
+        for index in range(reports.html.EXECUTIVE_TOP):
+            extra = copy.deepcopy(template)
+            extra.update(rule=f"SYN{index:03d}", severity="high", fingerprint=f"{index:064x}",
+                         path=f"src/synthetic_{index}.py")
+            report["findings"].append(extra)
+        data = crab_data(reports.render(report, "html", template="executive").decode("utf-8"))
+        self.assertEqual(len(data["findings"]), reports.html.EXECUTIVE_TOP)
+        self.assertEqual(data["top"], list(range(reports.html.EXECUTIVE_TOP)))
+        expected = [summary.title(f) for f in summary.top_risks(report)[:reports.html.EXECUTIVE_TOP]]
+        self.assertEqual([f["title"] for f in data["findings"]], expected)
+        self.assertIn("gosec/G204", expected)
+        markdown = reports.render(report, "markdown", template="executive").decode("utf-8")
+        for title in expected:
+            self.assertIn(title, markdown)
+
+    def test_executive_size_does_not_grow_with_findings(self):
+        report = load()
+        bigger = copy.deepcopy(report)
+        template = by_rule(bigger, "SC2086")
+        for index in range(500):
+            extra = copy.deepcopy(template)
+            extra.update(rule=f"SYN{index:03d}", severity="low", suppressed=False, exception=None,
+                         fingerprint=f"{index + 1:064x}", path=f"scripts/synthetic_{index}.sh")
+            bigger["findings"].append(extra)
+        small_exec = reports.render(report, "html", template="executive", generated_at=GENERATED_AT)
+        big_exec = reports.render(bigger, "html", template="executive", generated_at=GENERATED_AT)
+        self.assertLess(abs(len(big_exec) - len(small_exec)), 200)
+        small_tech = reports.render(report, "html", generated_at=GENERATED_AT)
+        big_tech = reports.render(bigger, "html", generated_at=GENERATED_AT)
+        self.assertGreater(len(big_tech), len(small_tech) + 500 * 100)
 
 
 class CsvTests(unittest.TestCase):
