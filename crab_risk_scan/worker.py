@@ -20,7 +20,7 @@ import urllib.request
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from . import __version__, engines, netpolicy
+from . import __version__, engines, integrity, netpolicy
 from .server.config import parse_git_hosts
 from .server.safety import blocked_address, host_allowed, resolve_contained, unc_or_device, within
 
@@ -174,7 +174,7 @@ class Heartbeat(threading.Thread):
 
 class Worker:
     def __init__(self, client, name, *, allow_git=False, scan_roots=(), git_hosts=(), timeout=3600, stream=None,
-                 policy=netpolicy.NO_POLICY, policy_files=()):
+                 policy=netpolicy.NO_POLICY, policy_files=(), engine_manifest=None):
         self.client = client
         self.name = name
         self.allow_git = allow_git
@@ -182,6 +182,7 @@ class Worker:
         self.git_hosts = tuple(git_hosts)
         self.timeout = timeout
         self.stream = stream or sys.stderr
+        self.engine_manifest = engine_manifest
         self.policy = policy
         self.policy_files = tuple(policy_files)
 
@@ -311,6 +312,9 @@ class Worker:
             command += ["--branch", branch]
         if repository and http_url(repository) and not urlsplit(repository).password:
             command += ["--repository", repository]
+        if self.engine_manifest:
+            # The scan verifies the manifest again against the job's target before any engine starts.
+            command += ["--engine-manifest", str(self.engine_manifest)]
         # The child scan loads the system policy and CRAB_NETWORK_POLICY itself; the worker's own
         # --network-policy files must reach it explicitly.
         for path in self.policy_files:
@@ -488,6 +492,9 @@ def add_arguments(parser):
                              "no restriction beyond the address checks when empty)")
     parser.add_argument("--timeout", type=int, default=3600, metavar="SECONDS",
                         help="maximum duration of one scan subprocess (default 3600)")
+    parser.add_argument("--engine-manifest", type=Path, metavar="FILE",
+                        help="strict mode for every scan: verify engines against this manifest "
+                             "(default: CRAB_ENGINE_MANIFEST)")
     parser.add_argument("--network-policy", action="append", default=[], type=Path, metavar="FILE",
                         help="network policy for the server, git sources and the scan subprocess (repeatable)")
 
@@ -519,6 +526,11 @@ def run(args):
     try:
         roots = scan_roots(args.scan_root)
         git_hosts = parse_git_hosts(",".join(args.git_host) if args.git_host else os.environ.get("CRAB_GIT_HOSTS"))
+        manifest = args.engine_manifest or os.environ.get(integrity.ENVIRONMENT) or None
+        if manifest:
+            # An unusable manifest is a configuration error: refuse to claim jobs that would all fail.
+            manifest = os.path.abspath(manifest)
+            integrity.load(manifest, platform=engines.current_platform())
         policy = netpolicy.load(args.network_policy)
         # A refused server is a configuration error: fail at startup instead of retrying forever.
         policy.check(args.server.rstrip("/") + "/api/v1", "server")
@@ -527,7 +539,7 @@ def run(args):
         return 2
     worker = Worker(Client(args.server, token, policy=policy), name, allow_git=args.allow_git, scan_roots=roots,
                     git_hosts=git_hosts, timeout=max(1, args.timeout), policy=policy,
-                    policy_files=[path.absolute() for path in args.network_policy])
+                    policy_files=[path.absolute() for path in args.network_policy], engine_manifest=manifest)
     stopping = threading.Event()
     if threading.current_thread() is threading.main_thread():
         def stop(signum, _frame):

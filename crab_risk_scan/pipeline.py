@@ -9,7 +9,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from . import engines, netpolicy, ownership, rawreports, reports
+from . import engines, integrity, netpolicy, ownership, rawreports, reports
 from .compose import (DEFAULT_ADMIN_PORTS, ComposeSettings, inspect_compose, is_compose, parse_admin_ports,
                       parse_hardening)
 from .evidence import LEVELS, token
@@ -72,6 +72,7 @@ class ScanOptions:
     image_sbom: bool = False
     network_policy: netpolicy.NetworkPolicy | None = None
     compose: ComposeSettings = field(default_factory=ComposeSettings)
+    engine_manifest: integrity.Manifest | None = None
     ownership: "ownership.Settings | None" = None  # quoted: the field name shadows the module in the class body
     keep_raw: Path | None = None
 
@@ -387,6 +388,9 @@ def add_scan_arguments(parser):
                      help="engine database cache (default: CRAB_CACHE_DIR or the user cache dir)")
     run.add_argument("--engine-path", type=engine_path, action="append", default=[], metavar="NAME=/abs/path",
                      help="trusted executable for an engine (repeatable)")
+    run.add_argument("--engine-manifest", type=Path, metavar="FILE",
+                     help="strict mode: verify each engine against this manifest before every launch and never "
+                          "fall back to another executable (default: CRAB_ENGINE_MANIFEST)")
     run.add_argument("--engine-timeout", type=positive_int, default=900, metavar="SECONDS",
                      help="per-engine timeout (default 900)")
     run.add_argument("--mojo-grammar", type=Path, metavar="PATH",
@@ -398,14 +402,15 @@ def add_scan_arguments(parser):
 
 
 def output_paths(args, sboms=()):
-    """Output files requested by --output and --output-dir."""
+    """Output files requested by --output and --output-dir. SBOM files come last, so a failed inventory
+    cannot keep the report itself from being written."""
     paths = list(getattr(args, "output", None) or [])
     folder = getattr(args, "output_dir", None)
     if folder:
         paths.extend(folder / name for name in DIRECTORY_OUTPUTS)
         if "cyclonedx-json" in sboms:
             paths.append(folder / SBOM_OUTPUT)
-    return paths
+    return sorted(paths, key=lambda path: path.name.lower().endswith((".cdx.json", ".spdx.json")))
 
 
 def _sbom_formats(args):
@@ -477,7 +482,21 @@ def options_from_args(args):
         kev=args.kev, offline=args.offline, cache_dir=args.cache_dir, engine_paths=paths,
         engine_timeout=args.engine_timeout, mojo_grammar=grammar, network_policy=policy,
         compose=ComposeSettings(args.compose_hardening, args.compose_admin_ports),
-        ownership=ownership_settings(args), keep_raw=keep_raw)
+        ownership=ownership_settings(args), keep_raw=keep_raw,
+        engine_manifest=load_engine_manifest(args.engine_manifest, directory, conflicts=bool(paths)))
+
+
+def load_engine_manifest(path, directory=None, *, conflicts=False):
+    """The strict-mode manifest from the flag or CRAB_ENGINE_MANIFEST, or None. Raises integrity.IntegrityError
+    (a ValueError) for an invalid manifest and ValueError when explicit engine paths are also given."""
+    path = path or os.environ.get(integrity.ENVIRONMENT) or None
+    if path is None:
+        return None
+    if conflicts:
+        raise ValueError("explicit engine paths cannot be combined with an engine manifest, which names every "
+                         "executable")
+    target = Path(directory).resolve() if directory is not None else None
+    return integrity.load(path, platform=engines.current_platform(), target=target)
 
 
 def _archives(options, work, local, images, inputs):
@@ -524,7 +543,8 @@ def _archives(options, work, local, images, inputs):
             # Never inherit --online or route an archive to a registry or daemon.
             selection = replace(options, engines="trivy-image", image=image.digest, offline=True)
             (producer, report, meta), = engines.run_engines(selection, work, archive=image.archive)
-            if options.engines == "auto" and meta.get("reason") == "not_installed":
+            # Under auto, an engine that is not installed, or not recorded in a strict manifest, is skipped.
+            if options.engines == "auto" and meta.get("reason") in ("not_installed", "not_in_manifest"):
                 meta["status"] = "skipped"
             inputs.append((producer, report, dict(meta, archive=image)))
             row["package_input"] = len(inputs)
@@ -590,7 +610,8 @@ def _run(options, root, work, local, images, inputs, inventory, sboms):
             try:
                 sboms.update(generate(root, options.engine_paths.get("syft"), options.sbom_formats,
                                       timeout=options.engine_timeout, revision=options.revision,
-                                      archive=archive if options.image_sbom else None))
+                                      archive=archive if options.image_sbom else None,
+                                      manifest=options.engine_manifest))
                 if options.image_sbom:
                     local["sbom_digest"] = archive.digest
                     local["image_archives"][0]["sbom"] = "complete"
