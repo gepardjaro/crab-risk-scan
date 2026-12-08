@@ -388,7 +388,7 @@ def recommendations(report):
         actions.append({"topic": "license", "count": found["license"], "text": SIGNAL_RECOMMENDATIONS["license"]})
     if report.get("errors"):
         actions.append({"topic": "errors", "count": len(report["errors"]), "text": SIGNAL_RECOMMENDATIONS["errors"]})
-    gaps = sum(1 for entry in report["imports"] if coverage_gap(entry))
+    gaps = sum(1 for entry in report["imports"] if coverage_gap(entry)) + len(builtin_gaps(report))
     if gaps:
         actions.append({"topic": "coverage", "count": gaps, "text": SIGNAL_RECOMMENDATIONS["coverage"]})
     if policy["expired_exceptions"]:

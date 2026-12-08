@@ -192,7 +192,9 @@ def scan(root, *, grammar=None, strict=False, compose=None):
     if compose_skipped:
         reasons = set(coverage["compose"]["reasons"]) - {"not_applicable"}
         coverage["compose"]["reasons"] = sorted(reasons | {compose_missing})
-        if strict:
+        # Explicitly requested checks (opt-in hardening, a custom admin-port list) fail closed.
+        requested = bool(compose.hardening) or compose.admin_ports not in ((), DEFAULT_ADMIN_PORTS)
+        if strict or requested:
             errors.append({"producer": "crab", "reason": f"compose_{compose_missing}"})
     findings.sort(key=lambda f: (f["path"], f["line"], f["rule"]))
     coverage["image-config"] = _scope("no_image_archive")

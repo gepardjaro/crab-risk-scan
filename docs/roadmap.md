@@ -124,8 +124,9 @@ that evaluate Compose YAML; the scanner image includes it.
 Scans now include an optional schema-3 `parser_coverage` field for the SQL, Mojo and Jinja checks. A missing
 optional parser no longer adds one error per file: it is recorded as `skipped` and exits 2 only with `--engines all`.
 The same applies to Compose without the `compose` extra: `container_coverage.compose` is `skipped` with
-`parser_not_installed` instead of one `compose_parser_unavailable` error per file, and `--engines all` adds one
-`compose_parser_not_installed` error. Pipelines that relied on exit 2 for a default install without the `pinch`,
+`parser_not_installed` instead of one `compose_parser_unavailable` error per file, and `--engines all`,
+`--compose-hardening` or a custom `--compose-admin-ports` list adds one `compose_parser_not_installed` error (exit 2).
+The server scan detail API adds `container_coverage`, and the WebUI lists applicable container scopes under Coverage. Pipelines that relied on exit 2 for a default install without the `pinch`,
 `templates` or `compose` extras should use `--engines all` or install the extras. Update strict report validators
 and the receiving CRAB server first.
 Checkov resource names outside the supported character set are now normalized instead of rejecting the report;

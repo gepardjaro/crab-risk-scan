@@ -1,4 +1,5 @@
 import json
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -207,6 +208,12 @@ class ScanTests(unittest.TestCase):
         self.assertNotIn("Coverage is complete.", render(report, "markdown").decode())
         notes = [n["message"]["text"] for n in sarif.notifications(report)]
         self.assertEqual(notes, ["crab/compose skipped: parser_not_installed"])
+        model = summary.build(report)
+        self.assertEqual([(a["topic"], a["count"]) for a in model["recommendations"]], [("coverage", 1)])
+        for template in ("technical", "executive"):
+            markdown = render(report, "markdown", template=template).decode()
+            self.assertNotIn("No action required.", markdown)
+            self.assertIn("**Scanner coverage** (1)", markdown)
         (self.root / "compose.yaml").unlink()
         clean = self.run_without_parsers(0, "--engines", "none", modules=("yaml",))
         self.assertTrue(summary.posture(clean)["coverage_complete"])
@@ -230,6 +237,28 @@ class ScanTests(unittest.TestCase):
             local = pipeline.scan(self.root)
         self.assertEqual(local["errors"], [{"path": "compose.yaml", "reason": "PermissionError"}])
         self.assertEqual(local["container_coverage"]["compose"]["status"], "partial")
+
+    def test_requested_compose_checks_without_parser_fail_closed(self):
+        # Opt-in hardening or a custom admin-port list is a request to evaluate Compose, not discovery.
+        (self.root / "compose.yaml").write_text("services:\n  app:\n    image: base\n")
+        code = ("import sys; sys.modules['yaml'] = None; "
+                "from crab_risk_scan.__main__ import main; raise SystemExit(main(sys.argv[1:]))")
+        for flags, status in ((("--compose-hardening", "all"), 2), (("--compose-hardening", "read-only"), 2),
+                              (("--compose-admin-ports", "22,3389"), 2), (("--compose-admin-ports", "none"), 0),
+                              ((), 0)):
+            for command in ("scan", "ci"):
+                with self.subTest(command=command, flags=flags):
+                    out = Path(tempfile.mkdtemp(dir=self.root.parent))
+                    self.addCleanup(shutil.rmtree, out)
+                    result = subprocess.run([sys.executable, "-c", code, command, str(self.root), "--engines", "none",
+                                             "--offline", "--output-dir", str(out), *flags],
+                                            capture_output=True, text=True, cwd=ROOT)
+                    self.assertEqual(result.returncode, status, result.stderr + result.stdout[-2000:])
+                    report = json.loads((out / "report.json").read_text())
+                    validate(report)
+                    self.assertEqual(report["container_coverage"]["compose"]["reasons"], ["parser_not_installed"])
+                    self.assertEqual(report["errors"], [{"producer": "crab", "reason": "compose_parser_not_installed"}]
+                                     if status == 2 else [])
 
     def test_skipped_compose_blocks_fixed_comparison(self):
         repo = ("--repository", "https://example.invalid/repo")
