@@ -39,10 +39,15 @@ FINDING_COLUMNS = ("ownership", "services", "owners", "framework", "image_digest
 # Ingestion helpers ------------------------------------------------------------------------------
 
 def coverage_subset(report):
-    """The report fields that decide whether an absent finding was verifiably fixed."""
+    """The report fields that decide whether an absent finding was verifiably fixed.
+
+    ScanSummary `coverage_complete` runs `reports.summary.coverage_complete` on this subset, so keep every
+    key that function reads (errors, imports, parser_coverage, container_coverage).
+    """
     policy = report.get("policy") or {}
     return {
         "tool": report.get("tool"), "target": report.get("target"), "repository": report.get("repository"),
+        "files_scanned": report.get("files_scanned"),
         "errors": [{key: error[key] for key in COVERAGE_ERROR_KEYS if key in error}
                    for error in report.get("errors") or []],
         "imports": report.get("imports") or [],
@@ -141,7 +146,7 @@ def present_findings(db, scan_id):
             "severity": severity, "path": path,
             # Absence can never be verified for these; skipping them keeps every step cheap.
             "verifiable": (stable and category != "container" and rule != LICENSE_RULE
-                           and producer != "trivy-image" and image_digest is None),
+                           and producer != "trivy-image" and framework != "compose-rendered" and image_digest is None),
         }
     return present
 

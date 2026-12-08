@@ -2,7 +2,7 @@ import { Link } from "react-router";
 import { useState } from "react";
 import { useAuth } from "../auth/AuthContext";
 import { CategoryBars, PolicySummary, SeverityCards, TopPackages, TopRules, TrendChart } from "../components/charts";
-import { SeverityInline } from "../components/scans";
+import { CoverageMarker, NewerScan, SeverityInline } from "../components/scans";
 import { Empty, ErrorMessage, Loading, StatusBadge } from "../components/ui";
 import { formatDate } from "../lib/format";
 import { useAsync } from "../lib/useAsync";
@@ -30,7 +30,7 @@ export default function Dashboard() {
       {data ? (
         <>
           <p className="muted">
-            {data.projects} projects, {data.scans} scans. Figures cover each project's latest scan.
+            {data.projects} projects, {data.scans} scans. Figures cover each project's posture scan: its newest scan that evaluated at least what the previous posture scan did.
           </p>
           <section aria-labelledby="sev-title">
             <h2 id="sev-title">Open findings</h2>
@@ -73,26 +73,32 @@ export default function Dashboard() {
                     <th scope="col">Project</th>
                     <th scope="col">Policy</th>
                     <th scope="col">Open findings</th>
-                    <th scope="col">Latest scan</th>
+                    <th scope="col">Posture scan</th>
                   </tr>
                 </thead>
                 <tbody>
-                  {data.projects_summary.map((project) => (
-                    <tr key={project.key}>
-                      <td>
-                        <Link to={`/projects/${encodeURIComponent(project.key)}`}>{project.name}</Link>
-                      </td>
-                      <td>{project.latest_scan ? <StatusBadge status={project.latest_scan.status} /> : <span className="muted">no scans</span>}</td>
-                      <td>{project.latest_scan ? <SeverityInline counts={project.latest_scan.counts} /> : "—"}</td>
-                      <td>
-                        {project.latest_scan ? (
-                          <Link to={`/scans/${encodeURIComponent(String(project.latest_scan.id))}`}>{formatDate(project.latest_scan.created_at)}</Link>
-                        ) : (
-                          "—"
-                        )}
-                      </td>
-                    </tr>
-                  ))}
+                  {data.projects_summary.map((project) => {
+                    const scan = project.posture_scan ?? project.latest_scan;
+                    return (
+                      <tr key={project.key}>
+                        <td>
+                          <Link to={`/projects/${encodeURIComponent(project.key)}`}>{project.name}</Link>
+                        </td>
+                        <td>{scan ? <>
+                          <StatusBadge status={scan.status} /> <CoverageMarker scan={scan} />
+                        </> : <span className="muted">no scans</span>}</td>
+                        <td>{scan ? <SeverityInline counts={scan.counts} /> : "—"}</td>
+                        <td>
+                          {scan ? (
+                            <Link to={`/scans/${encodeURIComponent(String(scan.id))}`}>{formatDate(scan.created_at)}</Link>
+                          ) : (
+                            "—"
+                          )}
+                          <NewerScan latest={project.latest_scan} posture={scan} />
+                        </td>
+                      </tr>
+                    );
+                  })}
                 </tbody>
               </table>
             )}

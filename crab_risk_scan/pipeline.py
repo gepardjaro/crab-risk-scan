@@ -9,11 +9,13 @@ from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from . import engines, netpolicy, ownership, rawreports, reports
+from . import engines, integrity, netpolicy, ownership, rawreports, rendered_compose, reports, runtime_bench
 from .compose import (DEFAULT_ADMIN_PORTS, ComposeSettings, inspect_compose, is_compose, parse_admin_ports,
                       parse_hardening)
 from .evidence import LEVELS, token
 from .image_config import prepare_image
+from . import image_comparison
+from .image_provenance import DIGEST as IMAGE_DIGEST, base_evidence
 from .image_targets import Inventory
 from .jinja import inspect_jinja
 from .pinch import html, mojo, postgres
@@ -68,12 +70,18 @@ class ScanOptions:
     mojo_grammar: Path | None = None
     image_archive: Path | list[Path] | None = None
     image_select: str | None = None
+    base_image: Path | None = None
+    base_image_digest: str | None = None
     discover_images: bool = False
     image_sbom: bool = False
     network_policy: netpolicy.NetworkPolicy | None = None
     compose: ComposeSettings = field(default_factory=ComposeSettings)
+    compose_rendered: Path | None = None
+    compose_metadata: dict | None = None
+    engine_manifest: integrity.Manifest | None = None
     ownership: "ownership.Settings | None" = None  # quoted: the field name shadows the module in the class body
     keep_raw: Path | None = None
+    runtime_bench: tuple | None = None
 
 
 @dataclass
@@ -335,6 +343,14 @@ def add_scan_arguments(parser):
     for producer in IMPORT_PRODUCERS:
         imports.add_argument("--" + producer, dest="imports", type=Path, action=_import_action(producer),
                              default=[], metavar="REPORT", help=f"import a saved {producer} report (repeatable)")
+    imports.add_argument("--docker-bench", type=Path, action="append", default=[], metavar="JSON",
+                         help="import saved Docker Bench for Security 1.6.0 evidence (repeatable)")
+    imports.add_argument("--docker-bench-target", metavar="host:ID|workload:ID",
+                         help="operator-supplied stable, nonsecret assessment identity")
+    imports.add_argument("--docker-bench-expect", type=runtime_bench.expected, metavar="CHECKS",
+                         help="explicit comma-separated expected check IDs")
+    imports.add_argument("--docker-bench-max-age", type=int, default=30, metavar="DAYS",
+                         help="maximum assessment age (default 30)")
     imports.add_argument("--run-manifest", type=Path, metavar="FILE", help="versioned scanner inputs and status")
     parser.add_argument("--revision", type=identifier, help="snapshot identity for correlation")
     parser.add_argument("--branch", type=identifier, help="branch name")
@@ -345,8 +361,18 @@ def add_scan_arguments(parser):
                         help="local OCI directory, OCI tar or Docker save tar (repeatable)")
     parser.add_argument("--image-select", type=image_reference, metavar="DIGEST",
                         help="select one OCI manifest or Docker config digest from an archive")
+    parser.add_argument("--base-image", type=Path, metavar="ARCHIVE",
+                        help="local trusted base archive for layer attribution (requires --base-image-digest)")
+    parser.add_argument("--base-image-digest", metavar="SHA256",
+                        help="expected immutable manifest digest or Docker config ID of the base")
     parser.add_argument("--discover-images", action="store_true",
                         help="require local archive coverage for all discovered image references")
+    parser.add_argument("--compose-rendered", type=Path, metavar="FILE",
+                        help="explicit pre-rendered Compose deployment outside the scanned checkout")
+    parser.add_argument("--compose-deployment", metavar="ID", help="stable identity of the rendered deployment")
+    parser.add_argument("--compose-profile", action="append", default=[], metavar="NAME",
+                        help="record selected profiles (repeatable); no profile resolution is performed")
+    parser.add_argument("--compose-provenance", metavar="ID", help="optional nonsecret provenance label")
     parser.add_argument("--compose-hardening", type=compose_hardening, default=frozenset(), metavar="CHECKS",
                         help="also check Compose services for missing hardening: all or a comma list of "
                              "no-new-privileges, read-only, memory-limit, cpu-limit (default: off)")
@@ -387,6 +413,9 @@ def add_scan_arguments(parser):
                      help="engine database cache (default: CRAB_CACHE_DIR or the user cache dir)")
     run.add_argument("--engine-path", type=engine_path, action="append", default=[], metavar="NAME=/abs/path",
                      help="trusted executable for an engine (repeatable)")
+    run.add_argument("--engine-manifest", type=Path, metavar="FILE",
+                     help="strict mode: verify each engine against this manifest before every launch and never "
+                          "fall back to another executable (default: CRAB_ENGINE_MANIFEST)")
     run.add_argument("--engine-timeout", type=positive_int, default=900, metavar="SECONDS",
                      help="per-engine timeout (default 900)")
     run.add_argument("--mojo-grammar", type=Path, metavar="PATH",
@@ -398,14 +427,15 @@ def add_scan_arguments(parser):
 
 
 def output_paths(args, sboms=()):
-    """Output files requested by --output and --output-dir."""
+    """Output files requested by --output and --output-dir. SBOM files come last, so a failed inventory
+    cannot keep the report itself from being written."""
     paths = list(getattr(args, "output", None) or [])
     folder = getattr(args, "output_dir", None)
     if folder:
         paths.extend(folder / name for name in DIRECTORY_OUTPUTS)
         if "cyclonedx-json" in sboms:
             paths.append(folder / SBOM_OUTPUT)
-    return paths
+    return sorted(paths, key=lambda path: path.name.lower().endswith((".cdx.json", ".spdx.json")))
 
 
 def _sbom_formats(args):
@@ -450,6 +480,10 @@ def options_from_args(args):
         raise ValueError("at most 16 image archives are supported")
     if (args.image_select or args.image_sbom) and len(args.image_archive or []) != 1:
         raise ValueError("--image-select and --image-sbom require exactly one archive")
+    if args.base_image is not None or args.base_image_digest is not None:
+        if (args.base_image is None or not args.base_image_digest or not IMAGE_DIGEST.fullmatch(args.base_image_digest)
+                or len(args.image_archive or []) != 1 or args.image):
+            raise ValueError("--base-image and --base-image-digest require each other and exactly one local candidate archive")
     selection = engines.parse_selection(args.engines, image=args.image or args.image_archive)
     grammar = args.mojo_grammar
     if grammar and (not grammar.is_absolute() or not grammar.is_file()
@@ -471,13 +505,34 @@ def options_from_args(args):
         directory=directory, engines=selection, imports=list(args.imports), run_manifest=args.run_manifest,
         revision=args.revision, branch=args.branch, repository=args.repository, image=args.image,
         image_archive=args.image_archive, image_select=args.image_select,
+        base_image=args.base_image, base_image_digest=args.base_image_digest,
         discover_images=args.discover_images, image_sbom=args.image_sbom,
         inventory=args.inventory, sbom_formats=_sbom_formats(args), policy=args.policy,
         exceptions=args.exceptions, fail_on=args.fail_on, new_since=args.new_since, epss=args.epss,
         kev=args.kev, offline=args.offline, cache_dir=args.cache_dir, engine_paths=paths,
         engine_timeout=args.engine_timeout, mojo_grammar=grammar, network_policy=policy,
         compose=ComposeSettings(args.compose_hardening, args.compose_admin_ports),
-        ownership=ownership_settings(args), keep_raw=keep_raw)
+        compose_rendered=args.compose_rendered,
+        compose_metadata=rendered_compose.settings(args.compose_rendered, args.compose_deployment,
+                                                   args.compose_profile, args.compose_provenance),
+        ownership=ownership_settings(args), keep_raw=keep_raw,
+        runtime_bench=runtime_bench.settings(getattr(args, "docker_bench", []),
+            getattr(args, "docker_bench_target", None), getattr(args, "docker_bench_expect", None),
+            getattr(args, "docker_bench_max_age", 30), directory),
+        engine_manifest=load_engine_manifest(args.engine_manifest, directory, conflicts=bool(paths)))
+
+
+def load_engine_manifest(path, directory=None, *, conflicts=False):
+    """The strict-mode manifest from the flag or CRAB_ENGINE_MANIFEST, or None. Raises integrity.IntegrityError
+    (a ValueError) for an invalid manifest and ValueError when explicit engine paths are also given."""
+    path = path or os.environ.get(integrity.ENVIRONMENT) or None
+    if path is None:
+        return None
+    if conflicts:
+        raise ValueError("explicit engine paths cannot be combined with an engine manifest, which names every "
+                         "executable")
+    target = Path(directory).resolve() if directory is not None else None
+    return integrity.load(path, platform=engines.current_platform(), target=target)
 
 
 def _archives(options, work, local, images, inputs):
@@ -504,6 +559,9 @@ def _archives(options, work, local, images, inputs):
         key = image.digest, image.platform
         if key in unique:
             unique[key].tags.update(image.tags)
+            for previous in local.get("image_archives", []):
+                if previous.get("image_digest") == image.digest and previous.get("platform") == image.platform:
+                    previous["repository_names"] = image_comparison.names(unique[key].tags)
             if output:
                 output.unlink()
             continue
@@ -511,6 +569,15 @@ def _archives(options, work, local, images, inputs):
         row = {"input": ordinal, "image_digest": image.digest, "identity": image.kind, "platform": image.platform,
                "configuration": image.reason or "complete", "packages": "skipped", "secrets": "unsupported",
                "sbom": "skipped"}
+        row["repository_names"] = image_comparison.names(image.tags)
+        row["layers"] = list(image.layers)
+        if options.base_image is not None:
+            base, base_error = prepare_image(options.base_image, selector=options.base_image_digest)
+            row["base"] = base_evidence(image, base, options.base_image_digest)
+            if base_error:
+                row["base"]["reason"] = base_error
+            if row["base"]["status"] != "verified":
+                local["errors"].append({"producer": "crab", "reason": "image_base_unverified"})
         local.setdefault("image_archives", []).append(row)
         _record(scope, int(image.root), [image.reason] if image.reason else [])
         if image.reason:
@@ -523,8 +590,13 @@ def _archives(options, work, local, images, inputs):
         if packages and image.reason != "image_platform_unsupported":
             # Never inherit --online or route an archive to a registry or daemon.
             selection = replace(options, engines="trivy-image", image=image.digest, offline=True)
+            cache = options.cache_dir or engines.default_cache_dir()
+            before = image_comparison.database_identity(cache, options.directory)
             (producer, report, meta), = engines.run_engines(selection, work, archive=image.archive)
-            if options.engines == "auto" and meta.get("reason") == "not_installed":
+            if before and meta.get("status") == "complete" and before == image_comparison.database_identity(cache, options.directory):
+                row["advisory_db"] = before
+            # Under auto, an engine that is not installed, or not recorded in a strict manifest, is skipped.
+            if options.engines == "auto" and meta.get("reason") in ("not_installed", "not_in_manifest"):
                 meta["status"] = "skipped"
             inputs.append((producer, report, dict(meta, archive=image)))
             row["package_input"] = len(inputs)
@@ -554,6 +626,11 @@ def execute(options):
     images = Inventory()
     local = scan(root, grammar=options.mojo_grammar, strict=options.engines == "all",
                  compose=options.compose, images=images, discover_images=options.discover_images)
+    if options.compose_rendered is not None:
+        metadata = options.compose_metadata or rendered_compose.settings(options.compose_rendered, None, [], None)
+        rendered_compose.analyze(options.compose_rendered, root, metadata, options.compose, local)
+    if options.runtime_bench:
+        runtime_bench.collect(options.runtime_bench, local)
     sboms = {}
     inventory = options.inventory
     raw_error = None
@@ -590,7 +667,8 @@ def _run(options, root, work, local, images, inputs, inventory, sboms):
             try:
                 sboms.update(generate(root, options.engine_paths.get("syft"), options.sbom_formats,
                                       timeout=options.engine_timeout, revision=options.revision,
-                                      archive=archive if options.image_sbom else None))
+                                      archive=archive if options.image_sbom else None,
+                                      manifest=options.engine_manifest))
                 if options.image_sbom:
                     local["sbom_digest"] = archive.digest
                     local["image_archives"][0]["sbom"] = "complete"

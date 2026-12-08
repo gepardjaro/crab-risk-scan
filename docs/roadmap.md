@@ -18,7 +18,27 @@ flowchart TD
 
 Scripts that captured stdout from `admin create-token` must pass `--output-file FILE` and read the token from that new file in a private directory. See [server administration](server.md).
 
+`engines install` and `scan` behave as before without the new [engine manifest](integrations.md#engine-integrity-manifest) options. `engines install --manifest FILE` records an installation, and `--engine-manifest FILE` or `CRAB_ENGINE_MANIFEST` turns on strict mode. Existing installations need one `engines install --manifest FILE` run to get a manifest. Strict mode adds the import reasons `not_in_manifest`, `integrity_failed`, `manifest_outdated`, `manifest_invalid` and `version_unknown`, and the SBOM errors `sbom_integrity_failed`, `sbom_not_in_manifest` and `sbom_manifest_outdated`. Report schema 3 is unchanged. With `--output` SBOM files, CRAB now writes the report files first, so a failed inventory no longer prevents `report.json`. Syft runs with the scanned folder removed from its `PATH`, like the other engines.
+
 Output paths are now checked before writing ([output files and directories](reporting.md#output-files-and-directories)). These invocations fail with exit 2: an output folder or file reached through a symbolic link or junction inside the scanned directory, the CI workspace or the working directory; an existing destination that is a link, directory or special file; and on POSIX a link owned by another user. Pass a destination outside the checkout instead. New output directories are created with mode 0700, and `sbom --output` now creates a missing parent directory instead of failing. The GitHub Action writes to a new private folder under `$RUNNER_TEMP` unless `output-dir` is set; a chosen `output-dir` must be new or empty. The Azure Pipelines template refuses a non-empty results folder. The Jenkins scan stage fails when `ci` exits 2.
+
+ShellCheck now also receives files without a shell extension whose first line is a `sh`, `bash`, `dash` or `ksh` shebang, such as Git hooks or `deploy.prod` ([issue #163](https://github.com/jarhu/crab-risk-scan/issues/163)). Common extensions that name another language, data, documents, media or archives are not probed. A target whose only shell scripts lack a shell extension previously recorded ShellCheck as `skipped/not_applicable`. Such a scan can now report new SC2046, SC2068, SC2086 or SC2294 findings or a `partial` row. Without ShellCheck installed, `auto` records `skipped/not_installed` and keeps the exit status, while `--engines all` or `--engines shellcheck` records `failed/not_installed` and exits 2. Engine runs now report pack revision `crab-shellcheck-v2` instead of `shellcheck-default`. A ShellCheck finding missing against a `shellcheck-default` baseline stays unverified until a comparable baseline is available. Against such a baseline, existing findings in unchanged scripts without a shell extension can appear as new and count towards new-only gates.
+
+### Image baseline report compatibility (#83)
+
+Schema 3 remains the report format, but local archive scans now add `image_archives[].repository_names` even without `--new-since`, and may add `advisory_db`. Image comparisons add `comparison.images` and may report `image_baseline_unverified`. Older schema-3 validators reject these optional additions (including the receiving CRAB server, which returns HTTP 422). **Upgrade all receiving server instances and external report validators before upgrading scanners, workers or CI images.** Historical reports remain readable by the new consumers, but regenerate image baselines with the new scanner and comparable offline database evidence before using new-only image gates. Keep matching scanner and consumer versions during rollout; roll back the producers before rolling back consumers. Do not remove coverage fields to bypass validation.
+
+### Image layer and base provenance compatibility (#81, #82)
+
+Successful local archive scans now record `image_archives[].layers`, including verified stored digests, DiffIDs and optional history indices, even without `--base-image`. Archive records may also contain `base`, and image vulnerability findings may carry `image_layer` and `image_origin`. The report remains schema 3, but earlier strict validators reject these optional additions; older receiving CRAB servers return HTTP 422. **Upgrade every receiving server instance and external schema validator before upgrading scanner, worker or CI images.** Historical reports remain readable, but cannot provide the new provenance evidence. Rescan to obtain it rather than inferring missing origins. Policy v1 also gains optional `gates.image_origin` thresholds and report violation identifiers: upgrade policy validators before using these gates. If rolling back, roll back producers before consumers and stop using the new policy options.
+
+### Effective Compose report compatibility (#84)
+
+Reports using `--compose-rendered` add optional schema-3 `rendered_compose` deployment metadata, `container_coverage.compose-rendered`, finding-level `rendered_compose` evidence and comparison coverage. Older strict schema validators and receiving CRAB servers reject these additions (HTTP 422). Upgrade all receiving server instances and external validators before enabling rendered Compose in upgraded scanners, workers or CI images. Historical reports remain readable; regenerate rendered baselines with matching deployment, profiles and check settings before enabling new-only gates. SARIF uses synthetic deployment/service URIs and preserves the rendered line in result properties, not as a checkout location.
+
+### Saved Docker Bench report compatibility (#85)
+
+Reports using `--docker-bench` add optional schema-3 `runtime_assessments`, `container_coverage.runtime-bench`, finding-level `runtime_assessment` and `comparison.runtime_bench`. Older strict validators and receiving CRAB servers reject these additions (HTTP 422). Upgrade receiving servers and external report validators before enabling Docker Bench imports in scanners, workers or CI. Historical reports remain readable but lack runtime evidence; collect a fresh assessment with explicit expected checks before using runtime new-only gates. Roll back producers before consumers.
 
 ## Decisions
 
@@ -39,7 +59,7 @@ Output paths are now checked before writing ([output files and directories](repo
 
 | Logical module | Location |
 |---|---|
-| crab-core | `crab_risk_scan/pipeline.py`, `engines.py`, `reporting.py`, `triage.py`, `enrich.py`, `netpolicy.py` |
+| crab-core | `crab_risk_scan/pipeline.py`, `engines.py`, `integrity.py`, `reporting.py`, `triage.py`, `enrich.py`, `netpolicy.py` |
 | crab-adapters | `crab_risk_scan/adapters.py`, `engines.lock.json`, `engines/` |
 | crab-cli | `crab_risk_scan/__main__.py` |
 | crab-runner | `crab_risk_scan/runner.py`, `integrations/` |
@@ -113,6 +133,14 @@ uses a filesystem alias so workers can compare it to the resolved scan directory
 
 `PATCH /schedules/{id}` no longer re-validates a `source` equal to the stored one (an empty git `ref` is ignored) and no longer gives it to the caller. Previously any PATCH that carried the source, such as the WebUI's cron-only edit, re-validated it under the caller's role: maintainers got 422 on administrator path schedules, and an administrator's edit silently widened a maintainer schedule to the worker scope. An administrator who wants the wider scope now changes the source or re-creates the schedule. Clients that re-send the source unchanged need no change.
 
+### Upgrading to posture scans
+
+The server database moves to schema 4 on first start, which adds the nullable `scans.posture` column and the `ix_scans_project_posture` index. Stop every older API instance before starting this release: a release with schema 3 refuses to start on a schema-4 database. Existing scans are decided from the coverage stored with them, oldest first, by the schedule loop and by the next upload of the project; with `--no-scheduler`, scans stored before schema 3 also wait for history processing, which history requests trigger. Until a project's scans are decided its dashboard shows its newest scan, as before.
+
+Scans stored by a schema-3 release did not record how many files they read, and the upgrade does not read their reports to find out. When such a scan is decided, a producer it skipped as `not_applicable` or `no_packages` counts as missing, and the zero-file rule does not apply. A project that dropped its last Terraform or lock file before the upgrade therefore keeps its older posture scan until a scan uploaded after the upgrade replaces it, or a maintainer chooses a scan with `PUT /projects/{key}/posture`. Scans stored before schema 3 are not affected, because history processing rebuilds their coverage from the report.
+
+Dashboard `counts`, `categories`, `policy`, `trend` and top lists now cover each project's posture scan, so they can differ from `latest_scan.counts`. The API changes are additive: `posture_scan` on project items and dashboards, `posture_gap` on the project dashboard and `PUT /projects/{key}/posture`. Scans without a branch, such as worker job scans, count toward the default branch until jobs record their branch (#138). Changing `default_branch` does not rewrite earlier decisions. Posture per history stream is a possible follow-up.
+
 ### Upgrading to finding history and ownership
 
 The server database moves to schema 3 on first start. New columns and the `history_streams` and `finding_history` tables are added without reading stored reports. Existing scans are attached to history in batches afterwards, by the scheduler and by the first history request for a project; until then `GET /projects/{key}/findings` answers `pending: true`. Upgrade every API instance before relying on history; scans stored by an older instance during a rolling upgrade are picked up the same way.
@@ -140,7 +168,10 @@ The same applies to Compose without the `compose` extra: `container_coverage.com
 `parser_not_installed` instead of one `compose_parser_unavailable` error per file, and `--engines all`,
 `--compose-hardening`, `--discover-images` or a custom `--compose-admin-ports` list (other than `none` or the
 default list) adds one `compose_parser_not_installed` error (exit 2).
-The server scan detail API adds `container_coverage`, and the WebUI lists applicable container scopes under Coverage. Pipelines that relied on exit 2 for a default install without the `pinch`,
+The server scan detail API adds `container_coverage`, and the WebUI lists applicable container scopes under Coverage.
+Server ScanSummary objects (scan lists, latest scans, uploads, compare and dashboards) add `coverage_complete`, computed
+from the stored coverage subset with the reports' rule; no report schema, database schema or CLI change. Many existing
+`auto` scans with a skipped engine or parser now show "coverage incomplete" beside an unchanged `status`. Pipelines that relied on exit 2 for a default install without the `pinch`,
 `templates` or `compose` extras should use `--engines all` or install the extras. Update strict report validators
 and the receiving CRAB server first.
 Checkov resource names outside the supported character set are now normalized instead of rejecting the report;

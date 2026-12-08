@@ -6,6 +6,7 @@ and writes its report to a private directory outside the scanned tree.
 """
 import contextlib
 import errno
+import functools
 import io
 import hashlib
 import json
@@ -27,7 +28,7 @@ import zipfile
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath, PureWindowsPath
 
-from . import checkov_wheel, netpolicy
+from . import __version__, checkov_wheel, integrity, netpolicy
 from .evidence import token
 from .rules import is_dockerfile
 
@@ -56,6 +57,7 @@ EXCLUDE = {".git", ".hg", ".svn"}
 FILE_LIMIT = 200_000
 DOWNLOAD_LIMIT = 2 * 1024 * 1024 * 1024
 WRITE_LIMIT = 4 * 1024 * 1024 * 1024
+ARCHIVE_MEMBERS = 100_000
 STOP_SIGNALS = frozenset({signal.SIGTERM, signal.SIGINT})
 GUARD = Path(__file__).with_name("engine_guard.py")
 # Seconds a guard gets to kill and reap its engine once the scan asks it to stop.
@@ -402,8 +404,10 @@ def kill_tree(process):
 
 
 def run_isolated(command, work, *, timeout, target=None, env=None, stdout=None, online=False,
-                 write_limit=WRITE_LIMIT):
+                 write_limit=WRITE_LIMIT, guard=None):
     """Run one engine command. Diagnostics are discarded because they can quote target source.
+
+    In strict mode, `guard` verifies the installation before any child is started.
 
     On POSIX the engine runs under engine_guard.py, which holds a socket whose other end only
     this process holds. Closing it, on a stop or because this process died by any route,
@@ -414,6 +418,8 @@ def run_isolated(command, work, *, timeout, target=None, env=None, stdout=None, 
     link = end = None
     with contextlib.ExitStack() as stack:
         options["stdout"] = stack.enter_context(open(stdout, "wb")) if stdout else subprocess.DEVNULL
+        if guard is not None:
+            guard()
         if os.name == "nt":
             options["creationflags"] = subprocess.CREATE_NO_WINDOW
         else:
@@ -531,12 +537,12 @@ def deferred_stop():
         signal.pthread_sigmask(signal.SIG_SETMASK, previous)
 
 
-def probe(command, *, target=None, env=None, timeout=60):
+def probe(command, *, target=None, env=None, timeout=60, guard=None):
     """Run a version command in isolation and return its stdout text, or None."""
     with private_workspace(target) as work:
         out = work.output / "version.txt"
         try:
-            outcome = run_isolated(command, work, timeout=timeout, target=target, env=env, stdout=out)
+            outcome = run_isolated(command, work, timeout=timeout, target=target, env=env, stdout=out, guard=guard)
         except OSError:
             return None
         if outcome.returncode != 0:
@@ -559,12 +565,33 @@ def _first_version(text):
 # Target inventory and applicability
 
 
+# ShellCheck input selection. Files without a shell suffix are probed for a shell shebang (issue #163),
+# except for extensions that name another language, data, documents, media or archives.
+SHELL_SUFFIXES = (".sh", ".bash", ".ksh", ".bats")
+NOT_SHELL_SUFFIXES = frozenset({
+    ".py", ".pyw", ".pyi", ".rb", ".pl", ".pm", ".php", ".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx", ".lua",
+    ".java", ".kt", ".scala", ".go", ".rs", ".c", ".h", ".cc", ".cpp", ".hpp", ".cs", ".swift", ".r",
+    ".ps1", ".psm1", ".psd1", ".bat", ".cmd", ".zsh", ".fish", ".csh", ".tcsh",
+    ".json", ".yaml", ".yml", ".toml", ".xml", ".ini", ".cfg", ".conf", ".lock", ".csv", ".tsv", ".sql",
+    ".md", ".rst", ".txt", ".adoc", ".html", ".htm", ".css", ".scss", ".svg", ".pdf", ".doc", ".docx",
+    ".png", ".jpg", ".jpeg", ".gif", ".ico", ".bmp", ".webp", ".mp3", ".mp4", ".woff", ".woff2", ".ttf",
+    ".zip", ".gz", ".tgz", ".bz2", ".xz", ".zst", ".tar", ".jar", ".whl", ".so", ".dll", ".exe", ".bin",
+    ".o", ".a", ".class", ".pyc", ".map", ".7z", ".rar", ".wasm", ".dylib", ".tif", ".tiff", ".wav", ".mov",
+    ".otf", ".xls", ".xlsx", ".sqlite", ".db", ".parquet",
+} | {suffix for suffixes in LANGUAGE_SUFFIXES.values() for suffix in suffixes if suffix.startswith(".")}) - set(SHELL_SUFFIXES)
+SHELL_INTERPRETERS = frozenset({"sh", "bash", "dash", "ksh"})
+SHEBANG_LIMIT = 256  # CRAB policy: a first line longer than this is not treated as a shebang
+_HEAD_READ = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)
+
+
 @dataclass
 class Files:
     paths: list = field(default_factory=list)
     names: set = field(default_factory=set)
     suffixes: set = field(default_factory=set)
     truncated: bool = False
+    root: Path | None = None
+    _shell: list | None = field(default=None, init=False, repr=False, compare=False)
 
     def has_suffix(self, *suffixes):
         return any(s in self.suffixes for s in suffixes)
@@ -574,7 +601,7 @@ class Files:
 
 
 def inventory(root):
-    files = Files()
+    files = Files(root=Path(root))
     for folder, dirs, names in os.walk(root):
         dirs[:] = sorted(d for d in dirs if d not in EXCLUDE and not (Path(folder) / d).is_symlink())
         for name in sorted(names):
@@ -652,7 +679,16 @@ class Context:
     version: str | None
     module_manifest: Path | None = None
     selected_frameworks: list | None = None
+    guard: object = None
     archive: Path | None = None
+
+
+@dataclass
+class Launch:
+    """What to run for a prepared engine, and the strict-mode check before each launch."""
+    executable: Path
+    module_manifest: Path | None = None
+    guard: object = None
 
 
 @dataclass
@@ -661,8 +697,106 @@ class Command:
     stdout: Path | None = None
 
 
+def _read_head(path, limit):
+    """Up to `limit` leading bytes of a regular, non-symlink file, or None.
+
+    Special files are never opened; a file swapped after lstat is caught by O_NOFOLLOW,
+    O_NONBLOCK and the fstat type and inode check. Only the final path component is
+    protected against symlinks."""
+    try:
+        info = os.lstat(path)
+    except OSError:
+        return None
+    if not stat.S_ISREG(info.st_mode):
+        return None
+    try:
+        fd = os.open(path, _HEAD_READ)
+    except OSError:
+        return None
+    try:
+        opened = os.fstat(fd)
+        if not stat.S_ISREG(opened.st_mode) or (opened.st_dev, opened.st_ino) != (info.st_dev, info.st_ino):
+            return None
+        chunks, size = [], 0
+        while size < limit:
+            chunk = os.read(fd, limit - size)
+            if not chunk:
+                break
+            chunks.append(chunk)
+            size += len(chunk)
+        return b"".join(chunks)
+    except OSError:
+        return None
+    finally:
+        os.close(fd)
+
+
+def _env_command(tokens):
+    """The command name `env` would run for its argument tokens, or None."""
+    index = 0
+    while index < len(tokens):
+        token = tokens[index]
+        index += 1
+        if token == "--":
+            break
+        if token in ("--unset", "--chdir"):
+            index += 1
+        elif token == "--split-string":
+            continue
+        elif token.startswith("--split-string="):
+            tokens = [*token.partition("=")[2].split(), *tokens[index:]]
+            index = 0
+        elif token == "-" or token.startswith("--"):
+            continue
+        elif token.startswith("-") and len(token) > 1:
+            cluster = token[1:]
+            for position, option in enumerate(cluster):
+                rest = cluster[position + 1:]
+                if option in "uCP":
+                    if not rest:
+                        index += 1
+                    break
+                if option == "S":
+                    if rest:
+                        tokens = [*rest.split(), *tokens[index:]]
+                        index = 0
+                    break
+        elif "=" in token:
+            continue
+        else:
+            return token.rsplit("/", 1)[-1]
+    return tokens[index].rsplit("/", 1)[-1] if index < len(tokens) else None
+
+
+def _shell_shebang(path):
+    """Whether the first line of `path` is a sh, bash, dash or ksh shebang, directly or via env.
+
+    The line is never logged, stored or returned."""
+    head = _read_head(path, SHEBANG_LIMIT)
+    if not head or not head.startswith(b"#!"):
+        return False
+    line, newline, _ = head.partition(b"\n")
+    if not newline and len(head) >= SHEBANG_LIMIT:
+        return False
+    tokens = line[2:].decode("latin-1").split()
+    if not tokens:
+        return False
+    name = tokens[0].rsplit("/", 1)[-1]
+    if name == "env":
+        name = _env_command(tokens[1:])
+    return name in SHELL_INTERPRETERS
+
+
 def _shellcheck_files(files):
-    return files.matching(".sh", ".bash", ".ksh", ".bats")
+    """ShellCheck inputs in inventory order: shell suffixes plus shell-shebang files without a shell suffix.
+
+    The probe runs lazily, once per inventory, so scans that never evaluate ShellCheck read no content."""
+    if files._shell is None:
+        files._shell = [p for p in files.paths
+                        if (suffix := PurePosixPath(p).suffix.lower()) in SHELL_SUFFIXES
+                        or (suffix not in NOT_SHELL_SUFFIXES and files.root is not None
+                            and _shell_shebang(files.root / p))]
+    return files._shell
 
 
 def _powershell_files(files):
@@ -828,7 +962,7 @@ REGISTRY = {
                        lambda files, options: bool(files.paths)),
     "checkov": Engine("checkov", "checkov", "checkov", "checkov-default", build_checkov, exit_zero,
                       lambda files, options: checkov_frameworks(files, online=not options.offline)),
-    "shellcheck": Engine("shellcheck", "shellcheck", "shellcheck", "shellcheck-default", build_shellcheck,
+    "shellcheck": Engine("shellcheck", "shellcheck", "shellcheck", "crab-shellcheck-v2", build_shellcheck,
                          exit_shellcheck, lambda files, options: bool(_shellcheck_files(files))),
     "psscriptanalyzer": Engine("psscriptanalyzer", "psscriptanalyzer", "psscriptanalyzer", "crab-pssa-v1",
                                build_psscriptanalyzer, exit_zero,
@@ -865,21 +999,22 @@ def selected(selection):
     return [name for name in ENGINES if name in selection.split(",")]
 
 
-def tool_version(tool, executable, *, target=None, cache_dir=None, module_manifest=None):
+def tool_version(tool, executable, *, target=None, cache_dir=None, module_manifest=None, guard=None):
     """Detected version of an installed tool, or None."""
     if tool == "psscriptanalyzer":
         if module_manifest is None:
             return None
         script = "(Import-PowerShellDataFile -LiteralPath $env:CRAB_PSSA_MANIFEST -ErrorAction Stop).ModuleVersion"
         return _first_version(probe([str(executable), "-NoLogo", "-NoProfile", "-NonInteractive", "-Command",
-                                     script], target=target, env={"CRAB_PSSA_MANIFEST": str(module_manifest)}))
+                                     script], target=target, env={"CRAB_PSSA_MANIFEST": str(module_manifest)},
+                                    guard=guard))
     command = {"gitleaks": ["version"], "syft": ["version"]}.get(tool, ["--version"])
-    return _first_version(probe([str(executable), *command], target=target))
+    return _first_version(probe([str(executable), *command], target=target, guard=guard))
 
 
-def trivy_rule_pack(executable, cache_dir, target):
+def trivy_rule_pack(executable, cache_dir, target, guard=None):
     text = probe([str(executable), "version", "--format", "json", "--cache-dir", str(cache_dir / "trivy")],
-                 target=target)
+                 target=target, guard=guard)
     try:
         updated = json.loads(text)["VulnerabilityDB"]["UpdatedAt"][:10]
         return token("trivy-db@" + updated) if re.fullmatch(r"\d{4}-\d{2}-\d{2}", updated) else "trivy-db"
@@ -924,7 +1059,10 @@ def run_engine(engine, ctx, timeout):
             return "failed", "timeout"
         try:
             outcome = run_isolated(command.argv, ctx.work, timeout=max(1, int(remaining)), target=ctx.target,
-                                   env=env, stdout=command.stdout, online=not ctx.offline)
+                                   env=env, stdout=command.stdout, online=not ctx.offline, guard=ctx.guard)
+        except integrity.IntegrityError as exc:
+            print(f"crab-risk-scan: {exc}", file=sys.stderr)
+            return "failed", exc.reason
         except OSError:
             return "failed", "launch_failed"
         if outcome.timed_out:
@@ -948,7 +1086,10 @@ def run_engine(engine, ctx, timeout):
 
 
 def _prepare(engine, options, target, files, cache_dir, module_manifest=None):
-    """Resolve one engine. Returns (meta, executable) or (meta with status and reason, None)."""
+    """Resolve one engine. Returns (meta, Launch) or (meta with status and reason, None).
+
+    With an engine manifest the engine runs only from its verified installation, each launch is verified
+    again, and an applicable recorded engine that fails verification or its probe fails, even in `auto`."""
     meta = {"origin": "engine", "version": None, "rule_pack": engine.rule_pack}
     applicable = engine.applicable(files, options)
     if engine.name == "checkov":
@@ -956,9 +1097,24 @@ def _prepare(engine, options, target, files, cache_dir, module_manifest=None):
         meta["offline_helm"] = options.offline and "Chart.yaml" in files.names
     if not applicable:
         return dict(meta, status="skipped", reason="not_applicable"), None
-    executable, reason = discover(engine.tool, options.engine_paths.get(engine.tool), target)
-    version = tool_version(engine.tool, executable, target=target, module_manifest=module_manifest) if executable else None
+    manifest, guard, reason = options.engine_manifest, None, None
+    try:
+        if manifest is not None:
+            trusted = verify_engine(manifest, engine.tool, target)
+            executable, module_manifest = trusted.executable, trusted.module_manifest
+            guard = functools.partial(verify_engine, manifest, engine.tool, target)
+        else:
+            executable, reason = discover(engine.tool, options.engine_paths.get(engine.tool), target)
+        version = tool_version(engine.tool, executable, target=target, module_manifest=module_manifest,
+                               guard=guard) if executable else None
+    except integrity.IntegrityError as exc:
+        if exc.reason == "not_in_manifest" and options.engines == "auto":
+            return dict(meta, status="skipped", reason=exc.reason), None
+        print(f"crab-risk-scan: {exc}", file=sys.stderr)
+        return dict(meta, status="failed", reason=exc.reason), None
     if version is None:
+        if manifest is not None:
+            return dict(meta, status="failed", reason="version_unknown"), None
         # `auto` records missing engines as skipped; `all` and explicit names treat them as failures.
         status = "skipped" if options.engines == "auto" else "failed"
         return dict(meta, status=status, reason=reason or "not_installed"), None
@@ -968,12 +1124,16 @@ def _prepare(engine, options, target, files, cache_dir, module_manifest=None):
     if engine.tool == "trivy":
         if options.offline and not trivy_database_present(cache_dir):
             return dict(meta, status="failed", reason="database_missing"), None
-        meta["rule_pack"] = trivy_rule_pack(executable, cache_dir, target)
+        try:
+            meta["rule_pack"] = trivy_rule_pack(executable, cache_dir, target, guard=guard)
+        except integrity.IntegrityError as exc:
+            print(f"crab-risk-scan: {exc}", file=sys.stderr)
+            return dict(meta, status="failed", reason=exc.reason), None
     if engine.name == "osv-scanner":
         meta["rule_pack"] = "osv-offline" if options.offline else "osv-online"
         if options.offline and not osv_database_present(cache_dir, files):
             return dict(meta, status="failed", reason="database_missing"), None
-    return meta, executable
+    return meta, Launch(executable, module_manifest, guard)
 
 
 def run_engines(options, work_root, *, archive=None, omit_image=False, into=None):
@@ -994,11 +1154,13 @@ def run_engines(options, work_root, *, archive=None, omit_image=False, into=None
     for name in names:
         engine = REGISTRY[name]
         truncated = files.truncated and name != "trivy-image"
-        manifest = pssa_manifest(target) if engine.tool == "psscriptanalyzer" else None
-        meta, executable = _prepare(engine, options, target, files, cache_dir, manifest)
-        if executable is not None and unsafe:
-            meta, executable = dict(meta, status="failed", reason="work_dir_inside_target"), None
-        if executable is None:
+        # Strict mode takes the module from the manifest; discovery would search other module folders.
+        manifest = pssa_manifest(target) if engine.tool == "psscriptanalyzer" and options.engine_manifest is None \
+            else None
+        meta, launch = _prepare(engine, options, target, files, cache_dir, manifest)
+        if launch is not None and unsafe:
+            meta, launch = dict(meta, status="failed", reason="work_dir_inside_target"), None
+        if launch is None:
             if truncated:
                 meta.update(status="failed", reason="inventory_truncated")
             results.append((engine.producer, None, meta))
@@ -1006,8 +1168,9 @@ def run_engines(options, work_root, *, archive=None, omit_image=False, into=None
         work = Workspace(Path(tempfile.mkdtemp(prefix=name + "-", dir=work_root)))
         for sub in (work.home, work.tmp, work.cwd, work.output):
             sub.mkdir(mode=0o700)
-        ctx = Context(name, executable, target, work, work.root / "report.json", files, cache_dir,
-                      options.offline, options.image, meta["version"], manifest, meta.get("selected_frameworks"), archive)
+        ctx = Context(name, launch.executable, target, work, work.root / "report.json", files, cache_dir,
+                      options.offline, options.image, meta["version"], launch.module_manifest,
+                      meta.get("selected_frameworks"), launch.guard, archive)
         if engine.tool == "psscriptanalyzer" and not provide_powershell_policy(work, target):
             status, reason = "failed", "execution_policy_unreadable"
         else:
@@ -1031,19 +1194,32 @@ def run_engines(options, work_root, *, archive=None, omit_image=False, into=None
 # Listing
 
 
-def describe(engine_paths=None):
-    """One record per tool: pinned version, resolved path and detected version."""
+def describe(engine_paths=None, manifest=None):
+    """One record per tool: pinned version, resolved path and detected version.
+
+    With a manifest every recorded engine is verified before its version probe."""
     lock = load_lock()["engines"]
     rows = []
     for tool in TOOLS:
         entry = lock.get(tool, {})
-        path, reason = discover(tool, (engine_paths or {}).get(tool))
-        manifest = pssa_manifest(Path.cwd()) if tool == "psscriptanalyzer" and path else None
-        version = tool_version(tool, path, module_manifest=manifest) if path else None
+        path = module = guard = version = None
+        try:
+            if manifest is not None:
+                trusted = verify_engine(manifest, tool)
+                path, module = trusted.executable, trusted.module_manifest
+                guard = functools.partial(verify_engine, manifest, tool)
+            else:
+                path, reason = discover(tool, (engine_paths or {}).get(tool))
+                module = pssa_manifest(Path.cwd()) if tool == "psscriptanalyzer" and path else None
+            version = tool_version(tool, path, module_manifest=module, guard=guard) if path else None
+        except integrity.IntegrityError as exc:
+            if exc.reason != "not_in_manifest":
+                print(f"crab-risk-scan: {exc}", file=sys.stderr)
+            path, reason = None, exc.reason
         if path is None:
             status = reason
         elif version is None:
-            status = "not_installed" if tool == "psscriptanalyzer" else "version_unknown"
+            status = "not_installed" if tool == "psscriptanalyzer" and manifest is None else "version_unknown"
         else:
             status = "ok" if version == entry.get("version") else "version_mismatch"
         rows.append({"name": tool, "pinned": entry.get("version"), "path": str(path) if path else None,
@@ -1051,6 +1227,40 @@ def describe(engine_paths=None):
                      "engines": [name for name in ENGINES if REGISTRY[name].tool == tool]
                      or (["sbom"] if tool == "syft" else [])})
     return rows
+
+
+def engine_layout(tool, entry, platform_key):
+    """The files and trees that CRAB's installer writes for `tool`. A manifest must record exactly these,
+    so it cannot leave out the code a launcher runs (a venv, a module, native sidecars)."""
+    name = executable_name(tool)
+    if entry["install"] == "pip":
+        return {"files": {f"bin/{name}"}, "trees": {f"venvs/{tool}"}, "runtime": False,
+                "executable": f"bin/{name}", "module": None}
+    if entry["install"] == "module":
+        folder = f"modules/{entry['module']}/{entry['version']}"
+        return {"files": set(), "trees": {folder}, "runtime": True, "executable": None,
+                "module": f"{folder}/{entry['module']}.psd1"}
+    asset = entry["assets"].get(platform_key) or entry["assets"].get("any") or {}
+    files = {f"bin/{name}"} | {f"bin/{PurePosixPath(extra).name}" for extra in asset.get("files", [])}
+    return {"files": files, "trees": set(), "runtime": False, "executable": f"bin/{name}", "module": None}
+
+
+def lock_digest(tool, entry):
+    """SHA-256 of the pinned lock entry, and of the requirement lock for pip engines."""
+    digest = hashlib.sha256(json.dumps(entry, sort_keys=True, separators=(",", ":")).encode())
+    if entry.get("install") == "pip":
+        digest.update(pip_requirements(entry).read_bytes())
+    return digest.hexdigest()
+
+
+def verify_engine(manifest, tool, target=None, *, entries=None, check_bin=True):
+    """Verify one engine against an engine manifest before it runs. Returns integrity.Trusted."""
+    entries = entries or load_lock()["engines"]
+    if tool not in entries:
+        raise integrity.IntegrityError("not_in_manifest", f"engine integrity: {tool} is not a pinned engine")
+    entry = entries[tool]
+    return manifest.verify(tool, engine_layout(tool, entry, current_platform()), lock_digest(tool, entry),
+                           target, check_bin=check_bin)
 
 
 # ---------------------------------------------------------------------------
@@ -1094,6 +1304,7 @@ def _archive_members(archive, fmt):
     if fmt == "zip":
         with zipfile.ZipFile(archive) as bundle:
             infos = bundle.infolist()
+            _archive_limits(len(infos), sum(info.file_size for info in infos))
             for info in infos:
                 _safe_name(info.filename)
                 if stat.S_ISLNK(info.external_attr >> 16):
@@ -1107,7 +1318,10 @@ def _archive_members(archive, fmt):
     if mode is None:
         raise EngineError(f"unsupported archive format {fmt}")
     with tarfile.open(archive, mode) as bundle:
-        members = bundle.getmembers()
+        members = []
+        for member in bundle:
+            members.append(member)
+            _archive_limits(len(members), sum(item.size for item in members))
         for member in members:
             _safe_name(member.name)
             if not (member.isfile() or member.isdir()):
@@ -1118,32 +1332,56 @@ def _archive_members(archive, fmt):
                     yield _safe_name(member.name).as_posix(), stream
 
 
+def _archive_limits(count, size):
+    if count > ARCHIVE_MEMBERS or size > WRITE_LIMIT:
+        raise EngineError("archive exceeds the member or expanded size limit")
+
+
+def _make_folders(path):
+    """Create missing folders without group or other write access, whatever the umask: strict mode refuses
+    installation folders that others can change."""
+    missing = []
+    while not path.exists():
+        missing.append(path)
+        path = path.parent
+    for folder in reversed(missing):
+        folder.mkdir(mode=0o755, exist_ok=True)
+
+
 def _write_file(path, stream, mode):
-    path.parent.mkdir(parents=True, exist_ok=True)
+    """Write atomically and return the manifest record of the bytes written."""
+    _make_folders(path.parent)
     handle, temp = tempfile.mkstemp(dir=path.parent, prefix=".crab-")
+    digest, size = hashlib.sha256(), 0
     try:
         with os.fdopen(handle, "wb") as out:
-            shutil.copyfileobj(stream, out)
+            while chunk := stream.read(1024 * 1024):
+                digest.update(chunk)
+                size += len(chunk)
+                out.write(chunk)
         os.chmod(temp, mode)
         os.replace(temp, path)
     except BaseException:
         Path(temp).unlink(missing_ok=True)
         raise
+    return {"type": "file", "sha256": digest.hexdigest(), "size": size}
 
 
 def extract(archive, fmt, wanted, destination):
-    """Extract `wanted` {member name: destination file name}, or every file when wanted is None."""
-    found = set()
+    """Extract `wanted` {member name: destination file name}, or every file when wanted is None.
+    Returns {written path relative to destination: record}."""
+    found, written = set(), {}
     for name, stream in _archive_members(archive, fmt):
         if wanted is None:
-            _write_file(destination / PurePosixPath(name), stream, 0o644)
+            written[PurePosixPath(name).as_posix()] = _write_file(destination / PurePosixPath(name), stream, 0o644)
             found.add(name)
         elif name in wanted:
-            _write_file(destination / wanted[name], stream, 0o755)
+            written[wanted[name]] = _write_file(destination / wanted[name], stream, 0o755)
             found.add(name)
     missing = set(wanted or ()) - found
     if missing:
         raise EngineError(f"archive is missing {', '.join(sorted(missing))}")
+    return written
 
 
 def _install_download(tool, entry, asset, dest, opener):
@@ -1153,12 +1391,12 @@ def _install_download(tool, entry, asset, dest, opener):
         archive = download(asset["url"], asset["sha256"], Path(scratch) / "download", opener=opener)
         if fmt == "binary":
             with open(archive, "rb") as stream:
-                _write_file(binary, stream, 0o755)
+                written = {binary.name: _write_file(binary, stream, 0o755)}
         else:
             wanted = {asset["member"]: binary.name}
             wanted.update({name: PurePosixPath(name).name for name in asset.get("files", [])})
-            extract(archive, fmt, wanted, dest / "bin")
-    return binary
+            written = extract(archive, fmt, wanted, dest / "bin")
+    return binary, {"files": {f"bin/{name}": record for name, record in written.items()}, "trees": {}}
 
 
 def _install_module(tool, entry, asset, dest, opener):
@@ -1166,12 +1404,18 @@ def _install_module(tool, entry, asset, dest, opener):
     with tempfile.TemporaryDirectory(dir=dest) as scratch:
         archive = download(asset["url"], asset["sha256"], Path(scratch) / "download", opener=opener)
         staging = Path(scratch) / "module"
-        extract(archive, asset.get("format", "zip"), None, staging)
+        staging.mkdir(mode=0o755)
+        written = extract(archive, asset.get("format", "zip"), None, staging)
         if folder.exists():
             shutil.rmtree(folder)
-        folder.parent.mkdir(parents=True, exist_ok=True)
+        _make_folders(folder.parent)
         shutil.move(str(staging), str(folder))
-    return folder
+    tree = dict(written)
+    for relative in written:
+        for parent in PurePosixPath(relative).parents:
+            if parent != PurePosixPath("."):
+                tree[parent.as_posix()] = {"type": "dir"}
+    return folder, {"files": {}, "trees": {folder.relative_to(dest).as_posix(): tree}}
 
 
 def pip_requirements(entry):
@@ -1192,7 +1436,7 @@ def pip_environment(policy):
     return env
 
 
-def _install_pip(tool, entry, dest, opener=urllib.request.urlopen, policy=netpolicy.NO_POLICY):
+def _install_pip(tool, entry, dest, opener=urllib.request.urlopen, policy=netpolicy.NO_POLICY, record=False):
     if tool == "checkov" and sys.version_info < (3, 11, 5):
         raise EngineError("Checkov requires Python 3.11.5 or newer. Run engines install with a supported interpreter.")
     # pip opens its own connections: under a policy it is an engine, decided before the old venv is removed.
@@ -1201,6 +1445,9 @@ def _install_pip(tool, entry, dest, opener=urllib.request.urlopen, policy=netpol
     venv = dest / "venvs" / tool
     if venv.exists():
         shutil.rmtree(venv)
+    _make_folders(venv.parent)
+    # On POSIX the venv stays private until it is recorded, so nobody else can add files to it meanwhile.
+    venv.mkdir(mode=0o700 if os.name == "posix" else 0o777)
     # -I and a private working directory keep a checkout in the current directory off sys.path,
     # so its venv/, pip/ or ensurepip/ folders cannot replace the standard modules.
     subprocess.run([sys.executable, "-I", "-m", "venv", str(venv)], check=True, stdin=subprocess.DEVNULL, cwd=dest)
@@ -1221,21 +1468,42 @@ def _install_pip(tool, entry, dest, opener=urllib.request.urlopen, policy=netpol
                         "-r", str(requirements)],
                        check=True, stdin=subprocess.DEVNULL, cwd=dest, env=pip_environment(policy))
     shim = dest / "bin" / executable_name(tool)
-    shim.parent.mkdir(parents=True, exist_ok=True)
+    _make_folders(shim.parent)
     if os.name == "nt":
         launcher = scripts / executable_name(tool)
         if launcher.is_file():
             # pip's console-script launchers embed the absolute interpreter path, so a copy stays bound to the venv.
             with open(launcher, "rb") as stream:
-                _write_file(shim, stream, 0o755)
+                written = _write_file(shim, stream, 0o755)
         else:
-            _write_file(shim, io.BytesIO(_windows_launcher(venv, python, scripts / tool)), 0o755)
+            written = _write_file(shim, io.BytesIO(_windows_launcher(venv, python, scripts / tool)), 0o755)
     else:
         script = f"#!/bin/sh\nexec '{scripts / tool}' \"$@\"\n"
         if "'" in str(scripts):
             raise EngineError("the destination path must not contain single quotes")
-        _write_file(shim, io.BytesIO(script.encode()), 0o755)
-    return shim
+        written = _write_file(shim, io.BytesIO(script.encode()), 0o755)
+    try:
+        if os.name == "posix":
+            _drop_shared_write(venv)
+        tree = integrity.snapshot(venv) if record else None
+    except ValueError:
+        raise EngineError("the virtual environment holds links or files that cannot be recorded") from None
+    finally:
+        if os.name == "posix":
+            os.chmod(venv, 0o755)
+    return shim, {"files": {f"bin/{shim.name}": written}, "trees": {f"venvs/{tool}": tree}}
+
+
+def _drop_shared_write(root):
+    """`venv` and pip create files and folders under the umask, and some interpreter builds ship scripts
+    world-writable. Strict mode refuses anything group or other users can write. The tree is still private
+    here, so clearing the bits leaves nothing others changed."""
+    for folder, dirs, files in os.walk(root):
+        for name in dirs + files:
+            path = os.path.join(folder, name)
+            info = os.lstat(path)
+            if not stat.S_ISLNK(info.st_mode) and info.st_mode & 0o022:
+                os.chmod(path, stat.S_IMODE(info.st_mode) & ~0o022)
 
 
 def _windows_launcher(venv, python, script):
@@ -1251,10 +1519,13 @@ def _windows_launcher(venv, python, script):
     return stub.read_bytes() + f'#!"{python}"\r\n'.encode() + archive.getvalue()
 
 
-def install(dest, names=None, platform_key=None, *, lock=None, opener=None, policy=netpolicy.NO_POLICY, log=print):
+def install(dest, names=None, platform_key=None, *, lock=None, opener=None, policy=netpolicy.NO_POLICY, log=print,
+            manifest=None, pwsh=None):
     """Install pinned engines into DEST. Returns a list of (tool, status, detail).
 
-    Downloads go through the network policy (purpose `engines`); pip engines need `engine_network: allow`."""
+    Downloads go through the network policy (purpose `engines`); pip engines need `engine_network: allow`.
+    With `manifest`, also record what the installer wrote in an engine manifest for strict mode. A
+    manifest that cannot be verified completely is not written, and a previous one stays in place."""
     opener = opener or policy.opener("engines")
     dest = Path(dest).resolve()
     lock = (lock or load_lock())["engines"]
@@ -1265,8 +1536,13 @@ def install(dest, names=None, platform_key=None, *, lock=None, opener=None, poli
     unknown = [n for n in names if n not in lock]
     if unknown:
         raise EngineError(f"unknown engine {', '.join(unknown)}")
-    (dest / "bin").mkdir(parents=True, exist_ok=True)
-    results = []
+    _make_folders(dest / "bin")
+    previous = None
+    if manifest is not None:
+        manifest = Path(os.path.abspath(manifest))
+        _manifest_preflight(dest, manifest, platform_key, pwsh)
+        previous = _previous_manifest(manifest, platform_key)
+    results, records = [], {}
     for tool in names:
         entry = lock[tool]
         try:
@@ -1274,13 +1550,14 @@ def install(dest, names=None, platform_key=None, *, lock=None, opener=None, poli
             if kind == "pip":
                 if platform_key != current_platform():
                     raise EngineError("pip engines install only for the current platform")
-                path = _install_pip(tool, entry, dest, opener, policy)
+                path, record = _install_pip(tool, entry, dest, opener, policy, record=manifest is not None)
             else:
                 asset = entry["assets"].get(platform_key) or entry["assets"].get("any")
                 if asset is None:
                     raise EngineError(f"no {platform_key} release asset")
                 installer = _install_module if kind == "module" else _install_download
-                path = installer(tool, entry, asset, dest, opener)
+                path, record = installer(tool, entry, asset, dest, opener)
+            records[tool] = record
             detail = f"{entry['version']} -> {path}"
             if entry.get("requires") and discover(entry["requires"])[0] is None:
                 detail += f" (requires {entry['requires']} on PATH)"
@@ -1289,7 +1566,88 @@ def install(dest, names=None, platform_key=None, *, lock=None, opener=None, poli
                 tarfile.TarError, netpolicy.PolicyDenied) as exc:
             results.append((tool, "failed", str(exc) or type(exc).__name__))
         log(f"{results[-1][0]}: {results[-1][1]} {results[-1][2]}")
+    if manifest is not None:
+        if any(status != "installed" for _, status, _ in results):
+            log("manifest: not written, because an installation failed; the previous manifest is unchanged")
+        else:
+            _write_manifest(dest, manifest, platform_key, lock, records, previous, pwsh, log)
     return results
+
+
+def _manifest_preflight(dest, output, platform_key, pwsh):
+    if platform_key != current_platform():
+        raise EngineError("--manifest records a native installation: --platform must match this host")
+    if not integrity.local_path(dest) or not integrity.local_path(output):
+        raise EngineError("the installation folder and the manifest must be local paths")
+    if any(Path(os.path.realpath(output)).is_relative_to(dest / folder) for folder in ("bin", "venvs", "modules")):
+        raise EngineError("the manifest must not be inside the bin, venvs or modules folder of the installation")
+    if not integrity.protected(dest):
+        raise EngineError("the installation folder or a folder above it can be changed by other users, so a manifest "
+                          "could not protect it")
+    if pwsh is not None:
+        pwsh = Path(pwsh)
+        if not pwsh.is_absolute() or not integrity.local_path(pwsh) or not pwsh.is_file():
+            raise EngineError("--pwsh must be the absolute path of an installed PowerShell executable")
+        runtime = Path(os.path.realpath(pwsh)).parent
+        if not integrity.disjoint(runtime, dest) or Path(os.path.realpath(output)).is_relative_to(runtime):
+            raise EngineError("the PowerShell folder must be separate from the installation and the manifest")
+
+
+def _previous_manifest(output, platform_key):
+    if not os.path.lexists(output):
+        return None
+    try:
+        return integrity.load(output, platform=platform_key)
+    except integrity.IntegrityError as exc:
+        raise EngineError(f"the existing manifest cannot be refreshed: {exc}") from None
+
+
+def _write_manifest(dest, output, platform_key, entries, records, previous, pwsh, log):
+    """Record this run's installations plus previously recorded engines that still verify, then verify the
+    complete result against the files on disk before replacing the manifest."""
+    recorded = {}
+    if previous is not None:
+        if previous.installation != str(dest):
+            raise EngineError("manifest not written: the existing manifest describes another installation folder")
+        for tool, record in previous.engines.items():
+            if tool in records:
+                continue
+            try:
+                verify_engine(previous, tool, entries=entries, check_bin=False)
+            except integrity.IntegrityError:
+                raise EngineError(f"manifest not written: the installed {tool} no longer matches the existing "
+                                  "manifest; reinstall it") from None
+            recorded[tool] = record
+    runtime = None
+    if pwsh is not None:
+        real = Path(os.path.realpath(pwsh))
+        try:
+            runtime = {"root": str(real.parent), "executable": real.name, "tree": integrity.snapshot(real.parent)}
+        except (OSError, ValueError):
+            raise EngineError("manifest not written: the PowerShell folder holds links or files that cannot be "
+                              "recorded") from None
+    for tool, record in records.items():
+        entry = entries[tool]
+        if entry["install"] == "module":
+            if runtime is None:
+                log(f"manifest: {tool} not recorded; pass --pwsh with the PowerShell executable that runs it")
+                continue
+            record = dict(record, runtime=runtime)
+        recorded[tool] = {"version": entry["version"], "lock": lock_digest(tool, entry), **record}
+    document = {"kind": integrity.KIND, "version": integrity.VERSION, "platform": platform_key,
+                "installation": str(dest), "generator": f"crab-risk-scan {__version__}",
+                "bin": sorted(key.removeprefix("bin/") for record in recorded.values() for key in record["files"]),
+                "engines": recorded}
+    try:
+        manifest = integrity.Manifest(integrity.validate(document, platform_key), str(output))
+        for tool in recorded:
+            verify_engine(manifest, tool, entries=entries)
+        integrity.write(output, document)
+    except integrity.IntegrityError as exc:
+        raise EngineError(f"manifest not written: {exc}") from None
+    except OSError as exc:
+        raise EngineError(f"manifest not written: {type(exc).__name__}") from None
+    log(f"manifest: written {output} ({len(recorded)} engines)")
 
 
 # ---------------------------------------------------------------------------
@@ -1297,18 +1655,28 @@ def install(dest, names=None, platform_key=None, *, lock=None, opener=None, poli
 
 
 def update_databases(cache_dir=None, directory=None, *, engine_paths=None, timeout=1800,
-                     opener=None, policy=netpolicy.NO_POLICY, log=print):
+                     opener=None, policy=netpolicy.NO_POLICY, log=print, manifest=None):
     """Download the Trivy and OSV databases into the cache (networked).
 
     OSV archives go through the network policy (purpose `databases`). Trivy contacts registries that
-    CRAB cannot check, so under a policy it runs only with `engine_network: allow`."""
+    CRAB cannot check, so under a policy it runs only with `engine_network: allow`. With an engine
+    manifest, Trivy runs only from its verified installation, checked before each launch."""
     opener = opener or policy.opener("databases")
     cache_dir = Path(cache_dir or default_cache_dir()).resolve()
     target = Path(directory).resolve() if directory else None
     if target is not None and (not target.is_dir() or _inside(cache_dir, target)):
         raise EngineError("DIRECTORY must be a directory that does not contain the cache")
     results = []
-    trivy, reason = discover("trivy", (engine_paths or {}).get("trivy"), target)
+    guard = None
+    try:
+        if manifest is not None:
+            trivy, reason = verify_engine(manifest, "trivy", target).executable, None
+            guard = functools.partial(verify_engine, manifest, "trivy", target)
+        else:
+            trivy, reason = discover("trivy", (engine_paths or {}).get("trivy"), target)
+    except integrity.IntegrityError as exc:
+        print(f"crab-risk-scan: {exc}", file=sys.stderr)
+        trivy, reason = None, exc.reason
     if policy.active and not policy.engine_network:
         results.append(("trivy", "failed", "refused by the network policy: Trivy contacts registries that CRAB "
                                            "cannot check (engine_network is deny)"))
@@ -1316,15 +1684,21 @@ def update_databases(cache_dir=None, directory=None, *, engine_paths=None, timeo
         results.append(("trivy", "failed", reason))
     else:
         (cache_dir / "trivy").mkdir(parents=True, exist_ok=True)
-        status = "updated"
+        status, detail = "updated", str(cache_dir / "trivy")
         for flag in ("--download-db-only", "--download-java-db-only"):
             with private_workspace(target) as work:
-                outcome = run_isolated([str(trivy), "image", flag, "--cache-dir", str(cache_dir / "trivy"),
-                                        "--quiet", "--skip-version-check", "--disable-telemetry"],
-                                       work, timeout=timeout, target=target, online=True, write_limit=None)
+                try:
+                    outcome = run_isolated([str(trivy), "image", flag, "--cache-dir", str(cache_dir / "trivy"),
+                                            "--quiet", "--skip-version-check", "--disable-telemetry"],
+                                           work, timeout=timeout, target=target, online=True, write_limit=None,
+                                           guard=guard)
+                except integrity.IntegrityError as exc:
+                    print(f"crab-risk-scan: {exc}", file=sys.stderr)
+                    status, detail = "failed", exc.reason
+                    break
             if outcome.timed_out or outcome.returncode != 0:
                 status = "failed"
-        results.append(("trivy", status, str(cache_dir / "trivy")))
+        results.append(("trivy", status, detail))
     wanted = sorted(ecosystems(inventory(target))) if target else list(OSV_DEFAULT_ECOSYSTEMS)
     failed, denied = [], None
     for eco in wanted:

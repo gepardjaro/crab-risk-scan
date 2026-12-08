@@ -42,7 +42,7 @@ Run `crab-risk-scan scan /path/to/checkout --sbom --output-dir crab-results` fro
 | `scan DIRECTORY [options]` | Run built-in rules and installed engines, import saved reports, link or generate an SBOM, apply the policy, write reports. `--keep-raw DIR` keeps the raw engine reports privately for [debugging](docs/integrations.md#keeping-raw-engine-reports). | 0 policy passed, 1 policy failed, 2 incomplete |
 | `report REPORT.json --output FILE` | Render a saved report in another format | 0 success, 2 failure |
 | `gate REPORT.json [--policy FILE] [--exceptions FILE]` | Re-evaluate the policy for a saved report | 0, 1 or 2 as for `scan` |
-| `engines` and `engines install --dest DIR` | List engines and versions, or install the pinned engines | 0 success, 2 failure |
+| `engines` and `engines install --dest DIR [--manifest FILE]` | List engines and versions, or install the pinned engines. `--manifest` records the installed files; `engines --engine-manifest FILE` verifies them. | 0 success, 2 failure |
 | `db update` | Prepare the Trivy and OSV-Scanner offline databases | 0 success, 2 failure |
 | `sbom DIRECTORY [--format cyclonedx-json\|spdx-json]` | Generate an inventory with Syft | 0 success, 2 failure |
 | `rules` | Print the path of the packaged Opengrep rule pack | 0 |

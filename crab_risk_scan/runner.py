@@ -378,6 +378,9 @@ def summary_lines(report, *, exit_code, output_dir=None, upload=None):
         reasons = ", ".join(plain(r) for r in scope["reasons"])
         lines.append(f"Native {plain(name)}: {plain(scope['status'])}; {scope['targets']} targets, "
                      f"{scope['findings']} findings" + (f" ({reasons})" if reasons else ""))
+    if report.get("rendered_compose"):
+        from .rendered_compose import description
+        lines.append("Rendered Compose: " + plain(description(report["rendered_compose"])))
     targets = report.get("image_targets", [])
     if targets:
         matched = sum(row["status"] == "matched" for row in targets)
@@ -386,10 +389,27 @@ def summary_lines(report, *, exit_code, output_dir=None, upload=None):
         if "image_digest" in image:
             lines.append(f"Image {plain(image['image_digest'])}: " + ", ".join(
                 f"{key} {plain(image[key])}" for key in ("configuration", "packages", "secrets", "sbom")))
+            if base := image.get("base"):
+                lines.append(f"Base image {plain(base['expected_digest'])}: {plain(base['status'])}"
+                             + (f" ({plain(base['reason'])})" if base.get("reason") else f"; {base['prefix_layers']} inherited layers"))
+    image_hits = [f for f in report.get("findings", []) if f.get("image_layer")]
+    if image_hits:
+        from .image_provenance import ORIGINS
+        lines.append("Image vulnerability origin: " + ", ".join(
+            f"{origin} {sum(f.get('image_origin', {}).get('status', 'unknown') == origin for f in image_hits)}" for origin in ORIGINS))
     for ordinal, producer, framework, status, findings, reason in summary.framework_rows(imports):
         lines.append(f"Framework (input {plain(ordinal)}): {plain(producer)}/{plain(framework)} {plain(status)}"
                      + (f" ({plain(reason)})" if reason else "")
                      + (f"; findings: {plain(findings)}" if findings is not None else ""))
+    if comparison := report.get("comparison"):
+        if images := comparison.get("images"):
+            for role in ("base", "candidate"):
+                image = images.get(role)
+                lines.append(f"Image {role}: " + (f"{plain(image['image_digest'])} ({plain(image['identity'])}, {plain(image['platform'])})"
+                                                    if image else "unknown"))
+            lines.append(f"Image comparison: configuration {plain(images['configuration'])}; packages {plain(images['packages'])}; "
+                         f"new {comparison['new']}, unchanged {comparison['unchanged']}, fixed {len(comparison['fixed'])}, "
+                         f"unverified {len(comparison.get('unverified', []))} (all findings)")
     errors = report.get("errors", [])
     if errors:
         reasons = sorted({plain(error.get("reason")) for error in errors})
@@ -800,6 +820,7 @@ def add_cli(subparsers):
 def run_ci(args):
     """`crab-risk-scan ci` handler."""
     from . import pipeline
+    from .integrity import IntegrityError
 
     for stream in (sys.stdout, sys.stderr):
         if hasattr(stream, "reconfigure"):
@@ -830,6 +851,12 @@ def run_ci(args):
         args.ownership_root = Path(platform.workspace)
     try:
         options = pipeline.options_from_args(args)
+    except IntegrityError as exc:
+        # Strict mode was requested but cannot be honoured: record why, like any scan without a report.
+        print(f"error: {plain(str(exc))}", file=sys.stderr)
+        _write_failed_run(args.output_dir, platform, started_at, exc.reason,
+                          untrusted=(args.directory, platform.workspace))
+        return 2
     except ValueError as exc:
         parser.error(str(exc))
     try:
