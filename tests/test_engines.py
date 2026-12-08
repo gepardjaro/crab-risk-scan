@@ -776,6 +776,43 @@ class PowerShellUserPolicyTests(Folder):
                                side_effect=lambda env: documents if env is os.environ else None):
             self.assertFalse(self.provide())
 
+    def test_policy_write_failure_fails_input_and_keeps_other_findings(self):
+        self.config.write_text('{"Microsoft.PowerShell:ExecutionPolicy": "AllSigned"}')
+        real_write = Path.write_text
+
+        def failing_write(path, *args, **kwargs):
+            if path.name == "powershell.config.json":
+                raise OSError(28, "No space left on device")
+            return real_write(path, *args, **kwargs)
+
+        with mock.patch.object(Path, "write_text", failing_write):
+            self.assertFalse(self.provide())
+        with mock.patch.object(Path, "mkdir", side_effect=PermissionError(13, "Access is denied")):
+            self.assertFalse(self.provide())
+
+        target = self.base / "checkout"
+        target.mkdir()
+        (target / "client.py").write_text("import ssl\ncontext = ssl._create_unverified_context()\n")
+        (target / "deploy.ps1").write_text("param([string] $Password)\n")
+        marker = self.base / "child-ran"
+        engine = engines.REGISTRY["psscriptanalyzer"]
+        child = f"import pathlib; pathlib.Path({str(marker)!r}).touch()"
+        stub = engines.Engine(engine.name, engine.producer, engine.tool, engine.rule_pack,
+                              lambda ctx: [engines.Command([sys.executable, "-c", child])], engine.classify,
+                              engine.applicable, engine.env, engine.failure_reasons)
+        with mock.patch.dict(engines.REGISTRY, {"psscriptanalyzer": stub}), \
+                mock.patch.object(engines, "discover", return_value=(Path(sys.executable), None)), \
+                mock.patch.object(engines, "tool_version", return_value="1.24.0"), \
+                mock.patch.object(engines, "pssa_manifest", return_value=self.base / "PSScriptAnalyzer.psd1"), \
+                mock.patch.object(Path, "write_text", failing_write):
+            result = pipeline.execute(ScanOptions(target, engines="psscriptanalyzer", cache_dir=self.base / "cache"))
+        self.assertFalse(marker.exists())
+        entry, = result.report["imports"]
+        self.assertEqual((entry["producer"], entry["status"], entry["reason"]),
+                         ("psscriptanalyzer", "failed", "execution_policy_unreadable"))
+        self.assertEqual({(f["producer"], f["path"]) for f in result.report["findings"]}, {("crab", "client.py")})
+        self.assertEqual(result.exit_code, 2)
+
     def test_documents_folder_expands_the_given_environment(self):
         import winreg
         cases = (("%USERPROFILE%\\Docs", winreg.REG_EXPAND_SZ, self.home / "Docs"),

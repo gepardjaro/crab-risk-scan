@@ -269,8 +269,11 @@ def provide_powershell_policy(work, target):
         return True  # An absolute Documents path: pwsh reads the operator's file itself.
     if private is None or not _inside(private, work.home.resolve()):
         return False
-    (private / "PowerShell").mkdir(parents=True, exist_ok=True)
-    (private / "PowerShell" / "powershell.config.json").write_text(json.dumps(entries), encoding="utf-8")
+    try:
+        (private / "PowerShell").mkdir(parents=True, exist_ok=True)
+        (private / "PowerShell" / "powershell.config.json").write_text(json.dumps(entries), encoding="utf-8")
+    except OSError:
+        return False
     return True
 
 
