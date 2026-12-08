@@ -4,8 +4,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from urllib.parse import unquote, urlsplit
 
-from .evidence import (CATEGORIES, LEVELS, array, cwe_id, cwe_list, fingerprint, flow_path, http_uri, image_path,
-                       mapping, number, package_url, positive_integer, relative_path, token)
+from .evidence import (CATEGORIES, LEVELS, array, cwe_id, cwe_list, fingerprint, flow_path, http_uri, mapping,
+                       number, package_url, positive_integer, relative_path, token)
 
 SECRET_CWE = ["CWE-798"]
 # Gitleaks rule IDs rated critical: private keys and cloud or provider credentials.
@@ -279,6 +279,9 @@ def checkov(doc, root):
         for row in failed:
             path = checkov_path(row, root)
             start, end = array(row["file_line_range"])
+            if start == 0 and type(start) is int and type(end) is int and end >= 0:
+                # File-level checks (e.g. a workflow without `permissions`) report [0, n]: no line.
+                start = end = None
             if framework == "secrets":
                 # Checkov names a secret finding by the SHA-1 of the secret value. That hash would let
                 # report readers verify guesses, so the resource is dropped like Gitleaks secrets.
@@ -300,8 +303,8 @@ def checkov(doc, root):
                 resource = f"/{path}.{instruction}"
                 if len(resource) > 512:  # path is already preserved separately
                     resource = f"Dockerfile.{instruction}"
-            elif not isinstance(resource, str) or not re.fullmatch(r"""[\w.:/@+\[\]"'=-]{1,512}""", resource):
-                raise ValueError("invalid resource address")
+            else:
+                resource = checkov_resource(resource)
             hit = source("checkov", "Burrow", row["check_id"], path,
                          start, end, row.get("severity") or "unknown", identity=resource)
             hit.update(resource=resource, framework=framework)
@@ -309,6 +312,14 @@ def checkov(doc, root):
                 hit["help_uri"] = row["guideline"]
             result.findings.append(hit)
     return result
+
+
+def checkov_resource(value):
+    """Resource names can come from target text, e.g. GitHub Actions `on(<workflow name>)`.
+    Keep a fixed character set and length rather than rejecting the whole report."""
+    if not isinstance(value, str) or not value:
+        raise ValueError("invalid resource address")
+    return re.sub(r"""[^\w.:/@+\[\]"'=() -]""", "_", value)[:512]
 
 
 def checkov_path(row, root):
@@ -407,36 +418,35 @@ def cvss_from_trivy(data):
     return None
 
 
-def trivy(doc, root, *, image=False, identity=None):
-    expected = "container_image" if image else "filesystem"
-    if doc["SchemaVersion"] != 2 or doc["ArtifactType"] != expected:
+def trivy(doc, root, *, image=False, archive=None):
+    # `trivy fs` labels a Git working tree "repository"; the report content is the same.
+    expected = {"container_image"} if image else {"filesystem", "repository"}
+    if doc["SchemaVersion"] != 2 or doc["ArtifactType"] not in expected:
         raise ValueError("unsupported Trivy document")
     digest = None
-    if image and identity:
-        # CRAB exported this image: Trivy names its configuration digest and at most its manifest digest.
-        metadata = mapping(doc["Metadata"])
-        repository = {s.rsplit("@", 1)[-1] for s in array(metadata.get("RepoDigests") or [])}
-        if metadata.get("ImageID") != identity["config_digest"] or not repository <= {identity["manifest_digest"]}:
-            raise ValueError("report is not about the verified image")
-        digest = identity["image_digest"]
+    if archive is not None:
+        # Only live scans of our private single-image export may use this identity.
+        if doc["Metadata"]["ImageID"] != archive.config_digest:
+            raise ValueError("unexpected archive image ID")
+        digest = archive.digest
     elif image:
         # RepoDigests identify image manifests, unlike the local image configuration ID.
         digests = {s.rsplit("@", 1)[-1] for s in array(doc["Metadata"]["RepoDigests"])}
         if len(digests) != 1 or not re.fullmatch(r"sha256:[0-9a-f]{64}", next(iter(digests))):
             raise ValueError("missing or ambiguous manifest digest")
         digest = digests.pop()
-    # Image paths name image content: normalized lexically, never resolved against the checkout.
-    path = image_path if image else (lambda value: relative_path(value, root))
     version = doc.get("Trivy", {}).get("Version")
     results = array(doc.get("Results", []))
     result = ImportResult(version=token(version) if version else None, targets=len(results))
     for group in results:
         if group["Class"] not in ({"os-pkgs", "lang-pkgs"} if image else {"lang-pkgs"}):
             raise ValueError("expected vulnerability-only report")
-        target = path(group["Target"]) if not image or group["Class"] == "lang-pkgs" else None
+        target = None
+        if archive is None and (not image or group["Class"] == "lang-pkgs"):
+            target = relative_path(group["Target"], root)
         vulnerabilities = group.get("Vulnerabilities")
         for row in array([] if vulnerabilities is None else vulnerabilities):
-            location = path(row["PkgPath"]) if row.get("PkgPath") else target
+            location = relative_path(row["PkgPath"], root) if row.get("PkgPath") and archive is None else target
             hit = dependency("trivy", row["VulnerabilityID"], row["PkgName"], row["InstalledVersion"],
                              group["Type"], target, location, row["Severity"], digest)
             hit["package"]["purl"] = purl_for(row.get("PkgIdentifier", {}).get("PURL"), hit["package"])
@@ -804,5 +814,4 @@ def sarif(doc, root):
 
 ADAPTERS = {"bandit": bandit, "opengrep": opengrep, "gitleaks": gitleaks, "checkov": checkov,
             "shellcheck": shellcheck, "psscriptanalyzer": psscriptanalyzer, "trivy": trivy,
-            "trivy-image": lambda doc, root, **options: trivy(doc, root, image=True, **options), "osv": osv,
-            "sarif": sarif}
+            "trivy-image": lambda doc, root: trivy(doc, root, image=True), "osv": osv, "sarif": sarif}

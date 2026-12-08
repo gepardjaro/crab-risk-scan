@@ -105,13 +105,6 @@ def relative_path(value, root=None):
     return path.as_posix()
 
 
-def image_path(value):
-    """Validate a path inside an image. Lexical only: it names image content, never a host or checkout file."""
-    if not isinstance(value, str) or "\\" in value:
-        raise ValueError("invalid image path")
-    return relative_path(value.lstrip("/"))
-
-
 def flow_path(value, root=None):
     """Normalize native paths; saved evidence (no root) must already be canonical."""
     path = relative_path(value, root)

@@ -271,6 +271,19 @@ class UploadTests(ServerCase):
         super().setUp()
         self.project()
 
+    def test_detail_returns_container_coverage(self):
+        # A scan without PyYAML can pass policy; the detail must still show that Compose was not read.
+        report = fixture()
+        compose = {"status": "skipped", "targets": 0, "findings": 0, "reasons": ["parser_not_installed"]}
+        report["container_coverage"] = {
+            "dockerfile": {"status": "complete", "targets": 1, "findings": 0, "reasons": []},
+            "compose": compose,
+            "image-config": {"status": "skipped", "targets": 0, "findings": 0, "reasons": ["no_image_archive"]}}
+        scan = self.upload(report=report)
+        detail = self.ok("GET", f"/scans/{scan['id']}")
+        self.assertEqual(detail["container_coverage"], report["container_coverage"])
+        self.assertEqual(detail["container_coverage"]["compose"], compose)
+
     def test_summary_counts_only_unsuppressed(self):
         scan = self.upload()
         self.assertEqual(scan["counts"], {"critical": 3, "high": 3, "medium": 3, "low": 0, "info": 0, "unknown": 1})
@@ -282,6 +295,8 @@ class UploadTests(ServerCase):
         detail = self.ok("GET", f"/scans/{scan['id']}")
         self.assertEqual(detail["target"], "demo-service")
         self.assertEqual(len(detail["imports"]), 10)
+        self.assertEqual(detail["parser_coverage"], fixture().get("parser_coverage", {}))
+        self.assertEqual(detail["container_coverage"], fixture().get("container_coverage", {}))
         self.assertEqual(detail["producers"], sorted({f["producer"] for f in fixture()["findings"]}))
         self.assertFalse(detail["has_sbom"])
         self.assertEqual(detail["comparison"]["new"], 4)
@@ -347,30 +362,6 @@ class UploadTests(ServerCase):
                                headers={"Authorization": f"Bearer {self.admin}"})
         self.assertEqual(raw.status_code, 400)
         self.assertEqual(self.ok("GET", "/projects/demo/scans")["total"], 0)
-
-    def test_image_archive_fields_are_accepted_and_validated(self):
-        # A server must accept the optional image fields before CI runners start sending them.
-        report = fixture()
-        scope = {"status": "skipped", "targets": 0, "findings": 0}
-        digest = "sha256:" + "a" * 64
-        report["container_coverage"] = {
-            "dockerfile": dict(scope, reasons=["not_applicable"]), "compose": dict(scope, reasons=["not_applicable"]),
-            "image-config": {"status": "complete", "targets": 1, "findings": 0, "reasons": [], "image_digest": digest},
-            "image-packages": dict(scope, reasons=["engine_not_selected"]),
-            "image-secrets": dict(scope, reasons=["image_secrets_unsupported"]),
-            "image-sbom": dict(scope, reasons=["not_requested"])}
-        report["image_archive"] = {"format": "docker-archive", "image_digest": digest, "config_digest": digest,
-                                   "layers": 1, "platform": "linux/arm64/v8", "candidates_total": 1,
-                                   "candidates": [{"digest": digest, "platform": "linux/arm64/v8",
-                                                   "disposition": "selected"}]}
-        self.upload(report=report)
-        for field, value in (("platform", CANARY), ("format", "zip"), ("candidates", [{"digest": digest}])):
-            with self.subTest(field=field):
-                broken = json.loads(json.dumps(report))
-                broken["image_archive"][field] = value
-                response = self.call("POST", "/projects/demo/scans", json={"report": broken})
-                self.assertEqual(response.status_code, 422)
-                self.assertNotIn(CANARY, response.text)
 
     def test_report_larger_than_32_mib_is_rejected(self):
         self.assertEqual(self.settings.upload_limit, 32 * 1024 * 1024)

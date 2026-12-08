@@ -1,28 +1,27 @@
 """One scan pipeline shared by the CLI, the CI runner and the workers."""
 import argparse
-import contextlib
+import importlib.util
 import os
-import re
 import stat
 import sys
 import tempfile
-import time
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import urlsplit
 
 from . import engines, reports
-from .compose import inspect_compose, is_compose
+from .compose import (DEFAULT_ADMIN_PORTS, ComposeSettings, inspect_compose, is_compose, parse_admin_ports,
+                      parse_hardening)
 from .evidence import LEVELS, token
-from .image_archive import ArchiveError, Platform, open_archive
-from .image_config import runtime_user
+from .image_config import prepare_image
+from .image_targets import Inventory
 from .jinja import inspect_jinja
 from .pinch import html, mojo, postgres
 from .policy import exit_status
 from .reporting import collect
 from .rules import inspect_dockerfile, is_dockerfile, python_tls
-from .sbom import SbomError, generate, generate_image
+from .sbom import SbomError, generate
 
 EXCLUDE = {".git", ".venv", "__pycache__", "node_modules"}
 LIMIT = 1024 * 1024
@@ -31,8 +30,12 @@ IMPORT_PRODUCERS = ("bandit", "opengrep", "gitleaks", "checkov", "shellcheck", "
 DIRECTORY_OUTPUTS = ("report.json", "report.sarif", "report.md", "report.html", "report.csv")
 SBOM_OUTPUT = "sbom.cdx.json"
 TEMPLATES = ("technical", "executive")
-IMAGE_CANDIDATES = 64
-_PLATFORM = re.compile(r"[a-z0-9][a-z0-9._-]{0,31}(?:/[a-z0-9][a-z0-9._-]{0,31}){1,2}")
+# Built-in checks that need an optional parser: family -> (modules, suffixes).
+PARSERS = {"sql": (("sqlfluff",), (".sql",)), "mojo": (("tree_sitter",), (".mojo", ".🔥")),
+           "jinja": (("jinja2",), (".j2", ".jinja", ".jinja2"))}
+FAMILIES = {suffix: family for family, (_, suffixes) in PARSERS.items() for suffix in suffixes}
+# The `compose` extra; without it Compose files are skipped like a missing parser family.
+COMPOSE_PARSER = ("yaml",)
 
 
 @dataclass
@@ -58,10 +61,11 @@ class ScanOptions:
     engine_paths: dict[str, Path] = field(default_factory=dict)
     engine_timeout: int = 900
     mojo_grammar: Path | None = None
-    image_archive: Path | None = None
-    image_platform: str | None = None
-    image_ref: str | None = None
-    image_sboms: list[Path] = field(default_factory=list)
+    image_archive: Path | list[Path] | None = None
+    image_select: str | None = None
+    discover_images: bool = False
+    image_sbom: bool = False
+    compose: ComposeSettings = field(default_factory=ComposeSettings)
 
 
 @dataclass
@@ -69,7 +73,6 @@ class ScanResult:
     report: dict
     sboms: dict[str, dict]
     exit_code: int
-    image_sboms: dict[str, dict] = field(default_factory=dict)
 
 
 def _scope(reason="not_applicable"):
@@ -86,12 +89,36 @@ def _record(scope, findings, reasons, targets=1):
     scope["status"] = "partial" if scope["reasons"] else "complete"
 
 
-def scan(root, *, grammar=None):
-    """Run the trusted built-in rules. Target files are read as text and never executed."""
+def _not_installed(modules):
+    return any(importlib.util.find_spec(module) is None for module in modules)
+
+
+def missing_parser(family, grammar=None):
+    """Why an optional parser family cannot run here, or None. Probes without importing."""
+    modules, _ = PARSERS[family]
+    if _not_installed(modules):
+        return "parser_not_installed"
+    if family == "mojo" and grammar is None:
+        return "grammar_not_configured"
+    return None
+
+
+def scan(root, *, grammar=None, strict=False, compose=None, images=None, discover_images=False):
+    """Run the trusted built-in rules. Target files are read as text and never executed.
+
+    A missing optional parser skips its files and is recorded in `parser_coverage` (or, for
+    Compose, in `container_coverage`). With `strict` (`--engines all`) it is also one error per
+    parser family, which fails the scan."""
     findings = []
     errors = []
     scanned = 0
+    compose = compose or ComposeSettings()
     coverage = {"dockerfile": _scope(), "compose": _scope()}
+    parsers = {family: _scope() for family in PARSERS}
+    missing = {family: missing_parser(family, grammar) for family in PARSERS}
+    skipped = dict.fromkeys(PARSERS, 0)
+    compose_missing = "parser_not_installed" if _not_installed(COMPOSE_PARSER) else None
+    compose_skipped = 0
 
     def check_mojo(source):
         return mojo(source, grammar)
@@ -102,12 +129,12 @@ def scan(root, *, grammar=None):
 
     def walk_error(exc):
         errors.append({"path": Path(exc.filename).relative_to(root).as_posix(), "reason": "walk_error"})
-        for scope in coverage.values():
+        for scope in (*coverage.values(), *parsers.values()):
             _record(scope, 0, ["walk_error"], targets=0)
 
     if root.is_symlink() or not root.is_dir():
         errors.append({"path": ".", "reason": "expected_directory"})
-        for scope in coverage.values():
+        for scope in (*coverage.values(), *parsers.values()):
             _record(scope, 0, ["expected_directory"], targets=0)
     else:
         for folder, dirs, files in os.walk(root, onerror=walk_error):
@@ -115,13 +142,21 @@ def scan(root, *, grammar=None):
             for name in sorted(files):
                 path = Path(folder) / name
                 scope = "dockerfile" if is_dockerfile(path) else "compose" if is_compose(path) else None
+                family = None
                 if scope is None:
                     check = python_tls if path.suffix == ".py" else text_checks.get(path.suffix.lower())
                     if check is None:
                         continue
+                    family = FAMILIES.get(path.suffix.lower())
                 rel = path.relative_to(root).as_posix()
                 try:
                     if not stat.S_ISREG(path.lstat().st_mode):
+                        continue
+                    if family and missing[family]:
+                        skipped[family] += 1
+                        continue
+                    if scope == "compose" and compose_missing:
+                        compose_skipped += 1
                         continue
                     with path.open("rb") as stream:
                         raw = stream.read(LIMIT + 1)
@@ -129,15 +164,23 @@ def scan(root, *, grammar=None):
                         errors.append({"path": rel, "reason": "size_limit"})
                         if scope:
                             _record(coverage[scope], 0, ["size_limit"])
+                        if family:
+                            _record(parsers[family], 0, ["size_limit"])
                         continue
                     source = raw.decode("utf-8-sig")
                     if scope:
-                        hits, reasons = (inspect_dockerfile(source) if scope == "dockerfile"
-                                         else inspect_compose(source, path))
+                        if scope == "dockerfile":
+                            hits, reasons = inspect_dockerfile(source)
+                            if images is not None:
+                                images.dockerfile(rel, source)
+                        else:
+                            hits, reasons = inspect_compose(source, rel, compose, inventory=images)
                         _record(coverage[scope], len(hits), reasons)
                         errors.extend({"path": rel, "reason": reason} for reason in reasons)
                     else:
                         hits = list(check(source))
+                        if family:
+                            _record(parsers[family], len(hits), [])
                     for hit in hits:
                         findings.append(dict(path=rel, **{k: v for k, v in asdict(hit).items() if v is not None}))
                     scanned += 1
@@ -145,10 +188,30 @@ def scan(root, *, grammar=None):
                     errors.append({"path": rel, "reason": type(exc).__name__})
                     if scope:
                         _record(coverage[scope], 0, [type(exc).__name__])
+                    if family:
+                        _record(parsers[family], 0, [type(exc).__name__])
+    for family, count in skipped.items():
+        if count:
+            # Recorded like an engine that `auto` skips: no findings, never a clean result.
+            reasons = set(parsers[family]["reasons"]) - {"not_applicable"}
+            parsers[family]["reasons"] = sorted(reasons | {missing[family]})
+            if strict:
+                errors.append({"producer": "crab", "reason": f"{family}_{missing[family]}"})
+    if compose_skipped:
+        reasons = set(coverage["compose"]["reasons"]) - {"not_applicable"}
+        coverage["compose"]["reasons"] = sorted(reasons | {compose_missing})
+        # Explicitly requested checks (opt-in hardening, a custom admin-port list) fail closed.
+        requested = bool(compose.hardening) or compose.admin_ports not in ((), DEFAULT_ADMIN_PORTS)
+        if strict or requested or discover_images:
+            errors.append({"producer": "crab", "reason": f"compose_{compose_missing}"})
     findings.sort(key=lambda f: (f["path"], f["line"], f["rule"]))
     coverage["image-config"] = _scope("no_image_archive")
+    settings = compose.recorded()
+    if settings:
+        coverage["compose"]["settings"] = settings
     return {"files_scanned": scanned, "findings": findings, "container_coverage": coverage,
-            "errors": sorted(errors, key=lambda e: (e["path"], e["reason"]))}
+            "parser_coverage": parsers,
+            "errors": sorted(errors, key=lambda e: (e.get("path", ""), e["reason"]))}
 
 
 class _Import(argparse.Action):
@@ -199,18 +262,25 @@ def image_reference(value):
     return value
 
 
-def image_platform(value):
-    try:
-        return str(Platform.parse(value))
-    except ValueError:
-        raise argparse.ArgumentTypeError("expected OS/ARCH or OS/ARCH/VARIANT, for example linux/arm64") from None
-
-
 def identifier(value):
     try:
         return token(value)
     except ValueError:
         raise argparse.ArgumentTypeError("invalid identifier") from None
+
+
+def compose_hardening(value):
+    try:
+        return parse_hardening(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(str(exc)) from None
+
+
+def compose_admin_ports(value):
+    try:
+        return parse_admin_ports(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(str(exc)) from None
 
 
 def add_output_arguments(parser):
@@ -240,20 +310,22 @@ def add_scan_arguments(parser):
     parser.add_argument("--repository", type=repository_url, help="repository URL (http/https)")
     parser.add_argument("--image", type=image_reference, metavar="REF",
                         help="run the trivy-image engine against an image reference")
-    image = parser.add_argument_group("image archive")
-    image.add_argument("--image-archive", type=Path, metavar="PATH",
-                       help="analyze a local image export (docker save tar, OCI layout directory or OCI tar) "
-                            "without a daemon, a registry or running the image")
-    image.add_argument("--image-platform", type=image_platform, metavar="OS/ARCH[/VARIANT]",
-                       help="select this platform of a multi-platform image archive")
-    image.add_argument("--image-ref", type=image_reference, metavar="NAME|sha256:DIGEST",
-                       help="select the image of the archive with this name or manifest digest")
-    image.add_argument("--image-sbom", type=Path, action="append", default=[], metavar="FILE",
-                       help="write the selected image's inventory generated by Syft (.cdx.json or .spdx.json; "
-                            "repeatable)")
+    parser.add_argument("--image-archive", type=Path, action="append", metavar="PATH",
+                        help="local OCI directory, OCI tar or Docker save tar (repeatable)")
+    parser.add_argument("--image-select", type=image_reference, metavar="DIGEST",
+                        help="select one OCI manifest or Docker config digest from an archive")
+    parser.add_argument("--discover-images", action="store_true",
+                        help="require local archive coverage for all discovered image references")
+    parser.add_argument("--compose-hardening", type=compose_hardening, default=frozenset(), metavar="CHECKS",
+                        help="also check Compose services for missing hardening: all or a comma list of "
+                             "no-new-privileges, read-only, memory-limit, cpu-limit (default: off)")
+    parser.add_argument("--compose-admin-ports", type=compose_admin_ports, default=DEFAULT_ADMIN_PORTS, metavar="PORTS",
+                        help="container ports that must not be published on all interfaces: comma list of "
+                             "ports and LOW-HIGH ranges replacing the built-in list, or none")
     inventory = parser.add_mutually_exclusive_group()
     inventory.add_argument("--inventory", type=Path, metavar="FILE", help="link an existing CycloneDX JSON SBOM")
     inventory.add_argument("--sbom", action="store_true", help="generate CycloneDX with Syft and link it")
+    inventory.add_argument("--image-sbom", action="store_true", help="generate an SBOM for one supplied archive")
     gate = parser.add_argument_group("policy")
     gate.add_argument("--policy", type=Path, metavar="FILE", help="policy v1 JSON file")
     gate.add_argument("--exceptions", type=Path, metavar="FILE", help="exceptions v2 JSON file")
@@ -291,7 +363,7 @@ def output_paths(args, sboms=()):
 
 def _sbom_formats(args):
     formats = set()
-    if args.sbom:
+    if args.sbom or args.image_sbom:
         formats.add("cyclonedx-json")
     for path in args.output:
         try:
@@ -306,39 +378,13 @@ def _sbom_formats(args):
     return sorted(formats)
 
 
-def _destination(path):
-    # Resolved, so that two spellings of one file (/var and /private/var, 8.3 names) still collide.
-    return os.path.normcase(os.path.realpath(path))
-
-
-def image_sbom_format(path):
-    """The Syft format an --image-sbom file name asks for."""
-    try:
-        kind = reports.format_for_path(path)
-    except ValueError:
-        kind = ""
-    if not kind.startswith("sbom:"):
-        raise ValueError("--image-sbom expects a .cdx.json or .spdx.json file")
-    return kind.removeprefix("sbom:")
-
-
-def _image_options(args, reserved=()):
-    """Validate the image archive flags. `reserved` lists files that other outputs of the run write."""
-    if args.image_archive is None:
-        if args.image_platform or args.image_ref or args.image_sbom:
-            raise ValueError("--image-platform, --image-ref and --image-sbom require --image-archive")
-        return
-    taken = {_destination(path) for path in [*output_paths(args, ("cyclonedx-json",)), *reserved]}
-    for path in args.image_sbom:
-        image_sbom_format(path)
-        if _destination(path) in taken:
-            raise ValueError(f"--image-sbom {path} is already written by another output")
-        taken.add(_destination(path))
-
-
-def options_from_args(args, *, reserved=()):
+def options_from_args(args):
     """Convert parsed scan arguments. Raises ValueError for inconsistent options."""
     directory = args.directory
+    if args.image_archive and len(args.image_archive) > 16:
+        raise ValueError("at most 16 image archives are supported")
+    if (args.image_select or args.image_sbom) and len(args.image_archive or []) != 1:
+        raise ValueError("--image-select and --image-sbom require exactly one archive")
     selection = engines.parse_selection(args.engines, image=args.image or args.image_archive)
     grammar = args.mojo_grammar
     if grammar and (not grammar.is_absolute() or not grammar.is_file()
@@ -349,147 +395,115 @@ def options_from_args(args, *, reserved=()):
         raise ValueError("--engine-path lists an engine more than once")
     if args.cache_dir and args.cache_dir.resolve().is_relative_to(directory.resolve()):
         raise ValueError("--cache-dir must be outside the scanned directory")
-    _image_options(args, reserved)
     return ScanOptions(
         directory=directory, engines=selection, imports=list(args.imports), run_manifest=args.run_manifest,
         revision=args.revision, branch=args.branch, repository=args.repository, image=args.image,
-        image_archive=args.image_archive, image_platform=args.image_platform, image_ref=args.image_ref,
-        image_sboms=list(args.image_sbom),
+        image_archive=args.image_archive, image_select=args.image_select,
+        discover_images=args.discover_images, image_sbom=args.image_sbom,
         inventory=args.inventory, sbom_formats=_sbom_formats(args), policy=args.policy,
         exceptions=args.exceptions, fail_on=args.fail_on, new_since=args.new_since, epss=args.epss,
         kev=args.kev, offline=args.offline, cache_dir=args.cache_dir, engine_paths=paths,
-        engine_timeout=args.engine_timeout, mojo_grammar=grammar)
+        engine_timeout=args.engine_timeout, mojo_grammar=grammar,
+        compose=ComposeSettings(args.compose_hardening, args.compose_admin_ports))
 
 
-def _archive_summary(fmt, archive=None, candidates=()):
-    """The report's `image_archive` object: identifiers only, never names, tags or annotations."""
-    summary = {"format": fmt}
-    if archive is not None:
-        identity = archive.identity
-        summary.update(image_digest=identity.image_digest, config_digest=identity.config_digest,
-                       layers=len(identity.layers))
-        if identity.manifest_digest:
-            summary["manifest_digest"] = identity.manifest_digest
-        if identity.index_digest:
-            summary["index_digest"] = identity.index_digest
-        if identity.platform and _PLATFORM.fullmatch(str(identity.platform)):
-            summary["platform"] = str(identity.platform)
-        candidates = archive.candidates
-    if candidates:
-        rows = []
-        for item in candidates[:IMAGE_CANDIDATES]:
-            row = {"digest": item.digest, "disposition": item.disposition}
-            if item.platform and _PLATFORM.fullmatch(item.platform):
-                row["platform"] = item.platform
-            rows.append(row)
-        summary.update(candidates=rows, candidates_total=len(candidates))
-    return summary
-
-
-def _open_image(options, local):
-    """Identify the selected image of --image-archive and record its configured runtime user.
-    Returns the open archive, or None when there is none or it cannot be identified."""
-    if options.image_archive is None:
-        return None
-    coverage = local["container_coverage"]
-    scope = coverage["image-config"]
-    coverage.update({"image-packages": _scope("engine_not_selected"),
-                     "image-secrets": _scope("image_secrets_unsupported"), "image-sbom": _scope("not_requested")})
-    try:
-        archive = open_archive(options.image_archive, platform=options.image_platform, ref=options.image_ref)
-    except ArchiveError as exc:
-        _record(scope, 0, [exc.reason])
-        if "trivy-image" in engines.selected(options.engines):
-            _record(coverage["image-packages"], 0, [exc.reason])
-        if options.image_sboms:
-            _record(coverage["image-sbom"], 0, [exc.reason])
-        local["errors"].append({"producer": "crab", "reason": exc.reason})
-        if exc.format:
-            local["image_archive"] = _archive_summary(exc.format, candidates=exc.candidates)
-        return None
-    digest = archive.identity.image_digest
-    scope["image_digest"] = digest
-    try:
-        root_user, reason = runtime_user(archive.config)
-    except ArchiveError as exc:
-        root_user, reason = False, exc.reason
-    _record(scope, int(root_user), [reason] if reason else [])
-    if reason:
-        local["errors"].append({"producer": "crab", "reason": reason})
-    elif root_user:
-        local["findings"].append({
-            "rule": "CRAB-IMG-001", "severity": "medium", "image_digest": digest, "path": None, "line": None,
-            "message": "The Linux image configuration selects root. Configure a non-root runtime USER.",
-        })
-    local["image_archive"] = _archive_summary(archive.format, archive)
-    return archive
-
-
-def _image_sbom(options, local, archive, work, untrusted):
-    """Syft over the verified copy of the selected image. Returns {format: document}."""
-    scope = local["container_coverage"]["image-sbom"]
-    formats = sorted({image_sbom_format(path) for path in options.image_sboms})
-    try:
-        documents = generate_image(
-            lambda: archive.verified(work / "image", deadline=time.monotonic() + options.engine_timeout),
-            options.engine_paths.get("syft"), formats, timeout=options.engine_timeout,
-            version=archive.identity.image_digest, untrusted=untrusted)
-    except (SbomError, ArchiveError) as exc:
-        _record(scope, 0, [exc.reason])
-        local["errors"].append({"producer": "syft" if isinstance(exc, SbomError) else "crab",
-                                "reason": exc.reason})
-        return {}
-    _record(scope, 0, [])
-    return documents
-
-
-def _image_packages(report, ordinal):
-    """Bind the image-packages scope to the final state of the archive's trivy-image input."""
-    entry = report["imports"][ordinal - 1]
-    scope = report["container_coverage"]["image-packages"]
-    if entry["status"] == "skipped":
-        scope.update(status="skipped", targets=0, findings=0, reasons=[entry.get("reason") or "not_applicable"])
-        return
-    reasons = [] if entry["status"] in ("complete", "imported") else [entry.get("reason") or "producer_failed"]
-    findings = sum(ordinal in (finding.get("inputs") or ()) for finding in report["findings"])
-    scope.update(status="partial" if reasons else "complete", targets=1, findings=findings, reasons=reasons)
+def _archives(options, work, local, images, inputs):
+    scope = local["container_coverage"]["image-config"]
+    paths = options.image_archive or []
+    if isinstance(paths, Path):
+        paths = [paths]
+    packages = "trivy-image" in engines.selected(options.engines)
+    unique = {}
+    if paths and work.resolve().is_relative_to(options.directory.resolve()):
+        _record(scope, 0, ["work_dir_inside_target"], targets=len(paths))
+        local["errors"].append({"producer": "crab", "reason": "work_dir_inside_target"})
+        paths = []
+    for ordinal, path in enumerate(paths, 1):
+        output = work / f"image-{ordinal}.tar" if packages or options.image_sbom else None
+        image, error = prepare_image(path, selector=options.image_select, output=output)
+        if error:
+            if output:
+                output.unlink(missing_ok=True)
+            _record(scope, 0, [error])
+            local["errors"].append({"producer": "crab", "reason": error})
+            local.setdefault("image_archives", []).append({"input": ordinal, "error": error})
+            continue
+        key = image.digest, image.platform
+        if key in unique:
+            unique[key].tags.update(image.tags)
+            if output:
+                output.unlink()
+            continue
+        unique[key] = image
+        row = {"input": ordinal, "image_digest": image.digest, "identity": image.kind, "platform": image.platform,
+               "configuration": image.reason or "complete", "packages": "skipped", "secrets": "unsupported",
+               "sbom": "skipped"}
+        local.setdefault("image_archives", []).append(row)
+        _record(scope, int(image.root), [image.reason] if image.reason else [])
+        if image.reason:
+            local["errors"].append({"producer": "crab", "reason": image.reason})
+        elif image.root:
+            local["findings"].append({
+                "rule": "CRAB-IMG-001", "severity": "medium", "image_digest": image.digest, "path": None, "line": None,
+                "message": "The Linux image configuration selects root. Configure a non-root runtime USER.",
+            })
+        if packages and image.reason != "image_platform_unsupported":
+            # Never inherit --online or route an archive to a registry or daemon.
+            selection = replace(options, engines="trivy-image", image=image.digest, offline=True)
+            (producer, report, meta), = engines.run_engines(selection, work, archive=image.archive)
+            if options.engines == "auto" and meta.get("reason") == "not_installed":
+                meta["status"] = "skipped"
+            inputs.append((producer, report, dict(meta, archive=image)))
+            row["package_input"] = len(inputs)
+        if output and not options.image_sbom:
+            output.unlink()
+    if scope["targets"] == 1 and unique:
+        scope["image_digest"] = next(iter(unique.values())).digest
+    targets = images.resolve(unique.values())
+    if targets or options.discover_images:
+        local["image_targets"] = targets
+    if images.truncated:
+        local["errors"].append({"producer": "crab", "reason": "image_discovery_limit"})
+    if options.discover_images:
+        for status in sorted({row["status"] for row in targets} - {"matched"}):
+            local["errors"].append({"producer": "crab", "reason": "image_" + status})
+    return next(iter(unique.values()), None)
 
 
 def execute(options):
     """Run built-in checks, engines and imports for one snapshot and evaluate the policy."""
     root = options.directory
-    local = scan(root, grammar=options.mojo_grammar)
-    sboms, image_sboms = {}, {}
+    images = Inventory()
+    local = scan(root, grammar=options.mojo_grammar, strict=options.engines == "all",
+                 compose=options.compose, images=images, discover_images=options.discover_images)
+    sboms = {}
     inventory = options.inventory
-    with contextlib.ExitStack() as stack:
-        archive = _open_image(options, local)
-        if archive is not None:
-            stack.enter_context(archive)
-        # An OCI layout directory is untrusted like the checkout: no engine executable or PATH entry from it.
-        untrusted = (Path(options.image_archive),) if archive and archive.format == "oci-layout" else ()
-        work = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="crab-run-")))
-        inputs, ordinal = [], None
+    with tempfile.TemporaryDirectory(prefix="crab-run-") as work:
+        work = Path(work)
+        inputs = []
         if not local["errors"] or local["errors"][0]["reason"] != "expected_directory":
-            inputs.extend(engines.run_engines(options, work, archive=archive, untrusted=untrusted))
-            ordinal = next((n for n, (_, _, meta) in enumerate(inputs, 1) if "image_identity" in meta), None)
-            if options.sbom_formats:
+            inputs.extend(engines.run_engines(options, work, omit_image=bool(options.image_archive and not options.image)))
+            archive = _archives(options, work, local, images, inputs)
+            if options.sbom_formats and (not options.image_sbom or archive is not None):
                 try:
                     sboms = generate(root, options.engine_paths.get("syft"), options.sbom_formats,
-                                     timeout=options.engine_timeout, revision=options.revision)
+                                     timeout=options.engine_timeout, revision=options.revision,
+                                     archive=archive if options.image_sbom else None)
+                    if options.image_sbom:
+                        local["sbom_digest"] = archive.digest
+                        local["image_archives"][0]["sbom"] = "complete"
                     inventory = sboms["cyclonedx-json"]
                 except SbomError as exc:
+                    if options.image_sbom:
+                        local["image_archives"][0]["sbom"] = "failed"
                     local["errors"].append({"reason": exc.reason, "producer": "syft"})
-            if archive is not None and options.image_sboms:
-                image_sboms = _image_sbom(options, local, archive, work, (Path(root), *untrusted))
         inputs.extend((producer, path, {"origin": "report"}) for producer, path in options.imports)
         report = collect(local, root=root, inputs=inputs, run_manifest=options.run_manifest,
                          revision=options.revision, branch=options.branch, repository=options.repository,
                          inventory=inventory, policy=options.policy, exceptions=options.exceptions,
                          fail_on=options.fail_on, new_since=options.new_since, epss=options.epss,
                          kev=options.kev)
-    if ordinal is not None:
-        _image_packages(report, ordinal)
-    return ScanResult(report=report, sboms=sboms, exit_code=exit_status(report), image_sboms=image_sboms)
+    return ScanResult(report=report, sboms=sboms, exit_code=exit_status(report))
 
 
 def _template(value):
@@ -531,18 +545,6 @@ def write_report_outputs(report, args, sboms=None):
     return written
 
 
-def write_image_sboms(result, paths):
-    """Write each --image-sbom file that Syft produced; a missing document is already a report error.
-    Returns the written paths."""
-    written = []
-    for path in paths:
-        if image_sbom_format(path) in result.image_sboms:
-            path.parent.mkdir(parents=True, exist_ok=True)
-            written += reports.write_outputs(result.report, [path], sboms=result.image_sboms)
-    return written
-
-
 def write_scan_outputs(result, args):
-    """Honour --output, --output-dir, --format/stdout, --template and --image-sbom for a scan result."""
-    written = write_report_outputs(result.report, args, result.sboms)
-    return written + write_image_sboms(result, getattr(args, "image_sbom", None) or [])
+    """Honour --output, --output-dir, --format/stdout and --template for a scan result."""
+    return write_report_outputs(result.report, args, result.sboms)

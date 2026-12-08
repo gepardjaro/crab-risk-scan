@@ -25,18 +25,6 @@ crab-risk-scan ci . --policy .crab/policy.json --exceptions .crab/exceptions.jso
 
 Install CRAB in a trusted environment and run the installed command from outside the target checkout's import path. The scanner image does this for you.
 
-### Scanning a built image
-
-Export the image in the same job and pass the archive; CRAB never pulls or runs it. Keep the archive outside the checkout, or at least out of the scanned directory, so its files are not scanned as source:
-
-```sh
-docker build -t app:ci .
-docker save app:ci -o "$RUNNER_TEMP/app.tar"            # or: docker buildx build --output type=oci,dest=app.tar .
-crab-risk-scan ci . --image-archive "$RUNNER_TEMP/app.tar" --image-sbom crab-results/image.cdx.json
-```
-
-In the scanner image, mount the archive read-only next to the workspace and write `--image-sbom` into the results folder, for example `-v "$RUNNER_TEMP/app.tar:/image/app.tar:ro"` and `--image-archive /image/app.tar`. A multi-platform OCI export needs `--image-platform linux/amd64` (or `--image-ref`). The CI summary prints an `Image archive:` line with the format, platform and digest, and one `Native image-…` line per capability. `--image-sbom` must not name an artifact of the folder or an `--output` file.
-
 ## Artifacts
 
 | File | Content |
@@ -48,7 +36,6 @@ In the scanner image, mount the archive read-only next to the workspace and writ
 | `report.csv` | One row per finding |
 | `gl-code-quality-report.json` | GitLab Code Quality report |
 | `sbom.cdx.json` | CycloneDX SBOM, with `--sbom` |
-| `--image-sbom` files | The selected image's CycloneDX or SPDX inventory, where you name them. Listed in `crab-run.json` only when written. |
 | `crab-run.json` | Run record: platform, run URL, start and finish times, outputs, scan and final exit status, policy summary, severity counts and upload result |
 
 `crab-run.json` never contains the token. A scan that produced no report still writes `crab-run.json` with `scan_error`.

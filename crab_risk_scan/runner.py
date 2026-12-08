@@ -206,7 +206,7 @@ def github_annotations(report, limit, prefix=""):
     lines = []
     for finding in top_findings(report, limit):
         severity = finding.get("severity", "unknown")
-        path = summary.checkout_path(finding)   # image-internal paths are not checkout files
+        path = finding.get("path")
         line = _position(finding.get("line"))
         end_line = _position(finding.get("end_line"))
         properties = [("file", prefix + path if isinstance(path, str) and path else None)]
@@ -239,7 +239,7 @@ def azure_annotations(report, limit, prefix=""):
     lines = []
     for finding in top_findings(report, limit):
         severity = finding.get("severity", "unknown")
-        path = summary.checkout_path(finding)
+        path = finding.get("path")
         line = _position(finding.get("line"))
         properties = [("type", AZURE_LEVELS.get(severity, "warning")),
                       ("sourcepath", prefix + path if isinstance(path, str) and path else None)]
@@ -294,17 +294,18 @@ def summary_lines(report, *, exit_code, output_dir=None, upload=None):
                   for item in imports if item.get("status") not in ("complete", "imported")]
     lines.append(f"Coverage: {done} of {len(imports)} inputs complete"
                  + (f"; {', '.join(incomplete)}" if incomplete else ""))
-    archive = report.get("image_archive")
-    if archive:
-        candidates = archive.get("candidates", [])
-        others = archive.get("candidates_total", 0) - sum(item["disposition"] == "selected" for item in candidates)
-        lines.append(f"Image archive: {plain(archive['format'])}"
-                     + "".join(f", {plain(archive[key])}" for key in ("platform", "image_digest") if archive.get(key))
-                     + (f"; {others} other candidates not analyzed" if others else ""))
-    for name, scope in report.get("container_coverage", {}).items():
+    for name, scope in [*report.get("container_coverage", {}).items(), *report.get("parser_coverage", {}).items()]:
         reasons = ", ".join(plain(r) for r in scope["reasons"])
         lines.append(f"Native {plain(name)}: {plain(scope['status'])}; {scope['targets']} targets, "
                      f"{scope['findings']} findings" + (f" ({reasons})" if reasons else ""))
+    targets = report.get("image_targets", [])
+    if targets:
+        matched = sum(row["status"] == "matched" for row in targets)
+        lines.append(f"Local images: {matched} of {len(targets)} references matched")
+    for image in report.get("image_archives", []):
+        if "image_digest" in image:
+            lines.append(f"Image {plain(image['image_digest'])}: " + ", ".join(
+                f"{key} {plain(image[key])}" for key in ("configuration", "packages", "secrets", "sbom")))
     for ordinal, producer, framework, status, findings, reason in summary.framework_rows(imports):
         lines.append(f"Framework (input {plain(ordinal)}): {plain(producer)}/{plain(framework)} {plain(status)}"
                      + (f" ({plain(reason)})" if reason else "")
@@ -476,7 +477,7 @@ def write_artifacts(result, paths, *, template=None, generated_at=None):
 
 def finish(result, *, directory, output_dir, platform, extra_formats=(), extra_outputs=(), template=None,
            server=None, project=None, token=None, annotations=50, no_fail=False, require_upload=False,
-           environ=None, stdout=None, stderr=None, started_at=None, image_sboms=()):
+           environ=None, stdout=None, stderr=None, started_at=None):
     """Publish a finished scan: artifacts, upload, run record and platform integration. Returns the exit status."""
     environ = os.environ if environ is None else environ
     stdout = sys.stdout if stdout is None else stdout
@@ -490,13 +491,6 @@ def finish(result, *, directory, output_dir, platform, extra_formats=(), extra_o
     paths = artifact_paths(output_dir, sbom="cyclonedx-json" in (result.sboms or {}),
                            extra_formats=extra_formats, extra_outputs=extra_outputs)
     written, artifact_error = write_artifacts(result, paths, template=template, generated_at=generated_at)
-    if not artifact_error and image_sboms:
-        from .pipeline import write_image_sboms
-
-        try:
-            written += write_image_sboms(result, image_sboms)
-        except (OSError, ValueError) as exc:
-            artifact_error = f"--image-sbom: {type(exc).__name__}"
     if artifact_error:
         print(f"error: writing artifacts failed: {plain(artifact_error)}", file=stderr)
         exit_code = 2
@@ -699,10 +693,7 @@ def run_ci(args):
     args.branch = args.branch or platform.branch
     args.repository = args.repository or platform.repository
     try:
-        # --image-sbom must not overwrite an artifact of the folder or an --output file.
-        reserved = [*artifact_paths(Path(args.output_dir), sbom=True, extra_formats=list(FORMAT_ARTIFACTS),
-                                    extra_outputs=args.output), Path(args.output_dir) / RUN_FILE]
-        options = pipeline.options_from_args(args, reserved=reserved)
+        options = pipeline.options_from_args(args)
     except ValueError as exc:
         parser.error(str(exc))
     try:
@@ -717,7 +708,7 @@ def run_ci(args):
                   extra_formats=[args.format] if args.format else [], extra_outputs=args.output,
                   template=args.template, server=args.server, project=args.project, token=token,
                   annotations=args.annotations, no_fail=args.no_fail, require_upload=args.require_upload,
-                  started_at=started_at, image_sboms=options.image_sboms)
+                  started_at=started_at)
 
 
 def _write_failed_run(output_dir, platform, started_at, reason):

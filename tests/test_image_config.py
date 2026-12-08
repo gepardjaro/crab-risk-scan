@@ -7,8 +7,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from crab_risk_scan import image_archive
-from crab_risk_scan.image_config import inspect_image
+from crab_risk_scan.image_config import inspect_image, prepare_image
 
 
 # Build known raw bytes so tests can independently identify the manifest, not the config or tar.
@@ -120,19 +119,11 @@ class ImageConfigTests(unittest.TestCase):
                     raise AssertionError("inspector attempted to read layer data")
                 return super().read(size)
 
-        # Guard the descriptor the archive reader actually reads through.
-        with patch.object(image_archive.os, "fdopen", lambda handle, mode: GuardedArchive(handle, "r")) as guard:
+        with GuardedArchive(self.path, "r") as stream, patch("crab_risk_scan.image_config.open", return_value=stream):
             self.assertEqual(inspect_image(self.path), (digest, False, None))
-        self.assertIsNotNone(guard)
-
-    def test_identical_descriptors_name_one_image(self):
-        files, digest = _layout("1000", index_edit=lambda i: i["manifests"].append(dict(i["manifests"][0])))
-        _tar(self.path, files.items())
-        self.assertEqual(inspect_image(self.path), (digest, False, None))
 
     def test_unknown_ambiguous_or_external_descriptors_are_rejected(self):
-        for edit in (lambda i: i.update(manifests=[]),
-                     lambda i: i["manifests"].append(dict(i["manifests"][0], size=i["manifests"][0]["size"] + 1)),
+        for edit in (lambda i: i.update(manifests=[]), lambda i: i["manifests"].append(i["manifests"][0]),
                      lambda i: i["manifests"][0].update(mediaType="application/vnd.oci.image.index.v1+json"),
                      lambda i: i["manifests"][0].update(urls=["https://PRIVATE_CANARY.invalid/"]),
                      lambda i: i["manifests"][0].update(digest="../../PRIVATE_CANARY"),
@@ -159,14 +150,13 @@ class ImageConfigTests(unittest.TestCase):
             with self.subTest(name=name):
                 _tar(self.path, [*files.items(), (name, b"")])
                 self.reject()
-        for kind, reason in ((tarfile.SYMTYPE, "image_archive_invalid"), (tarfile.LNKTYPE, "image_archive_invalid"),
-                             (tarfile.FIFOTYPE, "image_archive_unsupported")):
+        for kind in (tarfile.SYMTYPE, tarfile.LNKTYPE, tarfile.FIFOTYPE):
             with self.subTest(kind=kind):
                 info = tarfile.TarInfo("other")
                 info.type = kind
                 info.linkname = "../../PRIVATE_CANARY"
                 _tar(self.path, [*files.items(), (info, b"")])
-                self.assertEqual(inspect_image(self.path), (None, False, reason))
+                self.assertEqual(inspect_image(self.path), (None, False, "image_archive_unsupported"))
         _tar(self.path, files.items(), "w:gz")
         self.reject()
         _tar(self.path, files.items())
@@ -189,6 +179,93 @@ class ImageConfigTests(unittest.TestCase):
         self.reject()
         _tar(self.path, [*files.items(), *((str(i), b"") for i in range(8192))])
         self.assertEqual(inspect_image(self.path), (None, False, "image_archive_limit"))
+
+
+def vulnerable_image(path):
+    """Synthetic package metadata only. No package is installed or executed."""
+    import gzip
+    buffer = io.BytesIO()
+    with tarfile.open(fileobj=buffer, mode="w") as archive:
+        data = b"Metadata-Version: 2.1\nName: requests\nVersion: 2.19.0\n\n"
+        info = tarfile.TarInfo("usr/local/lib/python3.11/site-packages/requests-2.19.0.dist-info/METADATA")
+        info.size = len(data)
+        archive.addfile(info, io.BytesIO(data))
+    raw = buffer.getvalue()
+    files = {"oci-layout": _bytes({"imageLayoutVersion": "1.0.0"})}
+    layer = _blob(files, "layer.v1.tar+gzip", gzip.compress(raw, mtime=0))
+    config = _blob(files, "config.v1+json", _bytes({"architecture": "amd64", "os": "linux",
+                   "config": {"User": "1002"}, "rootfs": {"type": "layers", "diff_ids": [_digest(raw)]}}))
+    manifest = _blob(files, "manifest.v1+json", _bytes({"schemaVersion": 2, "config": config, "layers": [layer]}))
+    manifest["annotations"] = {"org.opencontainers.image.ref.name": "app:1"}
+    files["index.json"] = _bytes({"schemaVersion": 2, "manifests": [manifest]})
+    _tar(path, files.items())
+    return manifest["digest"]
+
+
+class ArchiveTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.path = Path(tmp.name) / "input.tar"
+
+    def test_layer_hash_and_diff_id_are_independently_verified(self):
+        files, _ = _layout("1000")
+        files["blobs/sha256/" + _digest(bytes(1024))[7:]] = bytes(1023) + b"X"
+        _tar(self.path, files.items())
+        self.assertEqual(prepare_image(self.path), (None, "image_archive_invalid"))
+        files, _ = _layout("1000", config_fields={"rootfs": {"type": "layers", "diff_ids": [_digest(b"wrong")]}})
+        _tar(self.path, files.items())
+        self.assertEqual(prepare_image(self.path), (None, "image_archive_invalid"))
+
+    def test_docker_save_traversal_and_layer_tampering(self):
+        files, digest = _layout("0")
+        config = json.loads(files["blobs/sha256/" + digest[7:]])["config"]["digest"][7:]
+        for layer in ("../layer.tar", "/layer.tar", "layer.tar"):
+            entry = {"Config": config + ".json", "Layers": [layer]}
+            _tar(self.path, [("manifest.json", _bytes([entry])), (entry["Config"], files["blobs/sha256/" + config]),
+                             ("layer.tar", b"tampered")])
+            self.assertEqual(prepare_image(self.path), (None, "image_archive_invalid"))
+
+    def test_selection_and_private_export(self):
+        files, digest = _layout("1000")
+        other, _ = _layout("0")
+        entries = [json.loads(layout["index.json"])["manifests"][0] for layout in (files, other)]
+        files.update(other)
+        files["index.json"] = _bytes({"schemaVersion": 2, "manifests": entries})
+        files["unrelated"] = b"PRIVATE_CANARY"
+        _tar(self.path, files.items())
+        self.assertEqual(prepare_image(self.path), (None, "image_archive_unsupported"))
+        output = self.path.with_name("verified.tar")
+        image, error = prepare_image(self.path, selector=digest, output=output)
+        self.assertIsNone(error)
+        self.assertFalse(image.root)
+        self.assertNotIn(b"PRIVATE_CANARY", output.read_bytes())
+        self.assertEqual(prepare_image(output)[0].digest, image.config_digest)
+
+    def test_oci_directory_blob_links_are_rejected(self):
+        files, digest = _layout("1000")
+        root = self.path.parent / "oci"
+        for name, raw in files.items():
+            dest = root / name
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_bytes(raw)
+        blob = root / "blobs/sha256" / digest[7:]
+        blob.rename(self.path)
+        try:
+            blob.symlink_to(self.path)
+        except OSError:
+            self.skipTest("symlinks unavailable")
+        self.assertIsNone(prepare_image(root)[0])
+
+    def test_compressed_layer_limit(self):
+        vulnerable_image(self.path)
+        from crab_risk_scan.image_config import _Reader, _layer, _Limit
+        with self.path.open("rb") as stream:
+            reader = _Reader(self.path, stream, self.path.stat().st_size)
+            reader.remaining = 100
+            name = next(name for name in reader.members if name.startswith("blobs/"))
+            with self.assertRaises(_Limit):
+                _layer(reader, (name, None), _digest(bytes(1024)), None, None)
 
 
 if __name__ == "__main__":

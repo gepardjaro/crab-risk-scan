@@ -581,25 +581,6 @@ class SummaryTests(unittest.TestCase):
         self.assertFalse(summary.posture(report)["coverage_complete"])
         self.assertIn("coverage", [action["topic"] for action in summary.recommendations(report)])
 
-    def test_unanalyzed_image_capabilities_are_coverage_gaps(self):
-        report = load()
-        report["imports"] = [dict(entry, status="complete") for entry in report["imports"]]
-        skipped = {"status": "skipped", "targets": 0, "findings": 0}
-        report["container_coverage"] = {"dockerfile": dict(skipped, reasons=["not_applicable"]),
-                                        "compose": dict(skipped, reasons=["not_applicable"]),
-                                        "image-config": dict(skipped, reasons=["no_image_archive"]),
-                                        "image-sbom": dict(skipped, reasons=["not_requested"])}
-        self.assertTrue(summary.posture(report)["coverage_complete"])
-        report["container_coverage"]["image-secrets"] = dict(skipped, reasons=["image_secrets_unsupported"])
-        self.assertFalse(summary.posture(report)["coverage_complete"])
-        report["container_coverage"]["image-secrets"]["reasons"] = ["not_applicable"]
-        report["container_coverage"]["image-packages"] = dict(skipped, status="partial", targets=1,
-                                                              reasons=["database_missing"])
-        self.assertFalse(summary.posture(report)["coverage_complete"])
-        rows = {row["producer"]: row for row in summary.coverage(report) if row["input"] == "—"}
-        self.assertEqual((rows["trivy-image"]["origin"], rows["trivy-image"]["reason"]), ("engine", "database_missing"))
-        self.assertEqual(rows["crab/image-config"]["origin"], "built-in")
-
 
 if __name__ == "__main__":
     unittest.main()

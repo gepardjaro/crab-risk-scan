@@ -19,42 +19,24 @@
     "branch": {"type": ["string", "null"], "maxLength": 256},
     "repository": {"anyOf": [{"$ref": "#/$defs/httpUri"}, {"type": "null"}]},
     "files_scanned": {"type": "integer", "minimum": 0},
+    "image_targets": {"type": "array", "maxItems": 4096, "items": {"$ref": "#/$defs/imageTarget"}},
+    "image_archives": {"type": "array", "maxItems": 16, "items": {"$ref": "#/$defs/imageArchive"}},
     "container_coverage": {
       "type": "object", "additionalProperties": false,
       "required": ["dockerfile", "compose", "image-config"],
       "properties": {
         "dockerfile": {"$ref": "#/$defs/containerScope"},
-        "compose": {"$ref": "#/$defs/containerScope"},
-        "image-config": {"$ref": "#/$defs/containerScope"},
-        "image-packages": {"$ref": "#/$defs/containerScope"},
-        "image-secrets": {"$ref": "#/$defs/containerScope"},
-        "image-sbom": {"$ref": "#/$defs/containerScope"}
+        "compose": {"$ref": "#/$defs/composeScope"},
+        "image-config": {"$ref": "#/$defs/containerScope"}
       }
     },
-    "image_archive": {
+    "parser_coverage": {
       "type": "object", "additionalProperties": false,
-      "required": ["format"],
+      "required": ["sql", "mojo", "jinja"],
       "properties": {
-        "format": {"enum": ["oci-layout", "oci-archive", "docker-archive"]},
-        "image_digest": {"$ref": "#/$defs/digest"},
-        "manifest_digest": {"$ref": "#/$defs/digest"},
-        "config_digest": {"$ref": "#/$defs/digest"},
-        "index_digest": {"$ref": "#/$defs/digest"},
-        "platform": {"$ref": "#/$defs/platform"},
-        "layers": {"type": "integer", "minimum": 0},
-        "candidates": {
-          "type": "array", "maxItems": 64,
-          "items": {
-            "type": "object", "additionalProperties": false,
-            "required": ["digest", "disposition"],
-            "properties": {
-              "digest": {"$ref": "#/$defs/digest"},
-              "platform": {"$ref": "#/$defs/platform"},
-              "disposition": {"enum": ["selected", "not_selected", "missing", "attestation", "unsupported"]}
-            }
-          }
-        },
-        "candidates_total": {"type": "integer", "minimum": 0}
+        "sql": {"$ref": "#/$defs/containerScope"},
+        "mojo": {"$ref": "#/$defs/containerScope"},
+        "jinja": {"$ref": "#/$defs/containerScope"}
       }
     },
     "imports": {"type": "array", "items": {"$ref": "#/$defs/import"}},
@@ -66,6 +48,46 @@
     "errors": {"type": "array", "items": {"$ref": "#/$defs/error"}}
   },
   "$defs": {
+    "imageDigest": {"type": "string", "pattern": "^sha256:[0-9a-f]{64}(?!\\n)$"},
+    "imageTarget": {
+      "type": "object", "additionalProperties": false,
+      "required": ["reference", "platform", "sources", "status"],
+      "properties": {
+        "reference": {"type": ["string", "null"], "maxLength": 512},
+        "platform": {"type": ["string", "null"], "maxLength": 100},
+        "image_digest": {"$ref": "#/$defs/imageDigest"},
+        "status": {"enum": ["matched", "unavailable", "ambiguous", "unresolved"]},
+        "sources": {
+          "type": "array", "minItems": 1, "maxItems": 4096,
+          "items": {
+            "type": "object", "additionalProperties": false, "required": ["path", "line"],
+            "properties": {
+              "path": {"type": "string", "minLength": 1},
+              "line": {"$ref": "#/$defs/position"},
+              "stage": {"type": "integer", "minimum": 0},
+              "service": {"type": "string", "maxLength": 128}
+            },
+            "oneOf": [{"required": ["stage"]}, {"required": ["service"]}]
+          }
+        }
+      }
+    },
+    "imageArchive": {
+      "type": "object", "additionalProperties": false, "required": ["input"],
+      "oneOf": [{"required": ["error"]}, {"required": ["image_digest", "identity", "platform", "configuration", "packages", "secrets", "sbom"]}],
+      "properties": {
+        "input": {"$ref": "#/$defs/position"},
+        "error": {"$ref": "#/$defs/identifier"},
+        "image_digest": {"$ref": "#/$defs/imageDigest"},
+        "identity": {"enum": ["manifest", "config"]},
+        "platform": {"type": "string", "maxLength": 100},
+        "configuration": {"enum": ["complete", "image_user_unknown", "image_platform_unsupported"]},
+        "package_input": {"$ref": "#/$defs/position"},
+        "packages": {"enum": ["skipped", "complete", "failed", "partial"]},
+        "secrets": {"const": "unsupported"},
+        "sbom": {"enum": ["skipped", "complete", "failed"]}
+      }
+    },
     "containerScope": {
       "type": "object", "additionalProperties": false,
       "required": ["status", "targets", "findings", "reasons"],
@@ -77,8 +99,26 @@
         "image_digest": {"type": "string", "pattern": "^sha256:[0-9a-f]{64}(?!\\n)$"}
       }
     },
-    "digest": {"type": "string", "pattern": "^sha256:[0-9a-f]{64}(?!\\n)$"},
-    "platform": {"type": "string", "pattern": "^[a-z0-9][a-z0-9._-]{0,31}(/[a-z0-9][a-z0-9._-]{0,31}){1,2}(?!\\n)$"},
+    "composeScope": {
+      "type": "object", "additionalProperties": false,
+      "required": ["status", "targets", "findings", "reasons"],
+      "properties": {
+        "status": {"enum": ["complete", "skipped", "partial"]},
+        "targets": {"type": "integer", "minimum": 0},
+        "findings": {"type": "integer", "minimum": 0},
+        "reasons": {"type": "array", "uniqueItems": true, "items": {"$ref": "#/$defs/identifier"}},
+        "settings": {
+          "type": "object", "additionalProperties": false,
+          "required": ["hardening", "admin_ports"],
+          "properties": {
+            "hardening": {"type": "array", "uniqueItems": true,
+                          "items": {"enum": ["cpu-limit", "memory-limit", "no-new-privileges", "read-only"]}},
+            "admin_ports": {"type": "array", "uniqueItems": true, "maxItems": 64,
+                            "items": {"type": "string", "pattern": "^[0-9]{1,5}(-[0-9]{1,5})?(?!\\n)$"}}
+          }
+        }
+      }
+    },
     "level": {"enum": ["critical", "high", "medium", "low", "info", "unknown"]},
     "fingerprint": {"type": "string", "pattern": "^[0-9a-f]{64}(?!\\n)$"},
     "identifier": {"type": "string", "pattern": "^[\\w@.+:/~^!-]{1,256}(?!\\n)$"},
@@ -247,6 +287,7 @@
       "required": ["format", "spec_version", "components"],
       "properties": {
         "format": {"const": "cyclonedx"},
+        "image_digest": {"$ref": "#/$defs/imageDigest"},
         "spec_version": {"type": "string", "maxLength": 32},
         "components": {
           "type": "array",

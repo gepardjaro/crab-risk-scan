@@ -140,37 +140,6 @@ class ExecuteTests(Folder):
         self.assertIn({"reason": "sbom_not_installed", "producer": "syft"}, result.report["errors"])
         self.assertNotIn("inventory", result.report)
 
-    def test_image_sbom_is_written_or_reported(self):
-        from image_fixtures import Image, oci_layout, write_tar
-
-        image = Image("1000")
-        archive = write_tar(self.base / "image.tar", oci_layout(image))
-        files = [self.base / "out" / "image.cdx.json", self.base / "out" / "image.spdx.json"]
-        options = ScanOptions(DEMO, engines="none", image_archive=archive, image_sboms=files)
-        empty = self.base / "empty"
-        empty.mkdir()
-        with mock.patch.dict(os.environ, {"CRAB_ENGINE_DIR": str(empty), "PATH": str(empty)}):
-            missing = pipeline.execute(options)
-        self.assertEqual(missing.exit_code, 2)
-        self.assertIn({"producer": "syft", "reason": "sbom_not_installed"}, missing.report["errors"])
-        self.assertEqual(missing.report["container_coverage"]["image-sbom"]["status"], "partial")
-        self.assertEqual(pipeline.write_image_sboms(missing, files), [])   # the report is still written
-        documents = {"cyclonedx-json": {"bomFormat": "CycloneDX"}, "spdx-json": {"spdxVersion": "SPDX-2.3"}}
-
-        def generate_image(layout, executable, formats, *, timeout, version, untrusted):
-            self.assertTrue((layout().path / "index.json").is_file())
-            self.assertEqual((formats, version), (["cyclonedx-json", "spdx-json"], image.manifest_digest))
-            self.assertIn(DEMO, untrusted)
-            return documents
-
-        with mock.patch.object(pipeline, "generate_image", side_effect=generate_image):
-            result = pipeline.execute(options)
-        self.assertEqual(result.exit_code, 1)
-        self.assertEqual(result.report["container_coverage"]["image-sbom"],
-                         {"status": "complete", "targets": 1, "findings": 0, "reasons": []})
-        self.assertEqual(pipeline.write_image_sboms(result, files), files)
-        self.assertEqual(json.loads(files[1].read_text(encoding="utf-8")), documents["spdx-json"])
-
 
 class OutputTests(Folder):
     def test_output_files_and_directory(self):

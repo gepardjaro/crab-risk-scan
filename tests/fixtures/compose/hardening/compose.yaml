@@ -1,0 +1,5 @@
+# Synthetic fixture: clean by default; every opt-in hardening check reports the service.
+services:
+  worker:
+    image: example/worker:1.0
+    user: "1000:1000"
