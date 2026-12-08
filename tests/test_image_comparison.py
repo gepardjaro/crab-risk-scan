@@ -6,7 +6,7 @@ import unittest
 from pathlib import Path
 
 from crab_risk_scan import image_comparison
-from crab_risk_scan.policy import evaluate, exit_status
+from crab_risk_scan.policy import evaluate, exit_status, reevaluate
 from test_reports import validate
 
 
@@ -108,6 +108,41 @@ class ImageComparisonTests(unittest.TestCase):
         self.assertEqual(exit_status(report), 2)
         self.assertEqual(report["comparison"]["images"]["packages"], "unverified")
         self.assertEqual(len(report["comparison"]["unverified"]), 1)
+
+    def test_reevaluation_recomputes_gate_derived_error(self):
+        base = image_report()
+        bad = image_report()
+        bad["image_archives"][0]["advisory_db"] = digest("e")
+        report = self.compare(bad, image_report("b", package=None, root=False))
+        error = {"reason": "image_baseline_unverified"}
+        self.assertEqual(report["errors"], [error])
+        policy = {"version": 1, "new_only": True}
+        repeated = validate(reevaluate(report, policy=policy))
+        self.assertEqual(repeated["errors"], [error])
+        self.assertEqual(exit_status(repeated), 2)
+        ordinary = validate(reevaluate(report, policy={"version": 1, "new_only": False}))
+        self.assertEqual(ordinary["errors"], [])
+        self.assertEqual(exit_status(ordinary), 0)
+        corrected = validate(reevaluate(report, policy=policy, new_since=evaluate(base)))
+        self.assertEqual(corrected["errors"], [])
+        self.assertEqual(exit_status(corrected), 0)
+        self.assertEqual(len(corrected["comparison"]["fixed"]), 2)
+        # Re-evaluation must not erase genuine scan failures or mutate the saved report.
+        broken = copy.deepcopy(report)
+        actual = {"reason": "producer_failed", "producer": "trivy-image"}
+        broken["errors"].append(actual)
+        self.assertIn(actual, validate(reevaluate(broken, policy=policy,
+                                                new_since=evaluate(base)))["errors"])
+        self.assertEqual(report["errors"], [error])
+
+    def test_gate_error_on_baseline_is_not_scan_failure(self):
+        unrelated = image_report(name="docker.io/other/app")
+        base = self.compare(unrelated, image_report())
+        self.assertEqual(exit_status(base), 2)
+        report = validate(evaluate(image_report("b", package=None, root=False), new_since=base,
+                                   policy={"version": 1, "new_only": True}))
+        self.assertEqual(exit_status(report), 0)
+        self.assertEqual(len(report["comparison"]["fixed"]), 2)
 
     def test_name_normalization(self):
         self.assertEqual(image_comparison.names(["app:1", "docker.io/library/app:2"]), ["docker.io/library/app"])
