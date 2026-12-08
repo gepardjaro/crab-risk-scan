@@ -4,7 +4,6 @@ import importlib.util
 import os
 import stat
 import sys
-import tempfile
 from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime, timezone
 from pathlib import Path
@@ -517,7 +516,7 @@ def execute(options):
                  compose=options.compose, images=images, discover_images=options.discover_images)
     sboms = {}
     inventory = options.inventory
-    with tempfile.TemporaryDirectory(prefix="crab-run-") as work:
+    with engines.temporary_directory("crab-run-") as work:
         work = Path(work)
         inputs = []
         if not local["errors"] or local["errors"][0]["reason"] != "expected_directory":

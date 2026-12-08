@@ -325,10 +325,9 @@ class Worker:
         log_path = workdir / "scan.log"
         scratch = workdir / "tmp"
         scratch.mkdir(mode=0o700)
+        # The child stays in the worker's process group, so signals sent to the group reach it too.
         options = {"cwd": workdir, "stdin": subprocess.DEVNULL, "stderr": subprocess.STDOUT,
                    "env": scan_environment(scratch)}
-        if os.name != "nt":
-            options["start_new_session"] = True
         deadline = time.monotonic() + self.timeout
         with log_path.open("wb") as log:
             process = subprocess.Popen(command, stdout=log, **options)
@@ -453,17 +452,21 @@ def stop_scan(process):
     """Stop a scan child: SIGTERM lets it stop its engine and remove its workspaces; then kill.
 
     Windows has no SIGTERM for a child, so the whole tree, engines included, is killed at once
-    and the job directory cleanup removes what the scan left in its TEMP."""
-    if os.name != "nt":
-        with contextlib.suppress(OSError):
-            process.send_signal(signal.SIGTERM)
-        try:
-            process.wait(timeout=STOP_GRACE)
-            return
-        except subprocess.TimeoutExpired:
-            pass
-    engines.kill_tree(process)
-    process.wait()
+    and the job directory cleanup removes what the scan left in its TEMP. Any interruption of
+    the grace period, such as a second Ctrl-C, kills the child at once."""
+    try:
+        if os.name != "nt":
+            with contextlib.suppress(OSError):
+                process.send_signal(signal.SIGTERM)
+            with contextlib.suppress(subprocess.TimeoutExpired):
+                process.wait(timeout=STOP_GRACE)
+    finally:
+        if process.poll() is None:
+            if os.name == "nt":
+                engines.kill_tree(process)
+            else:
+                process.kill()
+            process.wait()
 
 
 def default_name():
