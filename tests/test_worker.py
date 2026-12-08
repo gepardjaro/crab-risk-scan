@@ -344,7 +344,8 @@ class WorkerUnitTests(unittest.TestCase):
     def test_cli_refuses_plaintext_remote_server(self):
         # Regression (#107): the instance-wide worker token went out over plain http to any host.
         for server in ("http://crab.example.com", "HTTP://Crab.Example.com:8080/", "http://10.0.0.5:8080",
-                       "http://127.0.0.2", "http://localhost.", "http://api:8080"):
+                       "http://127.0.0.2", "http://localhost.", "http://api:8080", "http://x.localhost:9",
+                       "http://crab.example.com.localhost:9"):
             with self.subTest(server=server), \
                     mock.patch.object(Client, "request", side_effect=AssertionError("request sent")) as request:
                 code, stderr = self.run_quietly(self.server_args(server))
@@ -369,10 +370,16 @@ class WorkerUnitTests(unittest.TestCase):
 
     def test_cli_accepts_loopback_and_explicit_override(self):
         cases = [("http://127.0.0.1:9", False), ("http://localhost:9", False), ("http://[::1]:9", False),
-                 ("http://x.localhost:9", False), ("https://crab.example.com", False),
-                 ("http://crab.example.com", True)]
+                 ("https://crab.example.com", False), ("http://crab.example.com", True),
+                 ("http://x.localhost:9", True)]
+        # Ignore the host's network policy, scan roots and git hosts: only the https rule is under test.
+        environ = {key: value for key, value in os.environ.items()
+                   if key not in ("CRAB_NETWORK_POLICY", "CRAB_SCAN_ROOTS", "CRAB_GIT_HOSTS")}
+        load = worker_module.netpolicy.load
         for server, override in cases:
-            with self.subTest(server=server), \
+            with self.subTest(server=server), mock.patch.dict(os.environ, environ, clear=True), \
+                    mock.patch.object(worker_module.netpolicy, "load",
+                                      side_effect=lambda paths: load(paths, environ={}, system_path=None)), \
                     mock.patch.object(Client, "request", side_effect=OSError("synthetic")) as request:
                 code, stderr = self.run_quietly(self.server_args(server, allow_insecure_server=override))
                 # Exit 1: validation passed and the claim was attempted (and failed offline).
@@ -396,15 +403,16 @@ class WorkerUnitTests(unittest.TestCase):
         self.assertIn("trusted private network", helps["--allow-insecure-server"])
         self.assertFalse(parser.parse_args(["--server", "https://x"]).allow_insecure_server)
 
-    def test_installed_worker_refuses_plaintext_remote_server(self):
-        # Run the installed entry point from outside the checkout, as AGENTS.md requires for CI use.
-        executable = shutil.which("crab-risk-scan")
-        if executable is None:
-            self.skipTest("crab-risk-scan is not installed")
+    def test_worker_command_refuses_plaintext_remote_server(self):
+        # Run this checkout's CLI through the real `worker` subcommand from outside the checkout. An installed
+        # `crab-risk-scan` on PATH may come from another checkout or version, so it is not used here.
+        launcher = ("import runpy, sys; sys.path.insert(0, sys.argv.pop(1)); "
+                    "runpy.run_module('crab_risk_scan', run_name='__main__', alter_sys=True)")
         with tempfile.TemporaryDirectory() as folder:
             env = dict(os.environ, CRAB_WORKER_TOKEN="crab_synthetic", HTTPS_PROXY="http://127.0.0.1:9",
                        HTTP_PROXY="http://127.0.0.1:9", NO_PROXY="")
-            result = subprocess.run([executable, "worker", "--server", "http://crab.example.com", "--once"],
+            result = subprocess.run([sys.executable, "-I", "-c", launcher, str(ROOT), "worker", "--server",
+                                     "http://crab.example.com", "--once"],
                                     cwd=folder, env=env, capture_output=True, text=True, timeout=60)
         self.assertEqual(result.returncode, 2)
         self.assertIn("must use https", result.stderr)

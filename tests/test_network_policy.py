@@ -138,6 +138,17 @@ class PlaintextRemoteTests(unittest.TestCase):
         for host in ("", "127.0.0.2", "localhost.", "example.com"):
             self.assertFalse(netpolicy.loopback_host(host) or runner._loopback(host))
 
+    def test_worker_rule_does_not_trust_localhost_subdomains(self):
+        # A *.localhost name may be resolved through DNS: the worker treats it as remote.
+        for url, expected in self.CASES.items():
+            with self.subTest(url=url):
+                strict = expected or ".localhost" in (url or "").lower()
+                self.assertIs(netpolicy.plaintext_remote(url, localhost_names=False), strict)
+        for host in ("localhost", "127.0.0.1", "::1"):
+            self.assertTrue(netpolicy.loopback_host(host, localhost_names=False))
+        for host in ("x.localhost", "evil.example.com.localhost", "127.0.0.2", "example.com"):
+            self.assertFalse(netpolicy.loopback_host(host, localhost_names=False))
+
 
 class OriginTests(unittest.TestCase):
     def test_origins_are_canonical_and_ambiguous_hosts_are_refused(self):

@@ -522,7 +522,8 @@ def run(args):
         print("worker: --server expects an http(s) URL without credentials", file=sys.stderr)
         return 2
     # Worker tokens are instance-wide: never send one in clear text unless the operator vouches for the network.
-    plaintext = netpolicy.plaintext_remote(args.server)
+    # A *.localhost name may still be resolved through DNS, so it does not count as loopback here.
+    plaintext = netpolicy.plaintext_remote(args.server, localhost_names=False)
     if plaintext and not getattr(args, "allow_insecure_server", False):
         print("worker: --server must use https unless it is a loopback address: the token would be sent "
               "unencrypted (pass --allow-insecure-server for a trusted private network)", file=sys.stderr)

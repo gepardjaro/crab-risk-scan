@@ -16,7 +16,7 @@ flowchart TD
 
 ## CLI migration
 
-`worker` now exits 2 at startup when `--server` is plain http to a host that is not loopback (`localhost`, `127.0.0.1`, `::1`, `*.localhost`), because the instance-wide worker token would otherwise travel unencrypted. Use https, or pass the new `--allow-insecure-server` flag for a trusted private network. It also exits 2 when `--server` contains credentials; remove them from the URL. The bundled `compose.yaml` passes the flag, so rebuild the worker image when you update (`docker compose up -d --build worker`): an older image rejects the unknown flag. Custom Compose overrides, Kubernetes manifests or systemd units that copied the old worker command need the flag too. See [server administration](server.md#workers).
+`worker` now exits 2 at startup when `--server` is plain http to a host that is not loopback (`localhost`, `127.0.0.1`, `::1`; other `*.localhost` names count as remote), because the instance-wide worker token would otherwise travel unencrypted. Use https, or pass the new `--allow-insecure-server` flag for a trusted private network. It also exits 2 when `--server` contains credentials; remove them from the URL. The bundled `compose.yaml` passes the flag, so rebuild the worker image when you update (`docker compose up -d --build worker`): an older image rejects the unknown flag. Custom Compose overrides, Kubernetes manifests or systemd units that copied the old worker command need the flag too. See [server administration](server.md#workers).
 
 Scripts that captured stdout from `admin create-token` must pass `--output-file FILE` and read the token from that new file in a private directory. See [server administration](server.md).
 
