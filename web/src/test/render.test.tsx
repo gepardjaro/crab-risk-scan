@@ -69,6 +69,23 @@ describe("scan coverage", () => {
     expect(screen.queryByText("crab/mojo")).not.toBeInTheDocument();
   });
 
+  it("lists a Compose scope skipped for a missing parser beside the families", () => {
+    const view = {
+      ...scan({ sql: skipped, mojo: skipped, jinja: skipped }),
+      container_coverage: {
+        dockerfile: skipped,
+        compose: { ...skipped, reasons: ["parser_not_installed"] },
+        "image-config": { ...skipped, reasons: ["no_image_archive"] },
+      },
+    } as ScanDetail;
+    render(<Coverage scan={view} />);
+    expect(screen.getByText("crab/compose")).toBeInTheDocument();
+    expect(screen.getByText("parser_not_installed")).toBeInTheDocument();
+    expect(screen.queryByText("crab/dockerfile")).not.toBeInTheDocument();
+    expect(screen.queryByText("crab/image-config")).not.toBeInTheDocument();
+    expect(screen.queryByText("No engines or imports were recorded.")).not.toBeInTheDocument();
+  });
+
   it("stays empty without inputs or applicable built-in families", () => {
     render(<Coverage scan={scan({ sql: skipped, mojo: skipped, jinja: skipped })} />);
     expect(screen.getByText("No engines or imports were recorded.")).toBeInTheDocument();

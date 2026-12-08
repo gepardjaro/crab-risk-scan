@@ -271,6 +271,19 @@ class UploadTests(ServerCase):
         super().setUp()
         self.project()
 
+    def test_detail_returns_container_coverage(self):
+        # A scan without PyYAML can pass policy; the detail must still show that Compose was not read.
+        report = fixture()
+        compose = {"status": "skipped", "targets": 0, "findings": 0, "reasons": ["parser_not_installed"]}
+        report["container_coverage"] = {
+            "dockerfile": {"status": "complete", "targets": 1, "findings": 0, "reasons": []},
+            "compose": compose,
+            "image-config": {"status": "skipped", "targets": 0, "findings": 0, "reasons": ["no_image_archive"]}}
+        scan = self.upload(report=report)
+        detail = self.ok("GET", f"/scans/{scan['id']}")
+        self.assertEqual(detail["container_coverage"], report["container_coverage"])
+        self.assertEqual(detail["container_coverage"]["compose"], compose)
+
     def test_summary_counts_only_unsuppressed(self):
         scan = self.upload()
         self.assertEqual(scan["counts"], {"critical": 3, "high": 3, "medium": 3, "low": 0, "info": 0, "unknown": 1})
@@ -283,6 +296,7 @@ class UploadTests(ServerCase):
         self.assertEqual(detail["target"], "demo-service")
         self.assertEqual(len(detail["imports"]), 10)
         self.assertEqual(detail["parser_coverage"], fixture().get("parser_coverage", {}))
+        self.assertEqual(detail["container_coverage"], fixture().get("container_coverage", {}))
         self.assertEqual(detail["producers"], sorted({f["producer"] for f in fixture()["findings"]}))
         self.assertFalse(detail["has_sbom"])
         self.assertEqual(detail["comparison"]["new"], 4)
