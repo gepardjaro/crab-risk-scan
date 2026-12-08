@@ -264,6 +264,51 @@ class WorkerUnitTests(unittest.TestCase):
                 self.assertFalse(beat.lost)
                 self.assertEqual(stream.getvalue(), "")
 
+    def test_heartbeat_thread_stops_on_a_lost_lease(self):
+        client = SimpleNamespace(request=mock.Mock(side_effect=[
+            worker_module.ServerError(409, "job lease is not held by this worker")]))
+        stream = io.StringIO()
+        beat = Heartbeat(client, "job-1", "unit", 30, stream)
+        beat.interval = 0.01
+        beat.start()
+        self.assertTrue(beat.cancelled.wait(10))
+        beat.join(10)
+        self.assertFalse(beat.is_alive())
+        self.assertTrue(beat.lost)
+        self.assertEqual(client.request.call_count, 1)
+        self.assertEqual(stream.getvalue(), "")
+
+    def test_heartbeat_thread_logs_an_error_and_keeps_polling(self):
+        for error, logged in ((worker_module.ServerError(500, "synthetic outage"), "HTTP 500: synthetic outage"),
+                              (ConnectionResetError("secret detail"), "ConnectionResetError")):
+            with self.subTest(logged=logged):
+                client = SimpleNamespace(request=mock.Mock(side_effect=[error, (200, {"cancelled": True})]))
+                stream = io.StringIO()
+                beat = Heartbeat(client, "job-1", "unit", 30, stream)
+                beat.interval = 0.01
+                beat.start()
+                self.assertTrue(beat.cancelled.wait(10))
+                beat.join(10)
+                self.assertFalse(beat.is_alive())
+                self.assertFalse(beat.lost)
+                self.assertEqual(client.request.call_count, 2)
+                self.assertIn(f"heartbeat for job job-1 failed: {logged}", stream.getvalue())
+                self.assertNotIn("secret detail", stream.getvalue())
+
+    def test_cancel_flagged_by_the_heartbeat_thread_stops_without_reporting(self):
+        for lost, message in ((True, "job job-1 lease was lost; stopped"), (False, "job job-1 was cancelled; stopped")):
+            with self.subTest(lost=lost):
+                check = mock.Mock()
+                heartbeat = self.fake_heartbeat(check)
+                heartbeat.cancelled.set()
+                heartbeat.lost = lost
+                send = mock.Mock()
+                result, log = self.process_with(heartbeat, send)
+                self.assertEqual(result, "cancelled")
+                self.assertIn(message, log)
+                send.assert_not_called()
+                check.assert_not_called()
+
     def fake_heartbeat(self, check):
         return SimpleNamespace(start=lambda: None, stop=lambda: None, cancelled=threading.Event(), lost=False,
                                claim_identity={"worker": "unit"}, check=check)

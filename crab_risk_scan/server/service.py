@@ -739,13 +739,17 @@ def locked_job(db, job_id):
     return job
 
 
-def held_job(db, job_id, token_id, worker_name, attempt=None, *, replay=False):
-    job = locked_job(db, job_id)
+def require_holder(job, token_id, worker_name, attempt):
     # Legacy workers can finish an initial claim. Reassignments require the claim generation.
     generation = 1 if attempt is None else attempt
     if (type(generation) is not int or generation != job.attempts or job.token_id != token_id
             or (worker_name is not None and job.worker != worker_name)):
         raise ApiError(409, "job lease is not held by this worker")
+
+
+def held_job(db, job_id, token_id, worker_name, attempt=None, *, replay=False):
+    job = locked_job(db, job_id)
+    require_holder(job, token_id, worker_name, attempt)
     if replay and attempt is not None and job.status == "succeeded" and job.scan_id is not None:
         return job
     if job.status == "cancelled":
@@ -758,6 +762,9 @@ def held_job(db, job_id, token_id, worker_name, attempt=None, *, replay=False):
 def heartbeat(db, settings, job_id, token_id, worker_name=None, attempt=None):
     job = locked_job(db, job_id)
     if job.status == "cancelled":
+        # Only the attempt that was cancelled hears so; a worker whose lease ran out earlier and
+        # whose job was reassigned before the cancel learns that it lost the lease.
+        require_holder(job, token_id, worker_name, attempt)
         return {"lease_seconds": 0, "cancelled": True}
     job = held_job(db, job_id, token_id, worker_name, attempt)
     job.lease_expires_at = utcnow() + timedelta(seconds=settings.lease_seconds)

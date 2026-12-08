@@ -793,6 +793,23 @@ class JobTests(ServerCase):
         self.assertEqual((detail["status"], detail["scan_id"], detail["error"]), ("cancelled", None, None))
         self.assertEqual(self.ok("GET", "/projects/demo/scans")["total"], 0)
 
+    def test_heartbeat_reports_a_cancel_only_to_the_cancelled_attempt(self):
+        job = self.job()
+        self.claim(name="w1")
+        self.expire(job["id"])
+        self.assertEqual(self.claim(self.worker2, name="w2")["job"]["attempts"], 2)
+        self.ok("POST", f"/jobs/{job['id']}/cancel")
+        for fields in ({"worker": "w1", "attempt": 1}, {"worker": "w1"}, {}):
+            with self.subTest(fields=fields):
+                stale = self.call("POST", f"/jobs/{job['id']}/heartbeat", self.worker, json=fields)
+                self.assertEqual((stale.status_code, stale.json()),
+                                 (409, {"detail": "job lease is not held by this worker"}))
+        other = self.call("POST", f"/jobs/{job['id']}/heartbeat", self.worker, json={"worker": "w2", "attempt": 2})
+        self.assertEqual(other.status_code, 409)
+        self.assertEqual(self.ok("POST", f"/jobs/{job['id']}/heartbeat", self.worker2,
+                                 json={"worker": "w2", "attempt": 2}),
+                         {"lease_seconds": 0, "cancelled": True})
+
     def test_cancel_while_complete_stores_the_scan_discards_it(self):
         job = self.job()
         self.claim()
