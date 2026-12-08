@@ -148,4 +148,33 @@ describe("posture scan", () => {
     expect(screen.getByText(/not counted/)).toHaveTextContent("Newer scan #2 not counted");
     expect(screen.getByRole("link", { name: "scan #2" })).toHaveAttribute("href", "/scans/2");
   });
+
+  it("marks incomplete coverage on the posture scan, not on the newer scan", async () => {
+    const posture = { ...scan(1, 7, "failed"), coverage_complete: false } as ScanSummary;
+    const latest = { ...scan(2, 0, "passed"), coverage_complete: true } as ScanSummary;
+    const items = [{ key: "demo", name: "Demo", role: "viewer", latest_scan: latest, posture_scan: posture }];
+    const { client } = fakeClient(() => jsonResponse({ items, total: 1 }));
+    renderRoute(<Projects />, { path: "/projects", url: "/projects", client, user: MEMBER });
+    expect(await screen.findByText("coverage incomplete")).toBeInTheDocument();
+    expect(screen.getByText("failed")).toBeInTheDocument();
+    expect(screen.queryByText("passed")).not.toBeInTheDocument();
+  });
+
+  it("marks incomplete coverage on the dashboard's posture scan", async () => {
+    const posture = { ...scan(1, 7, "failed"), coverage_complete: false } as ScanSummary;
+    const data = {
+      projects: 1,
+      scans: 2,
+      counts: posture.counts,
+      categories: CATEGORIES,
+      policy: { passed: 0, failed: 1, incomplete: 0 },
+      projects_summary: [{ key: "demo", name: "Demo", latest_scan: NARROW, posture_scan: posture }],
+      trend: [],
+      top_rules: [],
+      top_packages: [],
+    } as unknown as DashboardData;
+    const { client } = fakeClient(() => jsonResponse(data));
+    renderRoute(<Dashboard />, { path: "/", url: "/", client, user: ADMIN });
+    expect(await screen.findByText("coverage incomplete")).toBeInTheDocument();
+  });
 });

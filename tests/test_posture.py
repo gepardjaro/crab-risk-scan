@@ -155,6 +155,19 @@ class PostureApiTests(ServerCase):
         self.assertEqual(self.ok("GET", "/projects/demo")["posture_scan"]["id"], first["id"])
         self.assertEqual(self.flags(), {first["id"]: True, second["id"]: False})
 
+    def test_posture_scan_carries_coverage_flag(self):
+        first = self.upload(report=full())
+        self.upload(report=narrow())
+        expected = self.ok("GET", f"/scans/{first['id']}")["coverage_complete"]
+        self.assertIsInstance(expected, bool)
+        dashboard = self.ok("GET", "/projects/demo/dashboard")
+        self.assertEqual(dashboard["posture_scan"]["id"], first["id"])
+        self.assertIs(dashboard["posture_scan"]["coverage_complete"], expected)
+        org = self.ok("GET", "/dashboard")["projects_summary"][0]["posture_scan"]
+        self.assertIs(org["coverage_complete"], expected)
+        self.assertIs(self.ok("GET", "/projects")["items"][0]["posture_scan"]["coverage_complete"], expected)
+        self.assertIs(self.ok("GET", "/projects/demo")["posture_scan"]["coverage_complete"], expected)
+
     def test_complete_narrow_job_and_equal_scan(self):
         first = self.upload(report=full())["id"]
         self.upload(report=narrow("complete", None))
