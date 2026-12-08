@@ -4,9 +4,11 @@ Raw engine output can quote target source and secret context, so it never reache
 diagnostic or artifact. This module copies it, only on request, into a new private folder and
 reports problems as fixed tokens: it never prints a path or a byte of the copied content."""
 import contextlib
+import errno
 import json
 import os
 import stat
+import sys
 from pathlib import Path
 
 from .evidence import token
@@ -19,23 +21,44 @@ _READ = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0
 _WRITE = (os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0))
 
 
-def _inside(path, base):
-    base = Path(base).resolve()
-    return path.resolve().is_relative_to(base) or base.is_relative_to(path.resolve())
+def _key(path):
+    """A comparable spelling: resolved, without a Windows \\?\ prefix, case-folded where names fold."""
+    text = os.path.realpath(path)
+    if text.startswith("\\\\?\\"):
+        text = text[4:]
+    text = os.path.normcase(text)
+    return Path(text.casefold() if sys.platform == "darwin" else text)
+
+
+def _overlaps(path, base):
+    """True when the new folder `path` would sit in `base` or contain it.
+
+    An existing `base` is compared by file identity with each existing ancestor of `path`, which also
+    holds on case-insensitive volumes; names are compared as well, for a `base` not created yet."""
+    with contextlib.suppress(OSError):
+        if os.path.isdir(base):
+            identity = os.stat(base)
+            for ancestor in path.parents:
+                with contextlib.suppress(OSError):
+                    if os.path.samestat(os.stat(ancestor), identity):
+                        return True
+    new, other = _key(path), _key(base)
+    return new.is_relative_to(other) or other.is_relative_to(new)
 
 
 def validate(path, directory, *, output_dir=None, cache_dir=None, engines="auto"):
     """Refuse a --keep-raw path that exists or overlaps a scanned, uploaded or cached folder. No side effects."""
     if engines == "none":
         raise ValueError("--keep-raw requires at least one engine")
-    if os.path.lexists(path):
-        raise ValueError("--keep-raw must name a new directory")
     absolute = Path(os.path.abspath(path))
-    if not absolute.parent.is_dir():
+    # os.path functions report False rather than raising when a parent is not searchable.
+    if os.path.lexists(absolute):
+        raise ValueError("--keep-raw must name a new directory")
+    if not os.path.isdir(absolute.parent):
         raise ValueError("--keep-raw requires an existing parent directory")
     for base, label in ((directory, "the scanned directory"), (output_dir, "--output-dir"),
                         (cache_dir, "the engine cache")):
-        if base is not None and _inside(absolute, base):
+        if base is not None and _overlaps(absolute, base):
             raise ValueError(f"--keep-raw must not overlap {label}")
     return absolute
 
@@ -63,10 +86,15 @@ def _open_source(path):
     except FileNotFoundError:
         return None
     except OSError as exc:
-        raise _Refused("symlink" if getattr(exc, "errno", None) == getattr(os, "ELOOP", 40) else "unreadable") from None
-    if not stat.S_ISREG(os.fstat(fd).st_mode):
+        # O_NOFOLLOW gives ELOOP (EMLINK on FreeBSD) when the path became a symlink after lstat.
+        raise _Refused("symlink" if exc.errno in (errno.ELOOP, errno.EMLINK) else "unreadable") from None
+    try:
+        regular = stat.S_ISREG(os.fstat(fd).st_mode)
+    except OSError:
+        regular = None
+    if not regular:
         os.close(fd)
-        raise _Refused("not_regular_file")
+        raise _Refused("unreadable" if regular is None else "not_regular_file")
     return fd
 
 
@@ -77,7 +105,10 @@ def _copy(source, folder, stem, budget):
         return None, False
     target = None
     try:
-        size = os.fstat(fd).st_size
+        try:
+            size = os.fstat(fd).st_size
+        except OSError:
+            raise _Refused("unreadable") from None
         truncated = size > FILE_LIMIT
         amount = min(size, FILE_LIMIT)
         if amount > budget[0]:
@@ -89,6 +120,7 @@ def _copy(source, folder, stem, budget):
         except OSError:
             target = None
             raise _Refused("write_failed") from None
+        closing = False
         try:
             remaining = amount
             while remaining:
@@ -99,15 +131,19 @@ def _copy(source, folder, stem, budget):
                 while view:
                     view = view[os.write(out, view):]
                 remaining -= len(chunk)
+            closing = True
+            os.close(out)  # A deferred write error (quota, network file system) can surface only here.
         except OSError:
+            if not closing:
+                with contextlib.suppress(OSError):
+                    os.close(out)
             raise _Refused("write_failed") from None
-        finally:
-            os.close(out)
         budget[0] -= amount - remaining
         target = None
         return name, truncated
     finally:
-        os.close(fd)
+        with contextlib.suppress(OSError):
+            os.close(fd)
         if target is not None:
             with contextlib.suppress(OSError):
                 os.unlink(target)
@@ -165,6 +201,9 @@ def keep(folder, inputs, revision=None):
                 name, _ = _copy(source, folder, f"{ordinal:02d}-{producer}{suffix}", budget)
             except _Refused as exc:
                 first = first or exc.reason
+                continue
+            except OSError:
+                first = first or "write_failed"
                 continue
             if not suffix:
                 kept = name

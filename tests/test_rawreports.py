@@ -1,4 +1,5 @@
 """--keep-raw: opt-in private copies of raw engine reports (#135 item 5)."""
+import io
 import json
 import os
 import stat
@@ -80,23 +81,40 @@ class ValidationTests(Folder):
 
     def test_refused_paths(self):
         (self.base / "file").write_text("x")
-        (self.base / "existing").mkdir()
-        cases = [(self.base / "existing", ()), (self.base / "file", ()), (self.base / "missing" / "raw", ()),
-                 (self.target / "raw", ()), (self.base / "out" / "raw", ("--output-dir", self.base / "out")),
-                 (self.base / "out", ("--output-dir", self.base / "out" / "nested")),
-                 (self.cache / "raw", ()), (self.base, ()),
-                 (self.raw, ("--engines", "none"))]
+        for folder in ("existing", "out", "envcache"):
+            (self.base / folder).mkdir()
+        self.cache.mkdir()
+        cases = [(self.base / "existing", (), "new directory"), (self.base / "file", (), "new directory"),
+                 (self.base / "missing" / "raw", (), "existing parent"),
+                 (self.target / "raw", (), "scanned directory"),
+                 (self.base / "out" / "raw", ("--output-dir", self.base / "out"), "--output-dir"),
+                 (self.base / "new", ("--output-dir", self.base / "new" / "nested"), "--output-dir"),
+                 (self.cache / "raw", (), "engine cache"), (self.raw, ("--engines", "none"), "at least one engine")]
         if POSIX:
             (self.base / "dangling").symlink_to(self.base / "nowhere")
-            cases.append((self.base / "dangling", ()))
-        self.cache.mkdir()
-        for path, extra in cases:
-            with self.subTest(path=path, extra=extra), self.assertRaises(ValueError):
+            cases.append((self.base / "dangling", (), "new directory"))
+        for path, extra, message in cases:
+            with self.subTest(path=path, extra=extra), self.assertRaisesRegex(ValueError, message):
                 self.parse(self.target, "--keep-raw", path, "--cache-dir", self.cache, *extra)
         with mock.patch.dict(os.environ, {"CRAB_CACHE_DIR": str(self.base / "envcache")}), \
-                self.assertRaises(ValueError):
+                self.assertRaisesRegex(ValueError, "engine cache"):
             self.parse(self.target, "--keep-raw", self.base / "envcache" / "raw")
-        self.assertFalse(any(p.name == "raw" for p in self.base.rglob("*")))
+        self.assertFalse(any(p.name in ("raw", "new") for p in self.base.rglob("*")))
+
+    @unittest.skipUnless(POSIX, "uses a symlink alias")
+    def test_overlap_compares_file_identity(self):
+        # A spelling that names compare as different (as letter case does on a case-insensitive
+        # volume) is still refused when an ancestor is the same directory.
+        (self.base / "alias").symlink_to(self.target)
+        with mock.patch.object(rawreports, "_key", side_effect=lambda path: Path(os.path.abspath(path))), \
+                self.assertRaisesRegex(ValueError, "scanned directory"):
+            rawreports.validate(self.base / "alias" / "raw", self.target)
+        self.assertEqual(rawreports.validate(self.raw, self.target), self.raw)
+
+    def test_unsearchable_parent_is_a_usage_error(self):
+        with mock.patch.object(os.path, "isdir", return_value=False), \
+                self.assertRaisesRegex(ValueError, "existing parent"):
+            rawreports.validate(self.raw, self.target)
 
     def test_command_surface(self):
         for command in ("scan", "ci"):
@@ -110,14 +128,15 @@ class ValidationTests(Folder):
                                         capture_output=True, text=True, cwd=ROOT)
                 self.assertEqual(result.returncode, 2)
                 self.assertIn("unrecognized arguments: --keep-raw", result.stderr)
-        # ci's default artifact folder is uploaded: the raw folder may not live inside it.
-        result = subprocess.run([sys.executable, "-m", "crab_risk_scan", "ci", str(self.target), "--engines", "none",
+        # ci's artifact folder is uploaded: the raw folder may not live inside it.
+        (self.base / "crab-results").mkdir()
+        result = subprocess.run([sys.executable, "-m", "crab_risk_scan", "ci", str(self.target), "--engines", "bandit",
                                  "--output-dir", str(self.base / "crab-results"),
                                  "--keep-raw", str(self.base / "crab-results" / "raw")],
                                 capture_output=True, text=True, cwd=ROOT)
         self.assertEqual(result.returncode, 2)
-        self.assertIn("--keep-raw", result.stderr)
-        self.assertFalse((self.base / "crab-results").exists())
+        self.assertIn("--keep-raw must not overlap --output-dir", result.stderr)
+        self.assertEqual(list((self.base / "crab-results").iterdir()), [])
 
 
 @unittest.skipUnless(POSIX, "fake engines are POSIX scripts")
@@ -220,6 +239,36 @@ class KeepTests(Folder):
             pipeline.execute(self.options())
         self.assertTrue((self.raw / "01-bandit.json").is_file())
 
+    def test_engines_that_finished_are_kept_when_a_later_engine_is_interrupted(self):
+        shellcheck = fake_engine(self.base / "bin" / "shellcheck", "print('[]')\n", version="version: 0.11.0")
+        (self.target / "a.sh").write_text("echo $1\n")
+        real = engines.run_engine
+
+        def interrupted(engine, ctx, timeout):
+            if engine.name == "shellcheck":
+                raise KeyboardInterrupt
+            return real(engine, ctx, timeout)
+
+        options = self.options(engines="bandit,shellcheck")
+        options.engine_paths["shellcheck"] = shellcheck
+        with mock.patch.object(engines, "run_engine", interrupted), \
+                self.assertRaises(KeyboardInterrupt) as raised:
+            pipeline.execute(options)
+        self.assertIsNone(raised.exception.raw_error)
+        self.assertEqual(sorted(p.name for p in self.raw.iterdir()), ["01-bandit.json", "run-manifest.json"])
+        self.assertEqual([e["producer"] for e in json.loads((self.raw / "run-manifest.json").read_text())["reports"]],
+                         ["bandit"])
+
+    def test_a_failing_copy_never_replaces_the_scan_result(self):
+        with mock.patch.object(rawreports, "keep", side_effect=OSError(28, "no space")):
+            result = pipeline.execute(self.options())
+        self.assertEqual((result.raw_error, result.exit_code), ("write_failed", 1))
+        with mock.patch.object(rawreports, "keep", side_effect=OSError(28, "no space")), \
+                mock.patch.object(pipeline, "collect", side_effect=ValueError("boom")), \
+                self.assertRaisesRegex(ValueError, "boom") as raised:
+            pipeline.execute(self.options(keep_raw=self.base / "raw2"))
+        self.assertEqual(raised.exception.raw_error, "write_failed")
+
     def test_shellcheck_batches_are_kept_when_merging_fails(self):
         (self.target / "a.sh").write_text("echo $1\n")
         shellcheck = fake_engine(self.base / "bin" / "shellcheck", "print('not json')\n", version="version: 0.11.0")
@@ -262,6 +311,28 @@ class LimitTests(Folder):
         # A complete input without its file cannot be replayed, so the manifest leaves it out.
         self.assertEqual([r["file"] for r in json.loads((self.raw / "run-manifest.json").read_text())["reports"]],
                          ["01-bandit.json", "03-bandit.json"])
+
+    def test_write_errors_become_a_token(self):
+        real_open, real_close, created = os.open, os.close, set()
+
+        def tracking_open(path, flags, *args):
+            fd = real_open(path, flags, *args)
+            if flags & os.O_CREAT and Path(path).name != rawreports.MANIFEST:
+                created.add(fd)
+            return fd
+
+        def deferred_error(fd):
+            real_close(fd)
+            if fd in created:
+                created.discard(fd)
+                raise OSError(122, "Disk quota exceeded")
+
+        with mock.patch.object(rawreports.os, "open", tracking_open), \
+                mock.patch.object(rawreports.os, "close", deferred_error):
+            self.assertEqual(rawreports.keep(self.raw, self.inputs(3, 4), "rev"), "write_failed")
+        # Partial copies are removed; the manifest cannot list a complete input without its file.
+        self.assertEqual([p.name for p in self.raw.iterdir()], ["run-manifest.json"])
+        self.assertEqual(json.loads((self.raw / "run-manifest.json").read_text())["reports"], [])
 
     def test_existing_folder_is_never_reused(self):
         self.raw.mkdir()
@@ -321,6 +392,25 @@ class CommandTests(Folder):
         with mock.patch.object(rawreports, "keep", planted):
             result = pipeline.execute(self.options(keep_raw=race))
         self.assertEqual(result.raw_error, "exists")
+
+
+
+class FailedCiRunTests(Folder):
+    def test_scan_error_record_carries_the_raw_error(self):
+        from crab_risk_scan import runner
+        from crab_risk_scan.__main__ import build_parser
+
+        out = self.base / "out"
+        error = OSError(5, "boom")
+        error.raw_error = "symlink"
+        args = build_parser().parse_args(["ci", str(self.target), "--output-dir", str(out), "--engines", "bandit",
+                                          "--cache-dir", str(self.cache), "--keep-raw", str(self.raw)])
+        stderr = io.StringIO()
+        with mock.patch.object(pipeline, "execute", side_effect=error), mock.patch("sys.stderr", stderr):
+            self.assertEqual(runner.run_ci(args), 2)
+        run = json.loads((out / "crab-run.json").read_text())
+        self.assertEqual((run["scan_error"], run["raw_error"]), ("OSError", "symlink"))
+        self.assertIn("error: keeping raw reports failed: symlink", stderr.getvalue())
 
 
 if __name__ == "__main__":

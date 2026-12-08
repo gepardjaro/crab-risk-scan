@@ -39,7 +39,7 @@ Install CRAB in a trusted environment and run the installed command from outside
 | `sbom.cdx.json` | CycloneDX SBOM, with `--sbom` |
 | `crab-run.json` | Run record: platform, run URL, start and finish times, outputs, scan and final exit status, policy summary, severity counts and upload result |
 
-`crab-run.json` never contains the token. A scan that produced no report still writes `crab-run.json` with `scan_error`. `raw_error` is `null`, or the reason `--keep-raw` could not keep the raw reports (exit 2).
+`crab-run.json` never contains the token. A scan that produced no report still writes `crab-run.json` with `scan_error`. `raw_error` is `null`, or the reason `--keep-raw` could not keep the raw reports (exit 2); a `scan_error` record carries it too.
 
 ## Platform detection
 

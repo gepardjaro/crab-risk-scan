@@ -746,7 +746,10 @@ def run_ci(args):
     except (OSError, ValueError) as exc:
         reason = str(exc) if type(exc) is ValueError else type(exc).__name__
         print(f"error: scan failed: {plain(reason)}", file=sys.stderr)
-        _write_failed_run(args.output_dir, platform, started_at, reason)
+        raw_error = getattr(exc, "raw_error", None)
+        if raw_error:
+            print(f"error: keeping raw reports failed: {plain(raw_error)}", file=sys.stderr)
+        _write_failed_run(args.output_dir, platform, started_at, reason, raw_error=raw_error)
         return 2
     token = (args.token or os.environ.get("CRAB_TOKEN") or "").strip() or None
     return finish(result, directory=args.directory, output_dir=args.output_dir, platform=platform,
@@ -756,14 +759,14 @@ def run_ci(args):
                   started_at=started_at, network_policy=options.network_policy)
 
 
-def _write_failed_run(output_dir, platform, started_at, reason):
+def _write_failed_run(output_dir, platform, started_at, reason, raw_error=None):
     """Record a scan that produced no report, so CI troubleshooting finds the reason."""
     from .reports import atomic_write
 
     run = {"version": 1, "tool": {"name": "crab-risk-scan", "version": __version__},
            "platform": {key: value for key, value in asdict(platform).items() if key != "workspace"},
            "started_at": started_at, "finished_at": _now(), "outputs": [], "scan_error": reason,
-           "exit_code": 2, "upload": None}
+           "exit_code": 2, "upload": None, "raw_error": raw_error}
     try:
         Path(output_dir).mkdir(parents=True, exist_ok=True)
         atomic_write(Path(output_dir) / RUN_FILE, (json.dumps(run, indent=2) + "\n").encode("utf-8"))

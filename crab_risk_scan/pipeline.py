@@ -526,24 +526,34 @@ def execute(options):
                  compose=options.compose, images=images, discover_images=options.discover_images)
     sboms = {}
     inventory = options.inventory
-    report = raw_error = None
+    raw_error = None
     with tempfile.TemporaryDirectory(prefix="crab-run-") as work:
         work = Path(work)
         inputs = []
         try:
             report = _run(options, root, work, local, images, inputs, inventory, sboms)
-        finally:
+        except BaseException as exc:
             if options.keep_raw:
-                # Also on failure: a scan that raised is the one worth debugging.
-                raw_error = rawreports.keep(options.keep_raw, inputs,
-                                            report["revision"] if report else options.revision)
+                # A scan that raised is the one worth debugging; the caller reads the token from the exception.
+                exc.raw_error = _keep(options, inputs, options.revision)
+            raise
+        if options.keep_raw:
+            raw_error = _keep(options, inputs, report["revision"])
     return ScanResult(report=report, sboms=sboms, exit_code=exit_status(report), raw_error=raw_error)
+
+
+def _keep(options, inputs, revision):
+    """rawreports.keep, which must never replace the scan's result or exception."""
+    try:
+        return rawreports.keep(options.keep_raw, inputs, revision)
+    except OSError:
+        return "write_failed"
 
 
 def _run(options, root, work, local, images, inputs, inventory, sboms):
     """Engines, archives, SBOM and collect() inside the private work folder. Appends to `inputs` and `sboms`."""
     if not local["errors"] or local["errors"][0]["reason"] != "expected_directory":
-        inputs.extend(engines.run_engines(options, work, omit_image=bool(options.image_archive and not options.image)))
+        engines.run_engines(options, work, omit_image=bool(options.image_archive and not options.image), into=inputs)
         archive = _archives(options, work, local, images, inputs)
         if options.sbom_formats and (not options.image_sbom or archive is not None):
             try:

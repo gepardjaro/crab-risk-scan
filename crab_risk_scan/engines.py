@@ -750,8 +750,11 @@ def _prepare(engine, options, target, files, cache_dir, module_manifest=None):
     return meta, executable
 
 
-def run_engines(options, work_root, *, archive=None, omit_image=False):
-    """Run the selected engines for a scan. Returns collect() inputs with origin "engine"."""
+def run_engines(options, work_root, *, archive=None, omit_image=False, into=None):
+    """Run the selected engines for a scan. Returns collect() inputs with origin "engine".
+
+    With `into`, each input is appended to that list as its engine finishes, so a caller that is
+    interrupted still holds the engines that completed (--keep-raw copies them)."""
     names = selected(options.engines)
     if omit_image:
         names = [name for name in names if name != "trivy-image"]
@@ -761,7 +764,7 @@ def run_engines(options, work_root, *, archive=None, omit_image=False):
     files = inventory(target)
     cache_dir = Path(options.cache_dir or default_cache_dir()).resolve()
     unsafe = _inside(work_root, target)
-    results = []
+    results = [] if into is None else into
     for name in names:
         engine = REGISTRY[name]
         truncated = files.truncated and name != "trivy-image"
