@@ -1,8 +1,14 @@
 """Read paths only from a manifest-scoped, caller-supplied CycloneDX component graph."""
+import copy
+import hashlib
+import json
+import re
+import stat
 from collections import defaultdict
+from pathlib import Path
 from urllib.parse import unquote_to_bytes
 
-from ..evidence import array, mapping, package_url, purl_key, text
+from ..evidence import array, mapping, package_url, purl_key, reject_constant, text
 
 MAX_NODES = 8192
 MAX_EDGES = 32768
@@ -10,6 +16,9 @@ MAX_DEPTH = 32
 MAX_PATHS = 8
 MAX_STEPS = 65536
 MAX_OUTPUT_NODES = 8192
+MAX_GRAPH_BYTES = 16 * 1024 * 1024
+# Path evidence written into one scan report, counted once per finding that carries it.
+MAX_REPORT_PATH_BYTES = 8 * 1024 * 1024
 
 
 def _key(purl, version):
@@ -52,6 +61,14 @@ def package_scope(package):
             package["purl"] is not None, package["purl"] or "")
 
 
+def _node(value, limit=256):
+    """A string copied into path nodes. Lone surrogates cannot be encoded as UTF-8 by report consumers."""
+    text(value, limit)
+    if re.search(r"[\ud800-\udfff]", value):
+        raise ValueError("invalid text")
+    return value
+
+
 def evidence(status, paths=()):
     return {"status": status, "paths": list(paths)}
 
@@ -61,7 +78,7 @@ class DependencyGraph:
         if doc["bomFormat"] != "CycloneDX" or not isinstance(doc["specVersion"], str):
             raise ValueError("expected CycloneDX")
         root = mapping(mapping(doc.get("metadata", {})).get("component", {}))
-        self.root = text(root["bom-ref"]) if "bom-ref" in root else None
+        self.root = _node(root["bom-ref"]) if "bom-ref" in root else None
         self.components = {}
         self.matches = defaultdict(list)
         pending = list(array(doc.get("components", [])))
@@ -74,12 +91,12 @@ class DependencyGraph:
                 raise ValueError("component limit")
             ref, version = item.get("bom-ref"), item.get("version")
             if version is not None:
-                text(version)
+                _node(version)
             if ref is not None:
-                text(ref)
+                _node(ref)
                 if ref in self.components or ref == self.root:
                     raise ValueError("duplicate component reference")
-                self.components[ref] = {"ref": ref, "name": text(item["name"], 1024), "version": version}
+                self.components[ref] = {"ref": ref, "name": _node(item["name"], 1024), "version": version}
             purl = item.get("purl")
             key = _key(text(purl, 1100), version) if purl is not None else None
             if key:
@@ -87,8 +104,8 @@ class DependencyGraph:
             pending.extend(array(item.get("components", [])))
         if self.root is not None:
             version = root.get("version")
-            self.components[self.root] = {"ref": self.root, "name": text(root["name"], 1024),
-                                          "version": text(version) if version is not None else None}
+            self.components[self.root] = {"ref": self.root, "name": _node(root["name"], 1024),
+                                          "version": _node(version) if version is not None else None}
 
         edges, parents = {}, defaultdict(list)
         total = 0
@@ -112,6 +129,10 @@ class DependencyGraph:
                 reachable.add(ref)
                 pending.extend(edges.get(ref, ()))
         self.parents = {r: sorted(p for p in parents[r] if p in reachable) for r in reachable}
+        self.reset()
+
+    def reset(self):
+        """Restore the traversal budgets, which every paths() call on this graph shares."""
         self.remaining = MAX_STEPS
         self.output_nodes = MAX_OUTPUT_NODES
 
@@ -160,3 +181,73 @@ class DependencyGraph:
 
         walk()
         return evidence("truncated" if truncated else "available", paths)
+
+
+def load_graph(path):
+    """A DependencyGraph from a local regular CycloneDX JSON file, and the SHA-256 of its bytes."""
+    path = Path(path)
+    if not stat.S_ISREG(path.lstat().st_mode):
+        raise ValueError("expected regular file")
+    with path.open("rb") as stream:
+        raw = stream.read(MAX_GRAPH_BYTES + 1)
+    if len(raw) > MAX_GRAPH_BYTES:
+        raise ValueError("file size limit")
+    digest = hashlib.sha256(raw).hexdigest()
+    return DependencyGraph(json.loads(raw, parse_constant=reject_constant)), digest
+
+
+def eligible(hit):
+    """A manifest-scoped dependency advisory: the findings that dependency paths describe."""
+    return (hit.get("category") == "sca" and hit.get("kind") == "vulnerability" and bool(hit.get("manifest"))
+            and bool(hit.get("package")) and not hit.get("image_digest") and hit.get("risk_type") != "license")
+
+
+def representative(hits):
+    """The package record that stands for every finding of one (manifest, package scope)."""
+    return min((h["package"] for h in hits), key=lambda p: (p["ecosystem"], p["name"], p["version"], p["purl"] or ""))
+
+
+def scoped(findings):
+    """Eligible findings keyed by (manifest, package_scope)."""
+    scopes = defaultdict(list)
+    for hit in findings:
+        if eligible(hit):
+            scopes[(hit["manifest"], package_scope(hit["package"]))].append(hit)
+    return scopes
+
+
+def _size(value):
+    return len(json.dumps(value, separators=(",", ":")).encode("utf-8"))
+
+
+def attach_paths(findings, graphs):
+    """Set dependency_paths on every eligible finding in place; `graphs` maps manifest -> (graph, sha256).
+
+    Scopes are visited in the remediation worklist's order and each graph's budgets restart per call, so a
+    finding receives the same evidence as `remediation --inventory` for the written report, unless the
+    report-wide budget replaced it with an empty truncated list. Only evidence that carries paths spends that
+    budget; fixed-size statuses without paths are always kept, so missing evidence stays explicit.
+    """
+    scopes = scoped(findings)
+    counts = defaultdict(int)
+    budget = MAX_REPORT_PATH_BYTES
+    current = None
+    for manifest, scope in sorted(scopes):
+        hits = scopes[(manifest, scope)]
+        graph = graphs.get(manifest)
+        if graph is not None and manifest != current:
+            graph[0].reset()
+        current = manifest
+        found = graph[0].paths(representative(hits)) if graph is not None else evidence("not_supplied")
+        if found["paths"]:
+            cost = _size(found) * len(hits)
+            if cost <= budget:
+                budget -= cost
+            else:
+                found = evidence("truncated")
+        if graph is not None:
+            counts[manifest] += len(hits)
+        for hit in hits:
+            hit["dependency_paths"] = copy.deepcopy(found)
+    return [{"manifest": manifest, "sha256": graphs[manifest][1], "findings": counts[manifest]}
+            for manifest in sorted(graphs)]

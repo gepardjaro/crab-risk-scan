@@ -51,7 +51,7 @@ Built-in checks read regular UTF-8 files of up to 1 MiB and skip symlinks and co
 | Entity | Identity and purpose |
 |---|---|
 | Import | Ordinal, producer, origin (engine, report or manifest), version, rule pack and status. Skipped and failed entries carry a reason. |
-| Observation | Producer, rule or advisory, category, kind, normalized and original severity, location and a line-independent fingerprint. Optional evidence includes CWE, CVSS, fixed version, risk type, EPSS, KEV, package, image digest and help URI. |
+| Observation | Producer, rule or advisory, category, kind, normalized and original severity, location and a line-independent fingerprint. Optional evidence includes CWE, CVSS, fixed version, risk type, EPSS, KEV, package, image digest, help URI and manifest-scoped dependency paths from a supplied CycloneDX graph. |
 | Group | Observation fingerprints, revision, mapping version and highest severity |
 | Component | A CycloneDX component with licenses, direct-dependency status and linked observations |
 

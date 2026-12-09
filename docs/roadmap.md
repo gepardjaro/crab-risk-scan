@@ -46,6 +46,10 @@ Opt-in `--image-lifecycle` adds `image_archives[].os_lifecycle` and policy v1 `g
 
 Opt-in `--image-secrets` extends `image_archives[].secrets` with complete/partial, adds `secret_coverage` and finding `image_secret`, and adds policy v1 `gates.image_secrets` and its violation identifier. Upgrade receiving servers, external report validators and policy validators before enabling the feature. Older reports remain readable but provide no image-secret evidence. Roll back producers before consumers.
 
+### Dependency path report compatibility (#42)
+
+Opt-in `--dependency-graph MANIFEST BOM.json` on `scan` and `ci` adds the optional schema-3 fields finding `dependency_paths` and top-level `dependency_graphs` ([dependency paths in scan reports](reporting.md#dependency-paths-in-scan-reports)). Without the flag, reports are unchanged. Older strict validators reject the additions, and older receiving CRAB servers return HTTP 422. **Upgrade receiving servers, external report validators and CRAB installations that run `remediation` on saved reports before passing the flag** (the report schema ships with CRAB, so upgrading the `remediation` extra alone is not enough) in scanners, workers or CI. Roll back producers before consumers. Fingerprints, groups, exceptions, comparison and policy are unchanged, and no report error reasons are added; an unreadable graph stops the scan with exit 2 instead. Older reports remain readable and simply have no paths; `remediation --inventory` still derives paths for them. Paths come only from explicitly paired graphs: a linked `--inventory` or `--sbom` never adds them, because doing so would change the default output of existing `--inventory` users for older receivers and cannot tell which manifest the BOM describes. Deriving paths without `--dependency-graph` (from a linked inventory, lockfiles or Syft output) is follow-up work.
+
 ## Decisions
 
 | Topic | Choice | Reason |

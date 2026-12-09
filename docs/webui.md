@@ -12,7 +12,7 @@ The WebUI is a single-page application for the CRAB server. It lives in `web/` (
 | `/projects/:key` | Project overview | Severity cards, category bars, policy status, trend, top rules and packages, and recent scans, all from the posture scan. Scans are marked "coverage incomplete" in the same way. When the latest scan did not replace the posture scan, a notice names both scans and why, for example the producers the latest scan did not evaluate. Maintainers can use the latest scan for figures from that notice. |
 | `/projects/:key/scans` | Scan history | Scans from newest to oldest, with the same coverage marker. Select two scans on the same history page; cross-page selection can compare a scan with itself ([#113](https://github.com/jarhu/crab-risk-scan/issues/113)). |
 | `/scans/:id` | Scan detail | Metadata, policy result and violations, a coverage marker and notice when coverage is incomplete without errors, expired and stale exceptions, coverage table from `imports` plus built-in scopes from `container_coverage` and `parser_coverage` that had something to evaluate, errors, embedded comparison, and report downloads. |
-| `/scans/:id/findings` | Findings | Filters for severity, category, status, producer, kind, new and free text. When the scan has ownership data, filters for service, owner (with "Unowned" for findings without owners) and ownership state (one service, shared, no service, no path) and a Service column are added. Filters are kept in the URL. Opening a finding shows a detail drawer with the finding's service and owners, its history, and a triage form. |
+| `/scans/:id/findings` | Findings | Filters for severity, category, status, producer, kind, new and free text. When the scan has ownership data, filters for service, owner (with "Unowned" for findings without owners) and ownership state (one service, shared, no service, no path) and a Service column are added. Filters are kept in the URL. Opening a finding shows a detail drawer with the finding's service and owners, its dependency paths when the scan recorded them, its history, and a triage form. |
 | `/scans/:id/compare?base=:id` | Compare | Lists new, fixed and unverified findings and counts unchanged ones. Marks a base or head scan with incomplete coverage. |
 | `/projects/:key/exceptions` | Exceptions | Lists, edits and deletes exceptions, and downloads the exceptions v2 export for CI. |
 | `/projects/:key/jobs` | Jobs | A run form for a server path or git source, with engines, SBOM and fail-on options, and the project's job list. The list refreshes every 3 seconds while a job is queued or running. |
@@ -36,6 +36,8 @@ The finding drawer has a History section loaded from `GET /api/v1/projects/{key}
 A finding with a tracking identity is never resolved automatically, and the block says so. When the server has no history for the fingerprint, the section shows "No history yet". The review decision stays in the Current exception section.
 
 When the API returns `exception_eligible: false` for a credential finding without a credential identity, the drawer shows an "Exceptions do not apply" notice instead of the triage form. The notice explains that exceptions cannot suppress the finding and comparisons cannot match it, and links to the project's Exceptions page, where stored exceptions are listed.
+
+A dependency advisory from a scan run with `--dependency-graph` has a "Dependency paths" section: a sentence for the path status and each recorded path from the manifest's root component to the package as `name@version` steps; hovering a step shows its CycloneDX reference. An unknown status is shown as received. Paths describe installed components only, not call paths or a verified parent upgrade ([dependency paths in scan reports](reporting.md#dependency-paths-in-scan-reports)). Findings from older reports have no such section.
 
 A previous **keyed** credential can appear resolved when the next scanner lacks the same key, even though the credential is still present. Check the [triage limitations](server.md#triage-and-reports) before closing it.
 
@@ -77,7 +79,7 @@ On first start, set `CRAB_ADMIN_USERNAME` and `CRAB_ADMIN_PASSWORD` to create th
 |---|---|
 | `npm run dev` | Vite dev server with hot reload and the `/api` proxy. |
 | `npm run typecheck` | `tsc --noEmit` in strict mode. |
-| `npm test` | Vitest with jsdom and Testing Library. Covers API client auth and errors, findings filter state including the ownership filters, the finding detail ownership rows, history and exception eligibility notice, the triage payload, the severity summary, link and text safety, and role-gated controls. |
+| `npm test` | Vitest with jsdom and Testing Library. Covers API client auth and errors, findings filter state including the ownership filters, the finding detail ownership rows, dependency paths, history and exception eligibility notice, the triage payload, the severity summary, link and text safety, and role-gated controls. |
 | `npm run build` | Type check, then a production build into `crab_risk_scan/server/static/`. |
 
 ## Build output and packaging

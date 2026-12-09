@@ -149,8 +149,11 @@ def _checkov_coverage(entry, meta, batch=None, reason=None):
 
 def collect(local, *, root, inputs=(), run_manifest=None, revision=None, branch=None, repository=None,
             inventory=None, policy=None, exceptions=None, fail_on=None, new_since=None,
-            epss=None, kev=None, today=None, ownership=None):
-    """Build a complete schema-3 report from built-in hits, producer reports and policy inputs."""
+            epss=None, kev=None, today=None, ownership=None, dependency_graphs=None):
+    """Build a complete schema-3 report from built-in hits, producer reports and policy inputs.
+
+    `dependency_graphs` maps a manifest to a loaded (DependencyGraph, sha256) pair. Paths are attached after
+    policy evaluation, so they never influence identity, groups, suppression or gates."""
     root = Path(root)
     errors = [dict(e) for e in local["errors"]]
     revision, branch, repository = snapshot(revision, branch, repository, errors)
@@ -283,8 +286,12 @@ def collect(local, *, root, inputs=(), run_manifest=None, revision=None, branch=
             if local.get("sbom_digest"):
                 report["image_archives"][0]["sbom"] = "failed"
             errors.append({"reason": "invalid_inventory"})
-    return evaluate(report, policy=policy, exceptions=exceptions, fail_on=fail_on, new_since=new_since,
-                    epss=epss, kev=kev, today=today, ownership=ownership)
+    report = evaluate(report, policy=policy, exceptions=exceptions, fail_on=fail_on, new_since=new_since,
+                      epss=epss, kev=kev, today=today, ownership=ownership)
+    if dependency_graphs:
+        from .reports.remediation_graph import attach_paths
+        report["dependency_graphs"] = attach_paths(report["findings"], dependency_graphs)
+    return report
 
 
 def identifier(value):

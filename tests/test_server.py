@@ -607,6 +607,22 @@ class FindingTests(ServerCase):
         result = self.ok("GET", f"/scans/{base_id}/compare?base={head}")
         self.assertEqual(sorted((f["fingerprint"], f["exception_eligible"]) for f in result["unverified"]), expected)
 
+    def test_dependency_paths_pass_through_unchanged(self):
+        self.assertFalse(any("dependency_paths" in f for f in self.findings("?page_size=100")["items"]))
+        report = fixture()
+        widget = next(f for f in report["findings"] if f["rule"] == "CVE-2099-0001")
+        paths = {"status": "truncated", "paths": [[{"ref": "app", "name": "app", "version": None},
+                                                    {"ref": "w", "name": "widget", "version": "1.0.0"}]]}
+        widget["dependency_paths"] = paths
+        report["dependency_graphs"] = [{"manifest": widget["manifest"], "sha256": "a" * 64, "findings": 1}]
+        scan = self.upload(report=report)["id"]
+        item, = self.ok("GET", f"/scans/{scan}/findings?q=WIDGET")["items"]
+        self.assertEqual(item["dependency_paths"], paths)
+        others = self.ok("GET", f"/scans/{scan}/findings?page_size=100")["items"]
+        self.assertEqual(sum("dependency_paths" in f for f in others), 1)
+        report["findings"][0]["dependency_paths"] = {"status": "available", "paths": []}
+        self.upload(report=report, status=422)
+
     def test_exceptions_round_trip_and_export(self):
         secret = fingerprint("aws-access-token")
         body = {"status": "accepted", "reason": "Rotated", "expires": "2999-01-01", "ticket": "SEC-1"}
