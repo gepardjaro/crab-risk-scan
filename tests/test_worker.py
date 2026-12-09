@@ -548,6 +548,97 @@ class WorkerUnitTests(unittest.TestCase):
         args.token, args.server = "crab_x", "ftp://example.com"
         self.assertEqual(worker_module.run(args), 2)
 
+    @staticmethod
+    def server_args(server, **extra):
+        values = dict(server=server, token="crab_synthetic_TOKEN", allow_insecure_server=False, name=None, once=True,
+                      poll_interval=1, allow_git=False, scan_root=[], git_host=[], timeout=10, network_policy=[], engine_manifest=None)
+        values.update(extra)
+        return argparse.Namespace(**values)
+
+    def run_quietly(self, args):
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr), contextlib.redirect_stdout(io.StringIO()):
+            code = worker_module.run(args)
+        return code, stderr.getvalue()
+
+    def test_cli_refuses_plaintext_remote_server(self):
+        # Regression (#107): the instance-wide worker token went out over plain http to any host.
+        for server in ("http://crab.example.com", "HTTP://Crab.Example.com:8080/", "http://10.0.0.5:8080",
+                       "http://127.0.0.2", "http://localhost.", "http://api:8080", "http://x.localhost:9",
+                       "http://crab.example.com.localhost:9"):
+            with self.subTest(server=server), \
+                    mock.patch.object(Client, "request", side_effect=AssertionError("request sent")) as request:
+                code, stderr = self.run_quietly(self.server_args(server))
+                self.assertEqual(code, 2)
+                self.assertIn("must use https", stderr)
+                self.assertIn("--allow-insecure-server", stderr)
+                self.assertNotIn("crab_synthetic_TOKEN", stderr)
+                self.assertNotIn(server.split("//", 1)[1].rstrip("/").lower(), stderr.lower())
+                request.assert_not_called()
+
+    def test_cli_refuses_credentials_in_server_url(self):
+        for server in ("https://synthuser:synthpass@crab.example.com", "https://synthuser@crab.example.com",
+                       "https://:synthpass@crab.example.com", "http://synthuser:synthpass@127.0.0.1:9"):
+            with self.subTest(server=server), \
+                    mock.patch.object(Client, "request", side_effect=AssertionError("request sent")) as request:
+                code, stderr = self.run_quietly(self.server_args(server, allow_insecure_server=True))
+                self.assertEqual(code, 2)
+                self.assertIn("without credentials", stderr)
+                for secret in ("synthuser", "synthpass", "crab_synthetic_TOKEN"):
+                    self.assertNotIn(secret, stderr)
+                request.assert_not_called()
+
+    def test_cli_accepts_loopback_and_explicit_override(self):
+        # (server, --allow-insecure-server, plain http to a remote host)
+        cases = [("http://127.0.0.1:9", False, False), ("http://localhost:9", False, False),
+                 ("http://[::1]:9", False, False), ("https://crab.example.com", False, False),
+                 ("http://crab.example.com", True, True), ("http://x.localhost:9", True, True),
+                 ("https://crab.example.com", True, False), ("http://127.0.0.1:9", True, False)]
+        # Keep only what the process needs, so the host's network policy, scan roots, git hosts and engine
+        # manifest (CRAB_ENGINE_MANIFEST) stay out: only the https rule is under test.
+        environ = {key: value for key, value in os.environ.items()
+                   if key in ("PATH", "SYSTEMROOT", "TEMP", "TMP", "TMPDIR", "HOME", "USERPROFILE")}
+        # run() installs a SIGTERM handler in the main thread; restore the test process's handler afterwards.
+        self.addCleanup(signal.signal, signal.SIGTERM, signal.getsignal(signal.SIGTERM))
+        load = worker_module.netpolicy.load
+        for server, override, plaintext in cases:
+            with self.subTest(server=server, override=override), mock.patch.dict(os.environ, environ, clear=True), \
+                    mock.patch.object(worker_module.netpolicy, "load",
+                                      side_effect=lambda paths: load(paths, environ={}, system_path=None)), \
+                    mock.patch.object(Client, "request", side_effect=OSError("synthetic")) as request:
+                code, stderr = self.run_quietly(self.server_args(server, allow_insecure_server=override))
+                # Exit 1: validation passed and the claim was attempted (and failed offline).
+                self.assertEqual(code, 1)
+                request.assert_called()
+                # The warning appears only when the override actually sends the token in clear text.
+                self.assertEqual("unencrypted" in stderr, override and plaintext)
+                self.assertNotIn("crab_synthetic_TOKEN", stderr)
+
+    def test_token_help_mentions_process_listings(self):
+        parser = argparse.ArgumentParser()
+        worker_module.add_arguments(parser)
+        helps = {option: action.help for action in parser._actions for option in action.option_strings}
+        self.assertIn("process listings", helps["--token"])
+        self.assertIn("CRAB_WORKER_TOKEN", helps["--token"])
+        self.assertIn("trusted private network", helps["--allow-insecure-server"])
+        self.assertFalse(parser.parse_args(["--server", "https://x"]).allow_insecure_server)
+
+    def test_worker_command_refuses_plaintext_remote_server(self):
+        # Run this checkout's CLI through the real `worker` subcommand from outside the checkout. An installed
+        # `crab-risk-scan` on PATH may come from another checkout or version, so it is not used here.
+        launcher = ("import runpy, sys; sys.path.insert(0, sys.argv.pop(1)); "
+                    "runpy.run_module('crab_risk_scan', run_name='__main__', alter_sys=True)")
+        with tempfile.TemporaryDirectory() as folder:
+            env = dict(os.environ, CRAB_WORKER_TOKEN="crab_synthetic", HTTPS_PROXY="http://127.0.0.1:9",
+                       HTTP_PROXY="http://127.0.0.1:9", NO_PROXY="")
+            result = subprocess.run([sys.executable, "-I", "-c", launcher, str(ROOT), "worker", "--server",
+                                     "http://crab.example.com", "--once"],
+                                    cwd=folder, env=env, capture_output=True, text=True, timeout=60)
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("must use https", result.stderr)
+        self.assertNotIn("crab_synthetic", result.stderr)
+        self.assertNotIn("polling", result.stdout + result.stderr)
+
 
 def free_port():
     with socket.socket() as sock:

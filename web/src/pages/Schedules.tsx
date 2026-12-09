@@ -19,6 +19,19 @@ function scheduleInput(values: ScheduleValues): ScheduleInput {
   return { cron: values.cron.trim().replace(/\s+/g, " "), enabled: values.enabled, ...jobInputFrom(values.job) };
 }
 
+const SCHEDULE_FIELDS = ["cron", "enabled", "source", "options"] as const;
+
+/** The fields of `after` that differ from `before`. Both sides must come from `scheduleInput`
+ * so key order and option defaults match. An unchanged source is left out of the PATCH body so
+ * the server keeps its original owner's scope. */
+export function changedScheduleFields(before: ScheduleInput, after: ScheduleInput): Partial<ScheduleInput> {
+  const changed: Partial<ScheduleInput> = {};
+  for (const key of SCHEDULE_FIELDS) {
+    if (JSON.stringify(before[key]) !== JSON.stringify(after[key])) Object.assign(changed, { [key]: after[key] });
+  }
+  return changed;
+}
+
 function ScheduleForm({ initial, submitLabel, onSubmit, onCancel }: { initial: ScheduleValues; submitLabel: string; onSubmit: (input: ScheduleInput) => Promise<unknown>; onCancel?: () => void }) {
   const [values, setValues] = useState<ScheduleValues>(initial);
   const { busy, error, run } = useAction();
@@ -58,6 +71,10 @@ function ScheduleForm({ initial, submitLabel, onSubmit, onCancel }: { initial: S
       </div>
     </form>
   );
+}
+
+function editValues(schedule: Schedule): ScheduleValues {
+  return { cron: schedule.cron, enabled: schedule.enabled, job: jobValuesFrom(schedule.source, schedule.options ?? {}) };
 }
 
 export default function Schedules() {
@@ -168,11 +185,12 @@ export default function Schedules() {
       {editing ? (
         <Drawer title="Edit schedule" onClose={() => setEditing(null)}>
           <ScheduleForm
-            initial={{ cron: editing.cron, enabled: editing.enabled, job: jobValuesFrom(editing.source, editing.options ?? {}) }}
+            initial={editValues(editing)}
             submitLabel="Save schedule"
             onCancel={() => setEditing(null)}
             onSubmit={async (input) => {
-              await api.updateSchedule(editing.id, input);
+              const changed = changedScheduleFields(scheduleInput(editValues(editing)), input);
+              if (Object.keys(changed).length > 0) await api.updateSchedule(editing.id, changed);
               setEditing(null);
               setNotice("Schedule saved.");
               reload();

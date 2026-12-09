@@ -117,6 +117,40 @@ class Folder(unittest.TestCase):
         return netpolicy.load([path], environ={}, system_path=None)
 
 
+class PlaintextRemoteTests(unittest.TestCase):
+    CASES = {
+        None: False, "": False,
+        "https://crab.example.com": False, "https://10.0.0.5:8443": False,
+        "http://127.0.0.1": False, "http://127.0.0.1:9/x": False, "http://localhost:8080": False,
+        "http://LOCALHOST": False, "http://[::1]:9": False, "http://ci.localhost": False, "http://a.b.localhost:1": False,
+        "http://crab.example.com": True, "HTTP://crab.example.com": True, "http://127.0.0.2": True,
+        "http://[::2]": True, "http://10.0.0.5:8080": True, "http://api:8080": True, "http://localhost.": True,
+        "http://localhostx": True, "http://notlocalhost": True, "http://0.0.0.0": True,
+    }
+
+    def test_plaintext_remote_matches_the_ci_rule(self):
+        for url, expected in self.CASES.items():
+            with self.subTest(url=url):
+                self.assertIs(netpolicy.plaintext_remote(url), expected)
+                self.assertIs(runner.base_is_insecure(url), expected)
+        for host in ("localhost", "127.0.0.1", "::1", "x.localhost"):
+            self.assertTrue(netpolicy.loopback_host(host))
+        for host in ("", "127.0.0.2", "localhost.", "example.com"):
+            self.assertFalse(netpolicy.loopback_host(host))
+
+    def test_worker_rule_does_not_trust_localhost_subdomains(self):
+        # A *.localhost name may be resolved through DNS: the worker treats it as remote.
+        for url, expected in self.CASES.items():
+            with self.subTest(url=url):
+                strict = expected or ".localhost" in (url or "").lower()
+                self.assertIs(netpolicy.plaintext_remote(url, localhost_names=False), strict)
+                self.assertIs(worker_module.plaintext_server(url), strict)
+        for host in ("localhost", "127.0.0.1", "::1"):
+            self.assertTrue(netpolicy.loopback_host(host, localhost_names=False))
+        for host in ("x.localhost", "evil.example.com.localhost", "127.0.0.2", "example.com"):
+            self.assertFalse(netpolicy.loopback_host(host, localhost_names=False))
+
+
 class OriginTests(unittest.TestCase):
     def test_origins_are_canonical_and_ambiguous_hosts_are_refused(self):
         canonical = {
@@ -598,6 +632,19 @@ class WorkerTests(Folder):
                 self.assertEqual(worker_module.run(args), 2)
             self.assertIn("offline", "".join(str(call.args[0]) for call in stderr.write.call_args_list))
         self.assertEqual(server.accepts, 0)
+
+    def test_insecure_server_override_does_not_bypass_a_policy(self):
+        policy = self.write(restricted(("https://crab.example.com", ("server",))))
+        args = argparse.Namespace(server="http://crab.example.com", token=TOKEN, allow_insecure_server=True,
+                                  name="unit", once=True, poll_interval=1, allow_git=False, scan_root=[], git_host=[],
+                                  timeout=10, network_policy=[policy], engine_manifest=None)
+        with mock.patch.object(worker_module.Client, "request", side_effect=AssertionError("request sent")), \
+                mock.patch("sys.stderr") as stderr:
+            self.assertEqual(worker_module.run(args), 2)
+        written = "".join(str(call.args[0]) for call in stderr.write.call_args_list)
+        self.assertIn("plain http", written)
+        self.assertNotIn(TOKEN, written)
+        self.assertNotIn("unencrypted over plain http", written)
 
     def test_worker_calls_git_sources_and_scans_follow_the_policy(self):
         routes = {"/api/v1/workers/claim": (204, b"", {}),
