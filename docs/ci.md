@@ -158,7 +158,7 @@ The server image uses `deployments/docker/requirements-server.txt` (server, DOCX
 
 ```sh
 python -m venv /tmp/uv-venv && /tmp/uv-venv/bin/pip install uv
-for spec in "scanner --extra docx --extra compose --extra templates --extra remediation" "server --extra server --extra docx --extra postgres"; do
+for spec in "scanner --extra docx --extra compose --extra templates --extra remediation --extra analysis" "server --extra server --extra docx --extra postgres"; do
   set -- $spec; name=$1; shift
   /tmp/uv-venv/bin/uv pip compile pyproject.toml deployments/docker/build-requirements.in "$@" \
     --universal --python-version 3.13 --generate-hashes \

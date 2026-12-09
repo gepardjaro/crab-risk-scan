@@ -1,0 +1,191 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/jarhu/crab-risk-scan/schemas/analysis-v1.schema.json",
+  "title": "CRAB Report Analysis, version 1",
+  "description": "Advisory model assessments of saved report findings. A finding absent from results is unreviewed. The report, its severities, exceptions and policy result are never changed.",
+  "type": "object", "additionalProperties": false,
+  "required": ["analysis_version", "tool", "prompt_version", "created_at", "subject", "provider", "payload_sha256",
+               "selection", "results"],
+  "properties": {
+    "analysis_version": {"const": 1},
+    "tool": {
+      "type": "object", "additionalProperties": false, "required": ["name", "version"],
+      "properties": {"name": {"const": "crab-risk-scan"}, "version": {"type": "string", "minLength": 1, "maxLength": 64}}
+    },
+    "prompt_version": {"const": "crab-analysis-1"},
+    "created_at": {"type": "string",
+                   "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(?:\\.\\d{1,6})?(?:Z|[+-]\\d{2}:\\d{2})(?!\\n)$"},
+    "subject": {"$ref": "#/$defs/subject"},
+    "provider": {"$ref": "#/$defs/provider"},
+    "payload_sha256": {"$ref": "report-v3.schema.json#/$defs/sha256"},
+    "selection": {"$ref": "#/$defs/selection"},
+    "results": {"type": "array", "items": {"$ref": "#/$defs/result"}}
+  },
+  "$defs": {
+    "subject": {
+      "type": "object", "additionalProperties": false,
+      "required": ["target", "report_revision", "checkout_revision", "asserted_revision", "revision_check",
+                   "unknown_revision_accepted", "report_sha256", "findings_sha256"],
+      "properties": {
+        "target": {"type": "string", "minLength": 1, "maxLength": 256},
+        "report_revision": {"$ref": "report-v3.schema.json#/$defs/nullableIdentifier"},
+        "checkout_revision": {"anyOf": [{"type": "string", "pattern": "^(?:[0-9a-f]{40}|[0-9a-f]{64})(?!\\n)$"},
+                                        {"type": "null"}]},
+        "asserted_revision": {"$ref": "report-v3.schema.json#/$defs/nullableIdentifier"},
+        "revision_check": {"enum": ["checkout_match", "asserted_match", "mismatch", "unknown"]},
+        "unknown_revision_accepted": {"type": "boolean"},
+        "report_sha256": {"$ref": "report-v3.schema.json#/$defs/sha256"},
+        "findings_sha256": {"$ref": "report-v3.schema.json#/$defs/sha256"}
+      },
+      "if": {"properties": {"unknown_revision_accepted": {"const": true}}},
+      "then": {"properties": {"revision_check": {"const": "unknown"}}}
+    },
+    "provider": {
+      "type": "object", "additionalProperties": false, "required": ["name", "kind", "origin", "model", "billing"],
+      "properties": {
+        "name": {"$ref": "report-v3.schema.json#/$defs/identifier"},
+        "kind": {"enum": ["remote", "local", "replay"]},
+        "origin": {"anyOf": [{"$ref": "report-v3.schema.json#/$defs/httpUri"}, {"type": "null"}]},
+        "model": {"$ref": "report-v3.schema.json#/$defs/identifier"},
+        "billing": {"enum": ["none", "metered", "subscription", "unknown"]}
+      }
+    },
+    "selection": {
+      "type": "object", "additionalProperties": false,
+      "required": ["total", "selected", "include_suppressed", "max_findings", "severities"],
+      "properties": {
+        "total": {"$ref": "report-v3.schema.json#/$defs/count"},
+        "selected": {"$ref": "report-v3.schema.json#/$defs/count"},
+        "include_suppressed": {"type": "boolean"},
+        "max_findings": {"type": "integer", "minimum": 1, "maximum": 1000},
+        "severities": {"anyOf": [{"type": "array", "minItems": 1, "uniqueItems": true,
+                                  "items": {"$ref": "report-v3.schema.json#/$defs/level"}}, {"type": "null"}]}
+      }
+    },
+    "findingRef": {
+      "description": "The original finding identity; matched against the report by fingerprint, producer, rule, path and lines.",
+      "type": "object", "additionalProperties": false, "required": ["fingerprint", "producer", "rule", "path", "line"],
+      "properties": {
+        "fingerprint": {"$ref": "report-v3.schema.json#/$defs/fingerprint"},
+        "producer": {"$ref": "report-v3.schema.json#/$defs/identifier"},
+        "rule": {"$ref": "report-v3.schema.json#/$defs/identifier"},
+        "path": {"type": ["string", "null"], "maxLength": 4096},
+        "line": {"anyOf": [{"$ref": "report-v3.schema.json#/$defs/position"}, {"type": "null"}]},
+        "end_line": {"$ref": "report-v3.schema.json#/$defs/position"}
+      }
+    },
+    "location": {
+      "type": "object",
+      "required": ["path", "start_line", "end_line", "integrity"],
+      "properties": {
+        "path": {"$ref": "report-v3.schema.json#/$defs/flowLocation/properties/path"},
+        "start_line": {"$ref": "report-v3.schema.json#/$defs/position"},
+        "end_line": {"$ref": "report-v3.schema.json#/$defs/position"},
+        "integrity": {"description": "fingerprint: the flagged span, rechecked against the report; revision: other lines of a checkout whose revision matched; none: unverified.",
+                      "enum": ["fingerprint", "revision", "none"]}
+      }
+    },
+    "excerpt": {
+      "description": "Location and redaction records of source lines placed in the payload; never the text.",
+      "allOf": [{"$ref": "#/$defs/location"}],
+      "type": "object", "unevaluatedProperties": false, "required": ["role", "redactions"],
+      "properties": {
+        "role": {"enum": ["finding", "context", "source", "flow", "sink", "caller"]},
+        "redactions": {"type": "array", "items": {
+          "type": "object", "additionalProperties": false, "required": ["line", "detector"],
+          "properties": {
+            "line": {"$ref": "report-v3.schema.json#/$defs/position"},
+            "detector": {"enum": ["credential-finding", "private-key", "github-token", "aws-access-key",
+                                  "assignment-literal", "high-entropy"]}
+          }}}
+      }
+    },
+    "citation": {
+      "allOf": [{"$ref": "#/$defs/location"}],
+      "type": "object", "unevaluatedProperties": false, "required": ["role"],
+      "properties": {"role": {"enum": ["finding", "caller", "source", "sink", "flow", "safeguard", "config"]}}
+    },
+    "text": {"type": "string", "minLength": 1, "maxLength": 1000},
+    "texts": {"type": "array", "maxItems": 20, "items": {"$ref": "#/$defs/text"}},
+    "assessment": {
+      "type": "object", "additionalProperties": false,
+      "required": ["vulnerable_in_context", "prerequisites", "mitigations", "assumptions", "remediation"],
+      "properties": {
+        "vulnerable_in_context": {"enum": ["yes", "no", "unknown"]},
+        "prerequisites": {"$ref": "#/$defs/texts"},
+        "mitigations": {"$ref": "#/$defs/texts"},
+        "assumptions": {"$ref": "#/$defs/texts"},
+        "remediation": {"type": "string", "minLength": 1, "maxLength": 4000}
+      }
+    },
+    "result": {
+      "type": "object", "additionalProperties": false, "required": ["finding", "status", "verdict", "evidence"],
+      "properties": {
+        "finding": {"$ref": "#/$defs/findingRef"},
+        "status": {"enum": ["analyzed", "not_submitted", "failed"]},
+        "verdict": {"enum": ["true_positive", "false_positive", "inconclusive", null]},
+        "reason": {"type": "string", "pattern": "^[a-z][a-z0-9_]{0,63}(?!\\n)$"},
+        "reasoning": {"type": "string", "maxLength": 4000},
+        "citations": {"type": "array", "maxItems": 50, "items": {"$ref": "#/$defs/citation"}},
+        "assessment": {"$ref": "#/$defs/assessment"},
+        "evidence": {
+          "type": "object", "additionalProperties": false, "required": ["source_check", "excerpts"],
+          "properties": {
+            "source_check": {"enum": ["fingerprint_verified", "not_verifiable", "changed", "missing", "no_location"]},
+            "excerpts": {"type": "array", "items": {"$ref": "#/$defs/excerpt"}}
+          }
+        },
+        "usage": {
+          "type": "object", "additionalProperties": false,
+          "properties": {"input_tokens": {"$ref": "report-v3.schema.json#/$defs/count"},
+                         "output_tokens": {"$ref": "report-v3.schema.json#/$defs/count"}}
+        }
+      },
+      "allOf": [
+        {"if": {"properties": {"status": {"const": "analyzed"}}},
+         "then": {"properties": {"verdict": {"enum": ["true_positive", "false_positive", "inconclusive"]},
+                                 "evidence": {"properties": {"source_check": {"const": "fingerprint_verified"},
+                                                             "excerpts": {"minItems": 1}}}},
+                  "if": {"properties": {"verdict": {"const": "inconclusive"}}},
+                  "then": {"properties": {"reason": {"enum": ["insufficient_context", "model_inconclusive"]}}}}},
+        {"if": {"properties": {"status": {"const": "failed"}}},
+         "then": {"required": ["reason"],
+                  "properties": {"verdict": {"const": null},
+                                 "reason": {"pattern": "^provider_[a-z][a-z0-9_]{0,47}(?!\\n)$"},
+                                 "evidence": {"properties": {"source_check": {"const": "fingerprint_verified"},
+                                                             "excerpts": {"minItems": 1}}}},
+                  "not": {"anyOf": [{"required": ["citations"]}, {"required": ["assessment"]}]}}},
+        {"if": {"properties": {"status": {"const": "not_submitted"}}},
+         "then": {"required": ["reason"],
+                  "properties": {"evidence": {"properties": {"excerpts": {"maxItems": 0}}}},
+                  "not": {"anyOf": [{"required": ["reasoning"]}, {"required": ["citations"]},
+                                    {"required": ["assessment"]}, {"required": ["usage"]}]},
+                  "oneOf": [
+                    {"properties": {"verdict": {"const": "inconclusive"},
+                                    "reason": {"enum": ["revision_unknown", "stale_report", "source_missing",
+                                                        "source_changed", "source_not_verifiable",
+                                                        "no_source_location", "payload_limit"]}}},
+                    {"properties": {"verdict": {"const": null},
+                                    "reason": {"enum": ["unsupported_category", "credential_finding"]}}}]}},
+        {"if": {"properties": {"verdict": {"enum": ["true_positive", "false_positive"]}}},
+         "then": {"required": ["citations"],
+                  "properties": {"citations": {"minItems": 1,
+                                               "contains": {"properties": {"role": {"const": "finding"},
+                                                                           "integrity": {"const": "fingerprint"}}}}},
+                  "not": {"required": ["reason"]}},
+         "else": {"required": ["reason"]}},
+        {"if": {"properties": {"verdict": {"const": "true_positive"}}},
+         "then": {"required": ["assessment"]},
+         "else": {"not": {"required": ["assessment"]}}},
+        {"if": {"required": ["reason"], "properties": {"reason": {"const": "source_changed"}}},
+         "then": {"properties": {"evidence": {"properties": {"source_check": {"const": "changed"}}}}}},
+        {"if": {"required": ["reason"], "properties": {"reason": {"const": "source_missing"}}},
+         "then": {"properties": {"evidence": {"properties": {"source_check": {"const": "missing"}}}}}},
+        {"if": {"required": ["reason"], "properties": {"reason": {"const": "source_not_verifiable"}}},
+         "then": {"properties": {"evidence": {"properties": {"source_check": {"const": "not_verifiable"}}}}}},
+        {"if": {"required": ["reason"], "properties": {"reason": {"const": "no_source_location"}}},
+         "then": {"properties": {"evidence": {"properties": {"source_check": {"const": "no_location"}}}}}}
+      ]
+    }
+  }
+}
