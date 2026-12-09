@@ -154,7 +154,7 @@ The CI templates run the container under the host uid so results stay writable. 
 
 ### Hash-locked image requirements
 
-The server image uses `deployments/docker/requirements-server.txt` (server, DOCX and PostgreSQL extras), the scanner image `requirements-scanner.txt` (DOCX, templates, Compose and remediation extras). Both include `setuptools` from `deployments/docker/build-requirements.in`, which must equal the `[build-system]` pin in `pyproject.toml`. The files are universal: one set of hashes covers `linux/amd64` and `linux/arm64`. Regenerate them after any dependency change, with `uv` installed in a throwaway virtual environment outside the repository:
+The server image uses `deployments/docker/requirements-server.txt` (server, DOCX and PostgreSQL extras), the scanner image `requirements-scanner.txt` (DOCX, templates, Compose, remediation and analysis extras). Both include `setuptools` from `deployments/docker/build-requirements.in`, which must equal the `[build-system]` pin in `pyproject.toml`. The files are universal: one set of hashes covers `linux/amd64` and `linux/arm64`. Regenerate them after any dependency change, with `uv` installed in a throwaway virtual environment outside the repository:
 
 ```sh
 python -m venv /tmp/uv-venv && /tmp/uv-venv/bin/pip install uv
