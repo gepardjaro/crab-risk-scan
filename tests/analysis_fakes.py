@@ -9,7 +9,7 @@ TOKEN = "ghp_" + "SYNTHETICCANARY0001" + "k7Qz2RmX9vLb4TfNw"  # synthetic, 36 ch
 AWS_KEY = "AKIA" + "SYNTHETIC0000001"
 PEM_BODY = "MIIBVgIBADANBgkqhkiG9w0BAQEFAASCAUAwggE8AgEAAkEAq7BFUpkGp3+SYNTHETIC"
 ENTROPY = "q8Zr4Xw2Lm9Tb7Vn3Kc6Hy1Pd5Sg0Fj"
-PASSWORD = "Synthetic-Passw0rd"
+PLANTED_VALUE = "Synthetic-Passw0rd"
 SHA = "0123456789abcdef0123456789abcdef01234567"
 OTHER_SHA = "fedcba9876543210fedcba9876543210fedcba98"
 # Ordinary code that a looser credential-assignment pattern redacts.
@@ -39,7 +39,7 @@ SETTINGS = "\n".join([
     "-----END " + "PRIVATE KEY-----",
     '"""',
     'SIGNING = "' + ENTROPY + '"',
-    'db_password = "' + PASSWORD + '"',
+    'db_password = "' + PLANTED_VALUE + '"',
     *KEEP,
     ""])
 

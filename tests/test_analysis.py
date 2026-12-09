@@ -17,11 +17,11 @@ from crab_risk_scan.analysis import (checkout, excerpts, plan, prompt, providers
 from crab_risk_scan.evidence import SourceLines, fingerprint
 from crab_risk_scan.validation import analysis_validator, report_validator
 
-from analysis_fakes import (AWS_KEY, CANARY, ENTROPY, KEEP, OTHER_SHA, PASSWORD, PEM_BODY, SETTINGS, SHA, TOKEN,
+from analysis_fakes import (AWS_KEY, CANARY, ENTROPY, KEEP, OTHER_SHA, PLANTED_VALUE, PEM_BODY, SETTINGS, SHA, TOKEN,
                             finding, make_repo, scan_report, write_git_dir, write_provider)
 from test_reports import ROOT, cli
 
-SECRETS = (TOKEN, AWS_KEY, PEM_BODY, ENTROPY, PASSWORD)
+SECRETS = (TOKEN, AWS_KEY, PEM_BODY, ENTROPY, PLANTED_VALUE)
 
 
 def symlinks_supported(folder):
@@ -398,12 +398,12 @@ class AnalysisContractTests(unittest.TestCase):
 
     def test_data_flow_steps_never_reach_vcs_metadata_hidden_or_foreign_files(self):
         git = write_git_dir(self.root)
-        (git / "config").write_text("[core]\n\tbare = false\n[remote]\n\turl = https://deploy:" + PASSWORD
+        (git / "config").write_text("[core]\n\tbare = false\n[remote]\n\turl = https://deploy:" + PLANTED_VALUE
                                     + "@example.invalid/x.git\n", encoding="utf-8")
-        (self.root / ".env").write_text("DB_PASSWORD=" + PASSWORD + "\n", encoding="utf-8")
+        (self.root / ".env").write_text("DB_PASSWORD=" + PLANTED_VALUE + "\n", encoding="utf-8")
         (self.root / ".config").mkdir()
-        (self.root / ".config/hook.py").write_text("HOOK = " + repr(PASSWORD) + "\n", encoding="utf-8")
-        (self.root / "app/notes.txt").write_text("note " + PASSWORD + "\n", encoding="utf-8")
+        (self.root / ".config/hook.py").write_text("HOOK = " + repr(PLANTED_VALUE) + "\n", encoding="utf-8")
+        (self.root / "app/notes.txt").write_text("note " + PLANTED_VALUE + "\n", encoding="utf-8")
         report = copy.deepcopy(self.report)
         hit = finding(report, "CRAB-PY-001")
         hit["data_flow"] = [{"path": "app/net.py", "line": 6}, {"path": ".git/config", "line": 4},
@@ -417,7 +417,7 @@ class AnalysisContractTests(unittest.TestCase):
         status, out, err = self.preview(report=forged, output=output)
         self.assertEqual(status, 0, err)
         written = output.read_text(encoding="utf-8")
-        self.assertNotIn(PASSWORD, written)
+        self.assertNotIn(PLANTED_VALUE, written)
         paths = {row["path"] for request in json.loads(written)["requests"] for row in request["excerpts"]}
         self.assertEqual(paths, {"app/net.py", "app/main.py", "Dockerfile"})
         roles = {(row.split(":")[0], row.split()[1]) for row in json.loads(out)["findings"][1]["excerpts"]}
@@ -445,7 +445,7 @@ class AnalysisContractTests(unittest.TestCase):
 
     def test_finding_path_through_symlinked_directory_or_vcs_metadata_is_missing(self):
         write_git_dir(self.root)
-        (self.root / ".git/config").write_text("[core]\n\turl = https://ci:" + PASSWORD + "@example.invalid/x\n",
+        (self.root / ".git/config").write_text("[core]\n\turl = https://ci:" + PLANTED_VALUE + "@example.invalid/x\n",
                                                 encoding="utf-8")
         if not symlinks_supported(self.folder):
             self.skipTest("symlinks are not available")
@@ -468,7 +468,7 @@ class AnalysisContractTests(unittest.TestCase):
         self.assertEqual({row["finding"]["path"]: row["reason"] for row in prepared.results},
                          {"g/config": "source_missing", "lib/net.py": "source_missing"})
         payload = json.dumps(prepared.payload())
-        self.assertNotIn(PASSWORD, payload)
+        self.assertNotIn(PLANTED_VALUE, payload)
         self.assertNotIn("g/config", json.dumps([item["evidence"] for item in prepared.submitted]))
 
     def test_symlink_loops_read_as_missing_and_refuse_replay_responses(self):
@@ -492,7 +492,7 @@ class AnalysisContractTests(unittest.TestCase):
 
     def test_credential_lines_masked_through_symlinked_and_hard_linked_spellings(self):
         settings = self.root / "app/settings.py"
-        settings.write_text(settings.read_text(encoding="utf-8") + 'PASS = "' + PASSWORD + ' battery staple"\n',
+        settings.write_text(settings.read_text(encoding="utf-8") + 'PASS = "' + PLANTED_VALUE + ' battery staple"\n',
                             encoding="utf-8")
         number = len(settings.read_text(encoding="utf-8").split("\n")) - 1
         spellings = ["app/settings.py"]
@@ -674,16 +674,17 @@ class AnalysisContractTests(unittest.TestCase):
         self.assertEqual(masked, ["one", redact.CREDENTIAL_LINE, redact.CREDENTIAL_LINE, "four"])
         self.assertEqual(redact.redact_lines(["x"], "b.py", spans, first_line=99)[0], [redact.CREDENTIAL_LINE])
         self.assertEqual(redact.redact_lines(["x"], "c.py", spans)[0], ["x"])
-        quoted = ['password: str = "' + PASSWORD + '"', '"api_key": "' + PASSWORD + '",', "SECRET_KEY = b'" + PASSWORD + "'",
-                  "client_token => `" + PASSWORD + "`", "K=c2VjcmV0LXN5bnRoZXRpYy0xMjM0NTY3ODk=",
-                  'password = "' + PASSWORD + ' horse battery"', "API-KEY: '" + PASSWORD + "'",
-                  '{"X-Api-Key": "' + PASSWORD + '"}', 'config["password"] = "' + PASSWORD + '"',
-                  "os.environ['DB_PASSWORD'] = '" + PASSWORD + "'", 'secret = f"' + PASSWORD + '"',
-                  'token = """' + PASSWORD + '"""', "auth_token = F" + "'" * 3 + PASSWORD + "'" * 3]
+        quoted = ['password: str = "' + PLANTED_VALUE + '"', '"api_key": "' + PLANTED_VALUE + '",',
+                  "SECRET_KEY = b'" + PLANTED_VALUE + "'",
+                  "client_token => `" + PLANTED_VALUE + "`", "K=c2VjcmV0LXN5bnRoZXRpYy0xMjM0NTY3ODk=",
+                  'password = "' + PLANTED_VALUE + ' horse battery"', "API-KEY: '" + PLANTED_VALUE + "'",
+                  '{"X-Api-Key": "' + PLANTED_VALUE + '"}', 'config["password"] = "' + PLANTED_VALUE + '"',
+                  "os.environ['DB_PASSWORD'] = '" + PLANTED_VALUE + "'", 'secret = f"' + PLANTED_VALUE + '"',
+                  'token = """' + PLANTED_VALUE + '"""', "auth_token = F" + "'" * 3 + PLANTED_VALUE + "'" * 3]
         for line in quoted:
             with self.subTest(line=line):
                 masked, records = redact.redact_lines([line])
-                self.assertNotIn(PASSWORD, masked[0])
+                self.assertNotIn(PLANTED_VALUE, masked[0])
                 self.assertNotIn("c2VjcmV0", masked[0])
                 self.assertEqual(len(records), 1)
                 if "=" not in line[-2:]:
