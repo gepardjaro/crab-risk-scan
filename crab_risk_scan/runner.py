@@ -410,6 +410,9 @@ def summary_lines(report, *, exit_code, output_dir=None, upload=None):
         if "image_digest" in image:
             lines.append(f"Image {plain(image['image_digest'])}: " + ", ".join(
                 f"{key} {plain(image[key])}" for key in ("configuration", "packages", "secrets", "sbom")))
+            if secret_coverage := image.get("secret_coverage"):
+                lines.append("Image secrets: " + ", ".join(f"{key} {plain(value['status'])}"
+                             for key, value in secret_coverage.items()))
             if lifecycle := image.get("os_lifecycle"):
                 lines.append(f"OS lifecycle: {plain(lifecycle.get('family', 'unknown'))} "
                              f"{plain(lifecycle.get('version', 'unknown'))}; {plain(lifecycle['status'])}; "

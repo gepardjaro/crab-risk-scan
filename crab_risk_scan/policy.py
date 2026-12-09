@@ -20,7 +20,7 @@ STATUSES = ("accepted", "false_positive", "not_affected")
 JUSTIFICATIONS = ("code_not_present", "code_not_reachable", "requires_configuration", "requires_dependency",
                   "requires_environment", "protected_by_compiler", "protected_at_runtime",
                   "protected_at_perimeter", "protected_by_mitigating_control")
-GATES = ("secrets", "malicious", "kev", "epss", "licenses", "max", "image_origin", "image_eol")
+GATES = ("secrets", "malicious", "kev", "epss", "licenses", "max", "image_origin", "image_eol", "image_secrets")
 RULE_KEY = re.compile(r"[\w@.+:~^!-]{1,256}/[\w@.+:/~^!-]{1,256}", re.ASCII)
 FINGERPRINT = re.compile(r"[0-9a-f]{64}")
 DATE = re.compile(r"\d{4}-\d{2}-\d{2}")
@@ -54,7 +54,7 @@ class Policy:
     new_only: bool = False
     include_review: bool = True
     gates: dict = field(default_factory=lambda: {"secrets": True, "malicious": True, "kev": True, "epss": None,
-                                                 "licenses": True, "max": {}, "image_origin": {}, "image_eol": False})
+                                                 "licenses": True, "max": {}, "image_origin": {}, "image_eol": False, "image_secrets": None})
     disabled: frozenset = frozenset()
     severity: dict = field(default_factory=dict)
     deny: frozenset = frozenset()
@@ -109,7 +109,7 @@ def parse_policy(doc):
         result.include_review = boolean(doc["include_review"], reason, "include_review")
     gates = doc.get("gates", {})
     only_keys(gates, GATES, reason, "gates")
-    for name in ("secrets", "malicious", "kev", "licenses", "image_eol"):
+    for name in ("secrets", "malicious", "kev", "licenses", "image_eol", "image_secrets"):
         if name in gates:
             result.gates[name] = boolean(gates[name], reason, "gates." + name)
     if "epss" in gates:
@@ -455,7 +455,7 @@ def evaluate(report, *, policy=None, exceptions=None, fail_on=None, new_since=No
     # Comparison gate errors are not scan evidence. Recompute them below.
     errors[:] = [error for error in errors if error not in (
         {"reason": "image_baseline_unverified"}, {"reason": "rendered_compose_baseline_unverified"},
-        {"reason": "runtime_bench_baseline_unverified"})]
+        {"reason": "runtime_bench_baseline_unverified"}, {"reason": "image_secret_coverage_missing"})]
     today = today or date.today()
     previous = report.get("policy") or {}
     rules = Policy()
@@ -625,7 +625,8 @@ def evaluate(report, *, policy=None, exceptions=None, fail_on=None, new_since=No
     if actionable:
         violations.append({"gate": "severity", "count": actionable})
     gates = rules.gates
-    checks = (("secrets", gates["secrets"], lambda f: f["category"] == "secrets"),
+    checks = (("secrets", gates["secrets"], lambda f: f["category"] == "secrets" and not f.get("image_secret")),
+              ("image_secrets", gates["image_secrets"] is not False, lambda f: bool(f.get("image_secret"))),
               ("malicious", gates["malicious"], lambda f: f.get("risk_type") == "malicious"),
               ("kev", gates["kev"], lambda f: f.get("kev") is True),
               ("epss", gates["epss"] is not None,
@@ -635,6 +636,11 @@ def evaluate(report, *, policy=None, exceptions=None, fail_on=None, new_since=No
         count = sum(1 for f in considered if matches(f)) if enabled else 0
         if count:
             violations.append({"gate": name, "count": count})
+    if gates["image_secrets"] is True:
+        rows = report.get("image_archives")
+        if not isinstance(rows, list) or not rows or any(not isinstance(row, dict) or row.get("secrets") != "complete"
+                for row in rows):
+            errors.append({"reason": "image_secret_coverage_missing"})
     # Independent of CVE counts, suppressions, severity thresholds and new-only comparisons.
     if gates["image_eol"]:
         rows = report.get("image_archives", [])

@@ -14,7 +14,7 @@ from .compose import (DEFAULT_ADMIN_PORTS, ComposeSettings, inspect_compose, is_
                       parse_hardening)
 from .evidence import LEVELS, token
 from .image_config import prepare_image
-from . import image_comparison, image_lifecycle, image_reference_policy
+from . import image_comparison, image_lifecycle, image_reference_policy, image_secrets
 from .image_provenance import DIGEST as IMAGE_DIGEST, base_evidence
 from .image_targets import Inventory
 from .jinja import inspect_jinja
@@ -84,6 +84,7 @@ class ScanOptions:
     runtime_bench: tuple | None = None
     image_reference_policy: Path | None = None
     image_lifecycle: Path | None = None
+    image_secrets: bool = False
 
 
 @dataclass
@@ -368,6 +369,8 @@ def add_scan_arguments(parser):
                         help="local trusted base archive for layer attribution (requires --base-image-digest)")
     parser.add_argument("--base-image-digest", metavar="SHA256",
                         help="expected immutable manifest digest or Docker config ID of the base")
+    parser.add_argument("--image-secrets", action="store_true",
+                        help="inspect verified local image files, configuration, history and removed layers")
     parser.add_argument("--image-lifecycle", type=Path, metavar="FILE",
                         help="trusted offline OS lifecycle snapshot outside the checkout")
     parser.add_argument("--image-reference-policy", type=Path, metavar="FILE",
@@ -515,6 +518,7 @@ def options_from_args(args):
         base_image=args.base_image, base_image_digest=args.base_image_digest,
         discover_images=args.discover_images, image_sbom=args.image_sbom,
         image_reference_policy=args.image_reference_policy, image_lifecycle=args.image_lifecycle,
+        image_secrets=args.image_secrets,
         inventory=args.inventory, sbom_formats=_sbom_formats(args), policy=args.policy,
         exceptions=args.exceptions, fail_on=args.fail_on, new_since=args.new_since, epss=args.epss,
         kev=args.kev, offline=args.offline, cache_dir=args.cache_dir, engine_paths=paths,
@@ -558,13 +562,18 @@ def _archives(options, work, local, images, inputs):
     for ordinal, path in enumerate(paths, 1):
         output = work / f"image-{ordinal}.tar" if packages or options.image_sbom else None
         probe = image_lifecycle.OSProbe() if lifecycle else None
-        image, error = prepare_image(path, selector=options.image_select, output=output, observer=probe)
+        secret_probe = image_secrets.SecretProbe() if options.image_secrets else None
+        observer = image_secrets.Observers(probe, secret_probe) if probe or secret_probe else None
+        image, error = prepare_image(path, selector=options.image_select, output=output, observer=observer)
         if error:
             if output:
                 output.unlink(missing_ok=True)
             _record(scope, 0, [error])
             local["errors"].append({"producer": "crab", "reason": error})
-            local.setdefault("image_archives", []).append({"input": ordinal, "error": error})
+            failed = {"input": ordinal, "error": error}
+            if options.image_secrets:
+                failed["secret_coverage"] = image_secrets.unavailable(error)
+            local.setdefault("image_archives", []).append(failed)
             continue
         key = image.digest, image.platform
         if key in unique:
@@ -581,6 +590,13 @@ def _archives(options, work, local, images, inputs):
                "sbom": "skipped"}
         row["repository_names"] = image_comparison.names(image.tags)
         row["layers"] = list(image.layers)
+        if secret_probe:
+            coverage, findings = secret_probe.finish(image)
+            row["secret_coverage"] = coverage
+            row["secrets"] = "complete" if all(s["status"] == "complete" for s in coverage.values()) else "partial"
+            local["findings"].extend(findings)
+            for reason in sorted({reason for scope in coverage.values() for reason in scope["reasons"]}):
+                local["errors"].append({"producer": "crab", "reason": reason})
         if lifecycle:
             row["os_lifecycle"] = image_lifecycle.assess(image, probe, lifecycle)
             if row["os_lifecycle"]["status"] == "unknown":
@@ -637,6 +653,8 @@ def execute(options):
 
     Raises netpolicy.PolicyError or PolicyDenied (both ValueError) before any engine starts when
     the network policy is invalid or refuses an online scan."""
+    if options.image_secrets and not options.image_archive:
+        raise ValueError("--image-secrets requires at least one local image archive")
     if options.image_lifecycle is not None:
         if not options.image_archive:
             raise ValueError("--image-lifecycle requires at least one local image archive")
