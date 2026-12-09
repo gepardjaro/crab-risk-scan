@@ -8,7 +8,7 @@ crab-risk-scan ci . --policy .crab/policy.json --exceptions .crab/exceptions.jso
 
 ## Usage
 
-`ci` accepts every `scan` flag: engine selection, saved-report imports, `--policy`, `--exceptions`, `--fail-on`, `--new-since`, `--epss`, `--kev`, `--cache-dir`, `--engine-path`, `--sbom`, `--dependency-graph` and the rest. Run `crab-risk-scan ci --help` for the full list. The runner adds these flags:
+`ci` accepts every `scan` flag: engine selection, saved-report imports, `--policy`, `--exceptions`, `--fail-on`, `--new-since`, `--epss`, `--kev`, `--cache-dir`, `--engine-path`, `--sbom`, `--dependency-graph`, `--advisory-symbols` and the rest. Run `crab-risk-scan ci --help` for the full list. `ci` refuses an `--advisory-symbols` file inside the CI workspace, even outside the scanned subdirectory: keep the metadata in trusted storage outside the checkout. The runner adds these flags:
 
 | Flag | Default | Effect |
 |---|---|---|

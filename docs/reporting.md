@@ -161,6 +161,87 @@ The worklist limits apply per graph: eight paths, 32 components per path, 65,536
 
 For the report as written, each finding's `dependency_paths` equals the `dependency_paths` of its package in `crab-risk-scan remediation report.json --inventory MANIFEST BOM.json`, unless the report budget replaced it. The direct/indirect flag of a linked inventory is still **not** a path. Paths describe installed components only: they are not call paths, do not show reachability and do not verify that upgrading a parent resolves the advisory.
 
+## Dependency reachability (Python)
+
+**`not_observed` means that no direct call to an affected symbol was observed in first-party Python code in the analyzed scope.** Calls made by other dependencies are not analyzed, and the result is not proof that the vulnerable code cannot be reached. `unknown` means the analysis could not decide. Use the evidence to order work, not to close advisories.
+
+`scan` and `ci` can record, for each Python dependency advisory, whether application code statically calls a symbol that the advisory affects:
+
+```sh
+crab-risk-scan scan . --osv osv.json --advisory-symbols /srv/crab/advisory-symbols.json --output report.json
+```
+
+`--advisory-symbols FILE` is opt-in. Without it, reports are byte-identical to earlier releases. The file must be a trusted local file **outside the checkout**: a path inside the scanned directory or a network (UNC) path is refused, and `ci` also refuses a path inside the CI workspace, even outside the scanned subdirectory. A file that is missing, not a regular file (symbolic links are refused), larger than 4 MiB or invalid stops `scan` and `ci` with exit `2` and the fixed message `invalid advisory symbol metadata (use a trusted file outside the checkout)` before anything is scanned; no file content is echoed.
+
+### Symbol metadata
+
+The format is published as [`advisory-symbols-v1.schema.json`](../crab_risk_scan/schemas/advisory-symbols-v1.schema.json). This synthetic example names one advisory:
+
+```json
+{
+  "version": 1,
+  "source": "internal-triage",
+  "as_of": "2099-01-01",
+  "advisories": [
+    {"id": "PYSEC-2099-1", "aliases": ["CVE-2099-0001"], "ecosystem": "PyPI", "package": "widgetlib",
+     "symbols": ["widgetlib.parse", "widgetlib.compat.parse", "widgetlib.Parser.feed"]}
+  ]
+}
+```
+
+- `source` names where the mapping came from (up to 128 characters of letters, digits and `_ . : / -`); `as_of` is the date it was prepared. Both are copied into the report.
+- `ecosystem` is `PyPI` (any letter case). `package` is the distribution name; names compare after PEP 503 normalization (`Widget_Lib` equals `widget-lib`).
+- `id` and `aliases` (up to 32, possibly empty) are advisory identifiers. An entry matches a finding for the same package when its `id` or an alias equals the finding's advisory (`rule`) or one of the finding's `aliases`. Several records may share an alias, for example a GHSA and a PYSEC record of one CVE: the symbols of every matching entry are combined. Two entries for one package with the same `id` are refused as ambiguous.
+- `symbols` lists 1 to 64 dotted names (2 to 16 ASCII identifier segments, at most 256 characters each), written as application code references them after import. The first segment is the import root, which can differ from the distribution name. List public re-export paths too: if `widgetlib.parse` is also importable as `widgetlib.compat.parse`, name both.
+- At most 10,000 entries. Unknown keys, duplicates, non-standard JSON constants and invalid dates are refused.
+
+CRAB reads symbols only from this file. It ignores any symbol data in imported producer reports, and `db update` does not provide symbol metadata. Whether the advisory applies to the installed version is the producer's decision; CRAB does not re-check version ranges.
+
+### What is analyzed
+
+A finding is assessed when it is a dependency vulnerability (`category` `sca`, `kind` and `risk_type` `vulnerability`, no image digest) for a Python package: its package URL has the `pypi` type, or its ecosystem is PyPI, pip, Pipenv, Poetry, uv or python-pkg. Malicious-package (`MAL-`) and license findings, container image findings and other ecosystems get no field.
+
+The scope of a finding is the directory of its `manifest` and everything below it. Paths are relative to the scanned directory, and `.` is the scanned directory itself. Every `.py` file in scope counts as application code, tests included. Projects nested below the manifest are included too, so a root manifest's scope can over-report calls made by a nested project with its own manifest. CRAB walks the scanned directory once, skipping `.git`, `.venv`, `__pycache__`, `node_modules`, `site-packages`, `dist-packages`, directories that contain `pyvenv.cfg`, symbolic links and anything that is not a regular file. At most 20,000 files of at most 1 MiB each are analyzed; files are decoded as UTF-8 and parsed with `ast.parse`. They are never imported, compiled to code objects or executed, and no warning text is printed. A file that cannot be read, decoded or parsed is also an existing built-in scan error, so it already fails the scan with exit `2`; the reachability pass adds no report errors. A file whose name is not valid UTF-8 is not analyzed and is counted as `walk_error`, because its path cannot be written to the report.
+
+The supported subset is static and flow-insensitive per file:
+
+- Absolute imports: `import widgetlib`, `import widgetlib.sub`, `import widgetlib.sub as ws` and `from widgetlib.sub import Thing as T`.
+- A call is observed when a name or attribute chain that resolves through those imports to an affected symbol is called (`widgetlib.parse(x)`, `ws.Thing()`, `T()`) or used as a decorator. Calling an affected class counts as a call of the class.
+- Type annotations are not references.
+
+Not supported, and reported as `unknown` with a reason rather than as `not_observed`: relative imports and imports through local modules (re-exports), star imports, dynamic imports (`importlib`, `__import__`, `runpy`, `sys.modules[...]`), `exec`, `eval` and `compile`, attribute lookups by name (`getattr`, `vars`, `__dict__`, `operator.attrgetter` and `methodcaller`), affected symbols passed or assigned instead of called, calls through instances or subclasses, and names that are both imported and bound some other way in the same file. Calls inside dependencies, C extensions, entry points, configuration-driven loading and frameworks that call application code are never analyzed.
+
+### Statuses and reasons
+
+| Status | Meaning |
+|---|---|
+| `observed` | At least one direct call of an affected symbol in scope. `calls` lists where. |
+| `not_observed` | Symbol metadata matched, the scope was analyzed completely, and no call or limitation was found. `reasons` is empty. |
+| `unknown` | At least one reason below applies and no call was observed. |
+
+An `observed` finding also lists the reasons that apply, as other analysis limits in its scope.
+
+| Reason | Meaning |
+|---|---|
+| `no_symbol_metadata` | No metadata entry matches the advisory and package; `metadata` is null and `symbols` is empty. |
+| `no_manifest` | The finding records no manifest; `scope` is null and nothing is analyzed. |
+| `manifest_not_found` | The manifest's directory is not in the walked tree (missing or excluded). |
+| `no_source_files` | The scope holds no `.py` file. |
+| `analysis_incomplete` | A `.py` file in scope could not be read, decoded or parsed, or the walk failed or reached its file limit. |
+| `dynamic_import` | A dynamic import with a non-literal module name, or a literal naming the affected package. |
+| `dynamic_code` | `exec`, `eval` or `compile` is used. |
+| `dynamic_attribute` | `getattr`, `vars` or `__dict__` on the affected package or symbol, or `operator.attrgetter` or `methodcaller` in a file that imports the package. |
+| `star_import` | `from <package> import *`. |
+| `indirect_reference` | An affected symbol or one of its modules is assigned, passed or returned instead of called. |
+| `member_access` | A member of an affected symbol is used (`widgetlib.Parser.from_string()` when `widgetlib.Parser` is affected), an affected method's class is called or subclassed, or an affected class is subclassed. |
+| `ambiguous_binding` | A name imported from the package is also assigned, defined, used as a parameter or imported from elsewhere in the same file. |
+| `reexport` | A name imported from the package may be re-exported through a local module (an import from a local or relative module, or a star import of one, in scope). |
+| `shadowed_module` | A local module or package has the same name as the affected import root. |
+
+The finding field `reachability` holds `status`, `analysis` (`first_party_direct_calls`), `scope`, `files` (analyzed `.py` files in scope), `metadata` (`source`, `as_of` and up to 32 matching advisory `advisories`, or null), `symbols` (sorted, up to 256) with `symbol_count`, `calls` (up to 20, sorted by path, line, column and symbol; each has `symbol`, `path`, `line` and a 1-based character `column`) with `call_count`, and sorted `reasons`. The top-level `reachability` object records `version` 1, `ecosystem` `pypi`, the metadata `source`, `as_of`, `sha256` of the file and number of `advisories`, the walk `coverage` (`status` complete, partial or skipped; `files` analyzed, `excluded` directories and entries, `failed` files; `reasons` such as `syntax_error`, `size_limit`, `decode_error`, `recursion_limit`, `walk_error`, `file_limit` and `expected_directory`, or `no_python_findings` when nothing was assessed and the walk was skipped), and `counts` per status. Output is sorted throughout, so the same inputs give byte-identical JSON.
+
+The evidence is reporting metadata only. It never changes fingerprints, severity, suppression, groups, comparison, prioritization, the policy gate or the exit status. `not_observed` never produces a VEX `not_affected` statement or an exception: record an exception yourself when a review concludes the advisory does not apply. HTML, Markdown, CSV, SARIF, DOCX, Code Quality and VEX outputs do not show the evidence yet; the JSON report, the API and the WebUI finding detail do. `gate` and `report` keep the fields of a saved report unchanged.
+
 ## Ownership
 
 `scan` and `ci` can name the service and the owners of every finding. Ownership is opt-in: without `--service-map` or `--codeowners`, reports are unchanged. It is reporting metadata only. It never changes fingerprints, exceptions, policy gates or server authorization: a user named in CODEOWNERS gains no access to a project.
