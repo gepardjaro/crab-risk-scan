@@ -30,7 +30,7 @@ def deadline(entry, windows, now, *, pending=False):
 
     A verified resolution ends an episode; a verified recurrence restarts it.
     An active review suspends overdue classification but not the underlying age.
-    Expiry is inclusive through the specified UTC calendar date.
+    Reviews expire at the beginning of the specified UTC calendar date.
     """
     if now.tzinfo is None:
         raise ValueError("now must include a timezone")
@@ -59,7 +59,7 @@ def deadline(entry, windows, now, *, pending=False):
     review = entry.get("review") or {}
     expires = review.get("expires")
     reviewed = review.get("status") in ("accepted", "false_positive", "not_affected")
-    active = reviewed and (not expires or expires >= now.date().isoformat())
+    active = reviewed and (expires is None or expires > now.date().isoformat())
     state = "reviewed" if active else ("overdue" if now >= due else "within_window")
     return {"started_at": start.isoformat(), "due_at": due.isoformat(),
             "age_days": (now - start).days, "overdue": not active and now >= due, "state": state}

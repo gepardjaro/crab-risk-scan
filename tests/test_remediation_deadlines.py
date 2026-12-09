@@ -27,10 +27,16 @@ class DeadlineTests(unittest.TestCase):
         self.assertFalse(self.evaluate()["overdue"])
 
     def test_review_expiry_does_not_reset_age(self):
-        self.entry["review"] = {"status": "accepted", "expires": "2026-01-08"}
-        self.assertEqual(self.evaluate()["state"], "reviewed")
-        self.entry["review"]["expires"] = "2026-01-07"
-        self.assertTrue(self.evaluate()["overdue"])
+        for status in ("accepted", "false_positive", "not_affected"):
+            for expires, active in ((None, True), ("2026-01-09", True),
+                                    ("2026-01-08", False), ("2026-01-07", False)):
+                with self.subTest(status=status, expires=expires):
+                    self.entry["review"] = {"status": status, "expires": expires}
+                    result = self.evaluate()
+                    self.assertEqual(result["state"], "reviewed" if active else "overdue")
+                    self.assertEqual(result["overdue"], not active)
+                    self.assertEqual(result["age_days"], 7)
+                    self.assertEqual(result["due_at"], "2026-01-08T00:00:00+00:00")
 
     def test_unknown_history(self):
         self.assertIsNone(self.evaluate(pending=True)["overdue"])
