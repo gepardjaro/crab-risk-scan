@@ -164,3 +164,9 @@ Organization dashboard: `{projects, scans, counts, categories, policy: {passed, 
 Project dashboard: `{project, latest_scan, posture_scan, posture_gap, scans, counts, categories, policy, trend, top_rules, top_packages, recent_scans}` with up to ten recent ScanSummary items. `posture_gap` is null when the two scans are the same. Otherwise it is `{reasons, missing_producers}`: `reasons` holds `branch` when the latest scan is off the default branch and `missing_producers` when it did not evaluate the producers listed in `missing_producers`; it can be empty when the posture scan was chosen by a maintainer or the default branch changed since.
 
 [Server deployment](server.md) · [WebUI](webui.md) · [CI runner](ci.md) · [Report schema](reporting.md)
+
+### Remediation deadlines
+
+`GET /projects/{key}/remediation-policy` returns the opt-in severity windows in days. A signed-in project maintainer can replace them with `PUT` and JSON `{"windows":{"critical":7,"high":30}}`. An empty map disables SLA calculation. Values must be integers from 1 to 3650.
+
+`GET /projects/{key}/remediation` returns paginated open and unverified history entries with last-observed owners and remediation age, due time, state and overdue flag. Filter by `owner` (case-insensitive, or `none`) and `state`. Counts for insufficient history and unowned entries apply to the owner selection before state filtering. Pending history and unstable fingerprints do not receive a deadline. Current severity and configured window apply retrospectively; verified recurrence restarts the clock, while incomplete scans and risk acceptance do not. Active reviews suppress overdue classification until the start of the expiration date (00:00 UTC, exclusive). Owners are taken from the last observed scan. No data crosses project boundaries.

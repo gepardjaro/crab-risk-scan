@@ -143,7 +143,25 @@ Start with a manifest and an installed package. Equivalent versioned package URL
 
 `--inventory MANIFEST BOM.json` is repeatable, once per exact manifest in the report. An unknown manifest is an error. Supply a local CycloneDX inventory for **that manifest and revision**; CRAB cannot authenticate the pairing. Component declarations may be nested below top-level components or the metadata component. Only explicit `dependencies[].dependsOn` edges establish a path from `metadata.component.bom-ref`; containment does not. An ambiguous join, missing root, unmatched component or disconnected graph yields no path. The direct/indirect flag in a saved scan is **not** a path.
 
+A finding joins a graph component through the package URL recorded in the report, in any ecosystem. Importers record one for npm, yarn, pnpm, pip, PyPI, Poetry, Cargo and crates.io packages even when the producer omits it; any other finding without a recorded package URL is `unmatched_component`.
+
 Cycles are skipped. The exporter keeps up to eight simple paths of at most 32 components per package. A graph may contain at most 8,192 components and 32,768 edges and occupy at most 16 MiB. Traversal stops after 65,536 edge visits or 8,192 emitted path nodes per inventory; `truncated` means more paths may exist. Duplicate component or graph-node references and oversized inputs fail the export rather than merging graphs. Preserve the supplied BOM alongside the source report for inspection.
+
+### Dependency paths in scan reports
+
+`scan` and `ci` can embed the same manifest-to-package paths in the report itself, so the JSON, the API and the WebUI finding detail show which declared dependency brings in a vulnerable package:
+
+```sh
+crab-risk-scan scan . --dependency-graph services/api/package-lock.json api.cdx.json --output report.json
+```
+
+`--dependency-graph MANIFEST BOM.json` is repeatable, once per manifest, for at most 32 manifests. `MANIFEST` is the canonical repository-relative path that dependency findings record (`manifest`); absolute, `..`, `./`, backslash and network paths, and paths longer than 4,096 characters, are refused. Supply a local CycloneDX dependency graph produced for **that manifest and revision**. CRAB cannot authenticate the pairing: a BOM for another manifest or revision yields plausible but wrong paths. The report records the SHA-256 of each BOM so you can check which file was used. The flag works alongside `--inventory` and `--sbom`, which link components but never derive paths: pass the same BOM with `--dependency-graph` to get paths from it. Graphs inside the scanned checkout are accepted; paths never influence fingerprints, groups, exceptions, comparison or the policy result.
+
+Each manifest-scoped dependency advisory gets `dependency_paths` with a `status` and up to eight `paths`. Every path starts at the graph's `metadata.component` and ends at the package; each node has the component's `ref`, `name` and `version`. The statuses are those of the worklist: `available`, `truncated`, `no_root`, `unmatched_component`, `ambiguous_component`, `no_path`, and `not_supplied` for an advisory whose manifest has no graph. License policy findings, container-image findings and findings without a manifest or package get no field. The top-level `dependency_graphs` list names every supplied graph with its `manifest`, `sha256` and the number of `findings` that received its evidence. A graph for a manifest that no finding records is listed with `findings: 0`; unlike `remediation --inventory`, this is not an error.
+
+The worklist limits apply per graph: eight paths, 32 components per path, 65,536 edge visits and 8,192 emitted path nodes shared by all packages of one manifest. A BOM may occupy at most 16 MiB; symbolic links are refused. Evidence that carries paths counts against a budget of 8 MiB per report (the compact JSON of each finding's evidence). Once a package's paths do not fit, its findings get `truncated` with no paths; statuses without paths, such as `not_supplied` or `unmatched_component`, are never replaced or counted; packages are visited in a fixed order, so the result is deterministic. A BOM that cannot be read or is not a valid CycloneDX graph (malformed JSON, duplicate references, more than 8,192 components or 32,768 edges, or invalid names, references or versions, including lone surrogate escapes) stops `scan` and `ci` with exit `2` and a fixed message naming the manifest, before anything is scanned and without writing a report. Every supplied graph is validated, even one for a manifest that no finding records.
+
+For the report as written, each finding's `dependency_paths` equals the `dependency_paths` of its package in `crab-risk-scan remediation report.json --inventory MANIFEST BOM.json`, unless the report budget replaced it. The direct/indirect flag of a linked inventory is still **not** a path. Paths describe installed components only: they are not call paths, do not show reachability and do not verify that upgrading a parent resolves the advisory.
 
 ## Ownership
 

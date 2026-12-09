@@ -1,4 +1,5 @@
 import { Link } from "react-router";
+import { RemediationPanel } from "../components/RemediationPanel";
 import { useState } from "react";
 import { useAuth } from "../auth/AuthContext";
 import { CategoryBars, PolicySummary, SeverityCards, TopPackages, TopRules, TrendChart } from "../components/charts";
@@ -84,6 +85,7 @@ export default function ProjectOverview() {
           ) : null}
         </Notice>
       ) : null}
+      <RemediationPanel key={project.key} project={project.key} />
       <ErrorMessage error={chooseError} />
       <ErrorMessage error={error} />
       {loading && !data ? <Loading /> : null}

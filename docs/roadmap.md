@@ -46,6 +46,10 @@ Opt-in `--image-lifecycle` adds `image_archives[].os_lifecycle` and policy v1 `g
 
 Opt-in `--image-secrets` extends `image_archives[].secrets` with complete/partial, adds `secret_coverage` and finding `image_secret`, and adds policy v1 `gates.image_secrets` and its violation identifier. Upgrade receiving servers, external report validators and policy validators before enabling the feature. Older reports remain readable but provide no image-secret evidence. Roll back producers before consumers.
 
+### Dependency path report compatibility (#42)
+
+Opt-in `--dependency-graph MANIFEST BOM.json` on `scan` and `ci` adds the optional schema-3 fields finding `dependency_paths` and top-level `dependency_graphs` ([dependency paths in scan reports](reporting.md#dependency-paths-in-scan-reports)). Without the flag, reports are unchanged. Older strict validators reject the additions, and older receiving CRAB servers return HTTP 422. **Upgrade receiving servers, external report validators and CRAB installations that run `remediation` on saved reports before passing the flag** (the report schema ships with CRAB, so upgrading the `remediation` extra alone is not enough) in scanners, workers or CI. Roll back producers before consumers. Fingerprints, groups, exceptions, comparison and policy are unchanged, and no report error reasons are added; an unreadable graph stops the scan with exit 2 instead. Older reports remain readable and simply have no paths; `remediation --inventory` still derives paths for them. Paths come only from explicitly paired graphs: a linked `--inventory` or `--sbom` never adds them, because doing so would change the default output of existing `--inventory` users for older receivers and cannot tell which manifest the BOM describes. Deriving paths without `--dependency-graph` (from a linked inventory, lockfiles or Syft output) is follow-up work.
+
 ## Decisions
 
 | Topic | Choice | Reason |
@@ -60,6 +64,7 @@ Opt-in `--image-secrets` extends `image_archives[].secrets` with complete/partia
 | Offline operation | Stage both `engines install` (version- and hash-pinned tools) and `db update` (rolling Trivy and OSV data) with network access. | Transfer the prepared runtime and cache outside the target; select the cache via `CRAB_CACHE_DIR` or `--cache-dir`. Offline flags do not replace network isolation. |
 | Isolation | Restricted environment, private working directory, timeouts and POSIX resource limits. Containers add `--network none` or an internal network. | Third-party engines parse untrusted repositories |
 | Outbound network | Optional [network policy](network.md): an operator file at a fixed system location, narrowed by `CRAB_NETWORK_POLICY` and `--network-policy`. It lists exact HTTPS origins per purpose (upload, server, git, engines, databases, analysis). CRAB connects directly, without proxies, and refuses engine traffic unless `engine_network` is `allow`. | Destinations that a checkout, flag or environment variable chooses cannot widen the operator's policy. CRAB can check only its own connections. |
+| Report analysis | Separate [analysis v1](../crab_risk_scan/schemas/analysis-v1.schema.json) document bound to the report by a findings digest; report-v3, exceptions and the policy unchanged; opt-in `analysis` extra; `analysis run` requires the preview's payload digest as consent; per-provider configuration and credentials | Model output is advisory and must never change gates. Providers differ in credentials and billing. |
 
 ## Where to find implemented behavior
 
@@ -156,4 +161,4 @@ The milestones track work across releases, not a capability matrix. For example,
 
 ## Later
 
-Open work includes [dependency reachability](https://github.com/jarhu/crab-risk-scan/issues/43) and [remediation deadlines](https://github.com/jarhu/crab-risk-scan/issues/41). A package path is not a call path, and ownership mapping is not a per-subproject policy gate. Signed reports, MCP integration and regulatory qualification were proposals in the historical comparison, not release commitments.
+Open work includes [dependency reachability](https://github.com/jarhu/crab-risk-scan/issues/43) and [remediation deadlines](https://github.com/jarhu/crab-risk-scan/issues/41). Report Analysis ([#60](https://github.com/jarhu/crab-risk-scan/issues/60)) ships the offline workflow and only a replay provider; remote providers ([#61](https://github.com/jarhu/crab-risk-scan/issues/61) to [#66](https://github.com/jarhu/crab-risk-scan/issues/66)) and a proposed server and WebUI view of analyses are later work. A package path is not a call path, and ownership mapping is not a per-subproject policy gate. Signed reports, MCP integration and regulatory qualification were proposals in the historical comparison, not release commitments.

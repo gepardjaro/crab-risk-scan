@@ -177,5 +177,9 @@ def compare(base, head, kept, identified):
     matched = {k for k, count in old_counts.items() if count == 1 and new_counts[k] == 1}
     unchanged_old = {f["fingerprint"] for f, k in old_keys if k in matched}
     unchanged_new = {f["fingerprint"] for f, k in new_keys if k in matched}
-    fixed = {f["fingerprint"] for f, k in old_keys if k is not None and old_counts[k] == 1 and not new_counts[k]}
+    # A version change may still carry the same advisory. Keep the candidate
+    # actionable but never claim the old risk was fixed in that case.
+    current_advisories = {k[:4] for _, k in new_keys if k and k[0] == "package"}
+    fixed = {f["fingerprint"] for f, k in old_keys if k is not None and old_counts[k] == 1
+             and not new_counts[k] and (k[0] != "package" or k[:4] not in current_advisories)}
     return result, unchanged_old, unchanged_new, fixed

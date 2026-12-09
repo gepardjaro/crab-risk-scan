@@ -123,3 +123,31 @@ class RenderedComposeTests(unittest.TestCase):
         self.rendered.write_text("services: {web: {privileged: true}}")
         report, _ = self.scan("scan", 2)
         self.assertIn("rendered_compose_inside_target", report["container_coverage"]["compose-rendered"]["reasons"])
+
+    def test_changed_profile_is_not_a_comparable_deployment(self):
+        self.rendered.write_text("services: {web: {privileged: true}}")
+        report, _ = self.scan("scan", 1)
+        report["rendered_compose"]["profiles"] = ["debug"]
+        baseline = self.root / "different-profile.json"
+        baseline.write_text(json.dumps(report))
+        self.rendered.write_text("services: {web: {privileged: false}}")
+        policy = self.root / "new-only.json"
+        policy.write_text(json.dumps({"version": 1, "new_only": True}))
+        candidate, _ = self.scan("ci", 2, "--new-since", baseline, "--policy", policy)
+        self.assertEqual(candidate["comparison"]["rendered_compose"], "unverified")
+        self.assertEqual(candidate["comparison"]["fixed"], [])
+
+    def test_effective_override_and_interpolation_are_not_source_edits(self):
+        (self.repo / "compose.yaml").write_text(
+            "services:\n  web: {privileged: true}\n  debug: {privileged: true, profiles: [debug]}\n")
+        # This is the operator-supplied output after applying a production override
+        # and resolving an environment default. The disabled debug service is absent.
+        self.rendered.write_text("services:\n  web:\n    privileged: false\n    environment:\n"
+                                 "      TOKEN: SYNTHETIC_OVERRIDE_CANARY\n")
+        report, folder = self.scan("scan", 1)
+        self.assertEqual({f["resource"] for f in report["findings"] if f.get("framework") == "compose"},
+                         {"web", "debug"})
+        self.assertFalse(any(f.get("framework") == "compose-rendered" for f in report["findings"]))
+        self.assertEqual(report["container_coverage"]["compose-rendered"]["status"], "complete")
+        for name in ("report.json", "report.md", "report.html", "report.sarif", "report.csv"):
+            self.assertNotIn("SYNTHETIC_OVERRIDE_CANARY", (folder / name).read_text(encoding="utf-8"))

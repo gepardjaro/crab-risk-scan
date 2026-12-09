@@ -78,3 +78,49 @@ class RuntimeBenchTests(unittest.TestCase):
         assert hit["ownership"]["owners"] == ["@ops/team"]
         assert "CANARY" not in json.dumps(result.report)
         assert result.report["container_coverage"]["runtime-bench"]["status"] == "complete"
+
+    def test_malformed_complete_baseline_is_not_comparable(self):
+        import copy
+        path = self.tmp_path / "bench.json"
+        path.write_text(json.dumps(evidence()), encoding="utf-8")
+        report = {"findings": [], "errors": [], "container_coverage": {}}
+        runtime_bench.collect(([path], "host:a", ("2.2", "5.4"), 30), report, now=1800000000)
+        self.assertTrue(runtime_bench.comparable(report, report))
+        for field, value in (("expected", ["2.2", "2.2", "5.4"]), ("reasons", ["runtime_bench_stale"])):
+            malformed = copy.deepcopy(report)
+            malformed["runtime_assessments"][0][field] = value
+            self.assertFalse(runtime_bench.comparable(malformed, report))
+
+    def test_duplicate_json_keys_and_oversized_input(self):
+        path = self.tmp_path / "hostile.json"
+        path.write_text('{"dockerbenchsecurity":"1.6.0","dockerbenchsecurity":"CANARY"}')
+        with self.assertRaisesRegex(runtime_bench.BenchError, "^runtime_bench_malformed$"):
+            runtime_bench.read(path)
+        with path.open("wb") as stream:
+            stream.truncate(runtime_bench.LIMIT + 1)
+        with self.assertRaisesRegex(runtime_bench.BenchError, "^runtime_bench_size_limit$"):
+            runtime_bench.read(path)
+
+    def test_runtime_baseline_isolated_by_host_and_source(self):
+        from crab_risk_scan.pipeline import ScanOptions, execute
+        from test_reports import validate
+        root = self.tmp_path / "checkout"
+        root.mkdir()
+        path = self.tmp_path / "bench.json"
+        now = int(time.time())
+        path.write_text(json.dumps(evidence(now)), encoding="utf-8")
+        def scan(identity, baseline=None):
+            return validate(execute(ScanOptions(root, engines="none",
+                repository="https://git.example/team/repo", new_since=baseline,
+                runtime_bench=([path], identity, ("2.2", "5.4"), 30))).report)
+        base = scan("host:a")
+        baseline = self.tmp_path / "baseline.json"
+        baseline.write_text(json.dumps(base), encoding="utf-8")
+        same = scan("host:a", baseline)
+        self.assertEqual(same["comparison"]["runtime_bench"], "comparable")
+        self.assertEqual(same["comparison"]["unchanged"], 1)
+        other = scan("host:b", baseline)
+        self.assertEqual(other["comparison"]["runtime_bench"], "unverified")
+        self.assertEqual(other["comparison"]["new"], 1)
+        self.assertEqual(other["comparison"]["fixed"], [])
+        self.assertEqual(len(other["comparison"]["unverified"]), 1)

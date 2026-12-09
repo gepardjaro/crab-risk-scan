@@ -59,7 +59,8 @@ class ImageComparisonTests(unittest.TestCase):
     def test_upgrade_still_vulnerable_and_removed_config(self):
         report = self.compare(image_report(), image_report("b", package="1.1", root=False))
         self.assertEqual(report["comparison"]["new"], 1)
-        self.assertEqual(len(report["comparison"]["fixed"]), 2)
+        self.assertEqual(len(report["comparison"]["fixed"]), 1)
+        self.assertEqual(len(report["comparison"]["unverified"]), 1)
         self.assertEqual(exit_status(report), 1)
 
     def test_clean_candidate_can_verify_fix(self):
@@ -165,3 +166,11 @@ class ImageComparisonTests(unittest.TestCase):
             db.write_bytes(b"changed")
             self.assertNotEqual(before, image_comparison.database_identity(cache, target))
             self.assertIsNone(image_comparison.database_identity(cache, root))
+
+    def test_reused_tag_does_not_hide_new_advisory(self):
+        base, head = image_report(name="example/app:latest"), image_report("b", name="example/app:latest")
+        head["findings"][-1]["rule"] = "CVE-2025-9999"
+        report = self.compare(base, head)
+        self.assertEqual(report["comparison"]["new"], 1)
+        self.assertEqual(report["comparison"]["unchanged"], 1)
+        self.assertEqual(exit_status(report), 1)

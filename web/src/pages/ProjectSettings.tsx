@@ -1,4 +1,5 @@
 import { useState, type FormEvent } from "react";
+import { RemediationSettings } from "../components/RemediationPanel";
 import { useNavigate } from "react-router";
 import type { CreatedToken, ProjectRole, TokenScope } from "../api/types";
 import { useAuth } from "../auth/AuthContext";
@@ -345,6 +346,7 @@ export default function ProjectSettings() {
     <div>
       <h2>Settings</h2>
       <Details />
+      <RemediationSettings />
       <Members />
       <ProjectTokens />
     </div>

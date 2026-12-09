@@ -51,7 +51,7 @@ Built-in checks read regular UTF-8 files of up to 1 MiB and skip symlinks and co
 | Entity | Identity and purpose |
 |---|---|
 | Import | Ordinal, producer, origin (engine, report or manifest), version, rule pack and status. Skipped and failed entries carry a reason. |
-| Observation | Producer, rule or advisory, category, kind, normalized and original severity, location and a line-independent fingerprint. Optional evidence includes CWE, CVSS, fixed version, risk type, EPSS, KEV, package, image digest and help URI. |
+| Observation | Producer, rule or advisory, category, kind, normalized and original severity, location and a line-independent fingerprint. Optional evidence includes CWE, CVSS, fixed version, risk type, EPSS, KEV, package, image digest, help URI and manifest-scoped dependency paths from a supplied CycloneDX graph. |
 | Group | Observation fingerprints, revision, mapping version and highest severity |
 | Component | A CycloneDX component with licenses, direct-dependency status and linked observations |
 
@@ -64,6 +64,8 @@ Exact duplicates within a producer share an observation. Rule equivalence maps c
 Policy evaluation runs in this order: rule profile (disabled rules, severity overrides), license findings from the inventory, exceptions, comparison with a base report, then gates. Gates cover the severity threshold, secrets, malicious packages, KEV, EPSS, licenses, per-severity counts and new findings only. Exceptions carry a status (accepted, false positive or not affected with a VEX justification), a reviewer, a reason, an optional ticket and an optional expiry. Expired exceptions stop suppressing. Unmatched exceptions are reported as stale.
 
 Recorded errors take precedence over a policy failure (exit 2). Optional engines or parsers skipped in `auto` can leave coverage incomplete without an error. Exit status 1 means the policy failed, and 0 means it passed within the measured coverage. Renderers turn one schema 3 report into every export format. See [reporting](reporting.md).
+
+Optional Report Analysis lives in `crab_risk_scan/analysis/` and runs only through the `analysis` commands. It reads a saved report and the scanned checkout as untrusted input, rechecks each finding's fingerprint against the current source, and writes a separate analysis v1 document bound to the report by a findings digest. It never changes the report, its severities, suppressions, exceptions or policy result, and `scan`, `ci`, `report` and `gate` load only its standard-library command registration, never a provider. Only the offline replay provider ships, so it opens no connection in this release. See [Report Analysis](analysis.md).
 
 ## Server
 
