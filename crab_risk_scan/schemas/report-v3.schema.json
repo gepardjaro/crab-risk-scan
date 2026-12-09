@@ -245,6 +245,16 @@
       "allOf": [{"if": {"properties": {"status": {"const": "unknown"}}},
                  "then": {"required": ["reason"]}, "else": {"required": ["base_digest"]}}]
     },
+    "osLifecycle": {
+      "type": "object", "additionalProperties": false, "required": ["status", "source", "as_of", "evaluated_on"],
+      "properties": {"status": {"enum": ["supported", "eol", "unknown"]}, "source": {"$ref": "#/$defs/identifier"},
+        "as_of": {"$ref": "#/$defs/date"}, "evaluated_on": {"$ref": "#/$defs/date"},
+        "family": {"$ref": "#/$defs/identifier"}, "version": {"$ref": "#/$defs/identifier"},
+        "end_of_support": {"$ref": "#/$defs/date"}, "days_remaining": {"type": "integer"},
+        "reason": {"enum": ["os_identity_unknown", "lifecycle_data_stale", "os_release_not_listed"]}},
+      "allOf": [{"if": {"properties": {"status": {"const": "unknown"}}}, "then": {"required": ["reason"]},
+                 "else": {"required": ["family", "version", "end_of_support", "days_remaining"]}}]
+    },
     "imageArchive": {
       "type": "object", "additionalProperties": false, "required": ["input"],
       "oneOf": [{"required": ["error"]}, {"required": ["image_digest", "identity", "platform", "configuration", "packages", "secrets", "sbom"]}],
@@ -261,6 +271,7 @@
         "base": {"$ref": "#/$defs/imageBase"},
         "package_input": {"$ref": "#/$defs/position"},
         "packages": {"enum": ["skipped", "complete", "failed", "partial"]},
+        "os_lifecycle": {"$ref": "#/$defs/osLifecycle"},
         "secrets": {"const": "unsupported"},
         "sbom": {"enum": ["skipped", "complete", "failed"]}
       }
@@ -560,7 +571,7 @@
             "additionalProperties": false,
             "required": ["gate", "count"],
             "properties": {
-              "gate": {"type": "string", "pattern": "^(severity|secrets|malicious|kev|epss|licenses|image_origin:(inherited|build_changed|application|unknown)|max:(critical|high|medium|low|info|unknown))(?!\\n)$"},
+              "gate": {"type": "string", "pattern": "^(severity|secrets|malicious|kev|epss|licenses|image_eol|image_origin:(inherited|build_changed|application|unknown)|max:(critical|high|medium|low|info|unknown))(?!\\n)$"},
               "count": {"type": "integer", "minimum": 0},
               "limit": {"type": "integer", "minimum": 0}
             }

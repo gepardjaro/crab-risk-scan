@@ -46,6 +46,10 @@ Reports using `--docker-bench` add optional schema-3 `runtime_assessments`, `con
 
 Opt-in `--image-reference-policy` adds schema-3 `container_coverage.image-references` and finding `image_reference` fields. Upgrade receiving servers and external validators before enabling it. Existing reports remain readable; historical reports do not establish this policy coverage.
 
+### OS lifecycle compatibility (#80)
+
+Opt-in `--image-lifecycle` adds `image_archives[].os_lifecycle` and policy v1 `gates.image_eol` with its corresponding violation. Upgrade receiving schema-3 validators, servers and policy validators before enabling these options. Older reports remain readable; they cannot establish lifecycle coverage.
+
 ## Decisions
 
 | Topic | Choice | Reason |

@@ -14,7 +14,7 @@ from .compose import (DEFAULT_ADMIN_PORTS, ComposeSettings, inspect_compose, is_
                       parse_hardening)
 from .evidence import LEVELS, token
 from .image_config import prepare_image
-from . import image_comparison, image_reference_policy
+from . import image_comparison, image_lifecycle, image_reference_policy
 from .image_provenance import DIGEST as IMAGE_DIGEST, base_evidence
 from .image_targets import Inventory
 from .jinja import inspect_jinja
@@ -83,6 +83,7 @@ class ScanOptions:
     keep_raw: Path | None = None
     runtime_bench: tuple | None = None
     image_reference_policy: Path | None = None
+    image_lifecycle: Path | None = None
 
 
 @dataclass
@@ -367,6 +368,8 @@ def add_scan_arguments(parser):
                         help="local trusted base archive for layer attribution (requires --base-image-digest)")
     parser.add_argument("--base-image-digest", metavar="SHA256",
                         help="expected immutable manifest digest or Docker config ID of the base")
+    parser.add_argument("--image-lifecycle", type=Path, metavar="FILE",
+                        help="trusted offline OS lifecycle snapshot outside the checkout")
     parser.add_argument("--image-reference-policy", type=Path, metavar="FILE",
                         help="trusted offline image reference policy JSON outside the checkout")
     parser.add_argument("--discover-images", action="store_true",
@@ -511,7 +514,7 @@ def options_from_args(args):
         image_archive=args.image_archive, image_select=args.image_select,
         base_image=args.base_image, base_image_digest=args.base_image_digest,
         discover_images=args.discover_images, image_sbom=args.image_sbom,
-        image_reference_policy=args.image_reference_policy,
+        image_reference_policy=args.image_reference_policy, image_lifecycle=args.image_lifecycle,
         inventory=args.inventory, sbom_formats=_sbom_formats(args), policy=args.policy,
         exceptions=args.exceptions, fail_on=args.fail_on, new_since=args.new_since, epss=args.epss,
         kev=args.kev, offline=args.offline, cache_dir=args.cache_dir, engine_paths=paths,
@@ -545,6 +548,7 @@ def _archives(options, work, local, images, inputs):
     paths = options.image_archive or []
     if isinstance(paths, Path):
         paths = [paths]
+    lifecycle = image_lifecycle.load(options.image_lifecycle, options.directory) if options.image_lifecycle else None
     packages = "trivy-image" in engines.selected(options.engines)
     unique = {}
     if paths and work.resolve().is_relative_to(options.directory.resolve()):
@@ -553,7 +557,8 @@ def _archives(options, work, local, images, inputs):
         paths = []
     for ordinal, path in enumerate(paths, 1):
         output = work / f"image-{ordinal}.tar" if packages or options.image_sbom else None
-        image, error = prepare_image(path, selector=options.image_select, output=output)
+        probe = image_lifecycle.OSProbe() if lifecycle else None
+        image, error = prepare_image(path, selector=options.image_select, output=output, observer=probe)
         if error:
             if output:
                 output.unlink(missing_ok=True)
@@ -576,6 +581,10 @@ def _archives(options, work, local, images, inputs):
                "sbom": "skipped"}
         row["repository_names"] = image_comparison.names(image.tags)
         row["layers"] = list(image.layers)
+        if lifecycle:
+            row["os_lifecycle"] = image_lifecycle.assess(image, probe, lifecycle)
+            if row["os_lifecycle"]["status"] == "unknown":
+                local["errors"].append({"producer": "crab", "reason": "image_os_lifecycle_unknown"})
         if options.base_image is not None:
             base, base_error = prepare_image(options.base_image, selector=options.base_image_digest)
             row["base"] = base_evidence(image, base, options.base_image_digest)
@@ -628,6 +637,10 @@ def execute(options):
 
     Raises netpolicy.PolicyError or PolicyDenied (both ValueError) before any engine starts when
     the network policy is invalid or refuses an online scan."""
+    if options.image_lifecycle is not None:
+        if not options.image_archive:
+            raise ValueError("--image-lifecycle requires at least one local image archive")
+        image_lifecycle.load(options.image_lifecycle, options.directory)
     if options.image_reference_policy is not None:
         image_reference_policy.load(options.image_reference_policy, options.directory)
     if not options.offline:
