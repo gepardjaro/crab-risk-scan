@@ -83,7 +83,8 @@ def builtin(local, root, sources):
                          fingerprint=hit["fingerprint"])
         elif "image_reference" in hit:
             entry.update(image_reference=hit["image_reference"],
-                         _identity=[hit["reference_context"], hit["image_reference"]["reason"]])
+                         _identity=[hit["reference_context"], hit["image_reference"]["reason"],
+                                    hit["resolved_reference"]])
         elif "resource" in hit:
             entry.update(framework="compose", resource=hit["resource"], _identity=hit["resource"])
         if hit["rule"] in BUILTIN_CWE:
