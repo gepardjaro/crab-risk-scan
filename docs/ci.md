@@ -13,7 +13,7 @@ crab-risk-scan ci . --policy .crab/policy.json --exceptions .crab/exceptions.jso
 | Flag | Default | Effect |
 |---|---|---|
 | `--output-dir DIR` | `crab-results` | Artifact folder |
-| `--server URL` | none | CRAB server base URL. Enables connected mode and requires `--project`. Must use `https`, except for a loopback address, because the bearer token would otherwise cross the network unencrypted. |
+| `--server URL` | none | CRAB server base URL. Enables connected mode and requires `--project`. Must use `https`, except for a loopback address (`localhost`, a `*.localhost` name, `127.0.0.1` or `::1`), because the bearer token would otherwise cross the network unencrypted. |
 | `--project KEY` | none | Server project that receives the scan |
 | `--token TOKEN` | `CRAB_TOKEN` | API token with the `scan:upload` scope. Prefer the environment variable, because command lines appear in process listings. |
 | `--annotations N` | 50 | Maximum number of unsuppressed findings shown as annotations or console lines |
@@ -109,7 +109,7 @@ Connected mode sends `POST /api/v1/projects/{key}/scans` to the server with the 
 |---|---|
 | Token | `--token` or `CRAB_TOKEN`, sent only as `Authorization: Bearer`. Never printed or recorded. |
 | Redirects | Not followed, so the token cannot be forwarded to another location |
-| Plain HTTP | Refused unless the host is a loopback address, because the token would cross the network unencrypted. Under a network policy, only numeric loopback addresses listed in the policy. |
+| Plain HTTP | Refused unless the host is `localhost`, a `*.localhost` name, `127.0.0.1` or `::1`, because the token would cross the network unencrypted. `worker` is stricter and treats `*.localhost` names as remote. Under a network policy, only numeric loopback addresses listed in the policy. |
 | Network policy | Checked before connecting. A refused upload has `reason: network_policy` and is handled like any failed upload. |
 | Size | The report and SBOM are limited to 32 MiB each, matching the server |
 | Failure | A warning on stderr and in the platform's warning channel. `--require-upload` turns it into exit 2. |

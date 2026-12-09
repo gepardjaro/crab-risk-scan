@@ -44,7 +44,7 @@ docker compose up -d --build api
 docker compose exec api crab-risk-scan admin set-password admin  # if CRAB_ADMIN_PASSWORD was unset
 docker compose exec api crab-risk-scan admin create-token compose-workers --scope worker --output-file /var/lib/crab/worker.token
 export CRAB_WORKER_TOKEN="$(docker compose exec -T api cat /var/lib/crab/worker.token)"
-docker compose up -d worker
+docker compose up -d --build worker
 ```
 
 The worker network is internal. For the default Compose project `crab`, build the worker and seed its cache from a connected host: `docker compose build worker`, then `docker run --rm --network bridge -v crab_crab-cache:/opt/crab/cache crab-risk-scan:local db update`. If you override the Compose project name, substitute its cache volume. Alternatively use `docker compose build --build-arg PREFETCH_DB=true worker` before creating a fresh cache volume; an existing volume masks the image's cache. Git jobs need a network that reaches the allow-listed Git host, `--allow-git` on the worker command and the host in `CRAB_GIT_HOSTS`. `CRAB_WORKERS` sets the number of worker replicas. The worker service sets `init: true` so that processes orphaned by a killed scan are reaped; give workers started another way an init too (`docker run --init`).
@@ -120,12 +120,16 @@ A token created through the API stays valid only while its creator is active and
 ## Workers
 
 ```sh
-crab-risk-scan worker --server https://crab.example.com --token "$CRAB_WORKER_TOKEN" \
+crab-risk-scan worker --server https://crab.example.com \
     --scan-root /srv/repos [--allow-git] [--git-host HOST[:PORT] ...] [--name NAME] [--poll-interval 10] \
-    [--timeout 3600] [--once] [--engine-manifest FILE] [--network-policy FILE ...]
+    [--timeout 3600] [--once] [--engine-manifest FILE] [--network-policy FILE ...] [--allow-insecure-server]
 ```
 
-Under a [network policy](network.md), the server origin needs the `server` purpose and git sources need `git`. A refused server stops the worker at startup with exit 2, and a refused git source fails the job before name resolution. The worker passes its `--network-policy` files to each scan. The Compose worker reaches the API at `http://api:8080`, which a policy refuses: plain http is allowed only for numeric loopback addresses. Under a policy, give the worker an HTTPS endpoint.
+The worker reads its token from the `CRAB_WORKER_TOKEN` environment variable, which keeps it out of process listings; `--token` exists but exposes the token on the command line.
+
+`--server` must use https unless it is a loopback address (`localhost`, `127.0.0.1` or `::1`) and must not contain credentials; otherwise the worker exits 2 at startup without contacting the server. Other `*.localhost` names count as remote because the system resolver may send them to DNS, while bare `localhost` normally resolves from the hosts file. `ci --server` keeps its older rule and still accepts `*.localhost` names over plain http. `--allow-insecure-server` lifts the https rule for a trusted private network and prints a warning, but it does not bypass a network policy. The rule looks only at `--server`: without a network policy the worker honours `HTTP_PROXY`, so a loopback URL can still reach the server through a plain-http proxy. Clear the proxy variables or set `NO_PROXY` for the server host, or use a network policy, which disables proxies.
+
+Under a [network policy](network.md), the server origin needs the `server` purpose and git sources need `git`. A refused server stops the worker at startup with exit 2, and a refused git source fails the job before name resolution. The worker passes its `--network-policy` files to each scan. The Compose worker reaches the API at `http://api:8080` on the internal `workers` network and passes `--allow-insecure-server` for it. A policy still refuses that URL: plain http is allowed only for numeric loopback addresses. Under a policy, give the worker an HTTPS endpoint.
 
 The worker uses only the standard library. Each job runs this command in a private temporary directory, so the target never lands on the Python import path:
 
@@ -147,7 +151,7 @@ The worker never passes `--keep-raw`. Exit 0, 1 or 2 with a report completes the
 | Lease | `CRAB_LEASE_SECONDS`. The worker sends heartbeats every third of the lease. |
 | Lost worker | Expired leases return the job to the queue until `CRAB_JOB_MAX_ATTEMPTS`, then the job fails |
 | Cancellation and timeout | Cancelling a running job makes the next heartbeat stop the scan subprocess. The worker sends SIGTERM, so the scan stops its engine and removes its workspaces, and kills the scan after 15 seconds or when the wait is interrupted. On Windows it kills the scan's process tree, engines included, at once. The scan's `TMPDIR`, `TMP` and `TEMP` point inside the job's temporary directory, so the worker removes what a killed scan left behind. When the scan is killed after the grace period or dies, its engine guard kills the engine within milliseconds; the worker logs a job directory it could not remove. On Windows a scan that dies on its own still leaves its engine running. |
-| Path sources | Must stay inside `CRAB_SCAN_ROOTS` on the server and inside `--scan-root` (or `CRAB_SCAN_ROOTS`) on the worker. Jobs and schedules created by non-admins must also stay inside the project's `scan_path`, which only admins set; without one they are rejected. UNC and device paths are rejected. A path must first lie lexically inside a root, as configured or as resolved (temporary folders are reached through aliases such as macOS `/var` and Windows 8.3 short names); only then is it resolved, and the result must stay inside the resolved root, which catches symlink escapes. |
+| Path sources | Must stay inside `CRAB_SCAN_ROOTS` on the server and inside `--scan-root` (or `CRAB_SCAN_ROOTS`) on the worker. Jobs created by non-admins, and schedule sources last set by a non-admin, must also stay inside the project's `scan_path`, which only admins set; without one they are rejected. A schedule edit that re-sends the stored source keeps its owner ([schedules API](api.md#schedules)). UNC and device paths are rejected. A path must first lie lexically inside a root, as configured or as resolved (temporary folders are reached through aliases such as macOS `/var` and Windows 8.3 short names); only then is it resolved, and the result must stay inside the resolved root, which catches symlink escapes. |
 | Git sources | http or https URLs without credentials whose host is listed in `CRAB_GIT_HOSTS`. Only workers started with `--allow-git` receive them. `--git-host` (default `CRAB_GIT_HOSTS`) restricts hosts on the worker when set. The worker resolves the host, refuses loopback, link-local, unspecified, multicast and reserved addresses, and pins git to the checked address. Git runs with a minimal environment, no credential helpers, redirects, LFS filters, submodules, hooks or symlinks, and only the http and https protocols. Job logs contain a failure category, never git's output. |
 | Stop | SIGTERM finishes the current job, then exits |
 
