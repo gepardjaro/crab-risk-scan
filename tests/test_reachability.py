@@ -603,7 +603,7 @@ class DeterminismTests(Case):
 
     def test_long_lines_and_chains_stay_linear(self):
         line = "é = 1; " + "widgetlib.parse(é); " * 20000
-        chain = "import widgetlib\nwidgetlib" + ".parse" * 2000 + "()\n"  # Python 3.11 cannot parse 3000+
+        chain = "import widgetlib\nwidgetlib" + ".parse" * 500 + "()\n"  # deeper chains exceed the parser limit on Python 3.11 and Windows
         found = self.evidence({"main.py": "import widgetlib\n" + line + "\n", "chain.py": chain})
         self.assertEqual((found["status"], found["call_count"]), ("observed", 20000))
         self.assertEqual([c["column"] for c in found["calls"][:2]], [8, 28])
