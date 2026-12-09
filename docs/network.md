@@ -9,7 +9,7 @@ CRAB opens network connections for a few operations: connected-mode uploads, wor
 | `git` | `worker --allow-git` | Git fetch of a job's source |
 | `engines` | `engines install` | Release assets and Checkov's upstream wheel, SHA-256 verified |
 | `databases` | `db update` | OSV database archives |
-| `analysis` | none yet | Reserved for report analysis providers. Nothing sends data for it today. |
+| `analysis` | none yet | Reserved for remote Report Analysis providers ([#61](https://github.com/jarhu/crab-risk-scan/issues/61) to [#66](https://github.com/jarhu/crab-risk-scan/issues/66)). `analysis run` ships only the offline replay provider and opens no connection; it already loads the network policy and refuses a remote provider under an offline policy, or when the policy does not allow its origin, before any request. |
 
 Engines open their own connections: `--online` scans, the Trivy database update and pip. CRAB cannot see where they connect, so a policy refuses them unless it sets `engine_network` to `allow` (see [engine traffic](#engine-traffic-and-isolation)).
 
