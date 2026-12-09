@@ -107,3 +107,20 @@ class ImageProvenanceTests(unittest.TestCase):
         self.assertEqual(hit["image_layer"]["index"], 1)
         self.assertEqual(report["policy"]["violations"], [{"gate": "image_origin:build_changed", "count": 1}])
         self.assertNotIn("SYNTHETIC_HISTORY_CANARY", json.dumps(report))
+
+    def test_squashed_archive_cannot_inherit_base_attribution(self):
+        path = self.root / "squashed.tar"
+        merged = _layer_tar(_entry("app/metadata", raw=b"version-two"))
+        image(path, [merged], [{}])
+        candidate, error = prepare_image(path)
+        self.assertIsNone(error)
+        base = base_evidence(candidate, self.base, self.base_digest)
+        self.assertEqual(base["reason"], "base_not_prefix")
+        matched = evidence(candidate, {"DiffID": candidate.layers[0]["diff_id"]}, "os-pkgs")
+        self.assertEqual(classify(matched, base)["status"], "unknown")
+
+    def test_wrong_base_digest_cannot_assign_owner(self):
+        base = base_evidence(self.candidate, self.base, "sha256:" + "0" * 64)
+        self.assertEqual(base["reason"], "base_identity_mismatch")
+        layer = evidence(self.candidate, {"DiffID": self.candidate.layers[0]["diff_id"]}, "os-pkgs")
+        self.assertEqual(classify(layer, base)["suggested_owner"], "unassigned")

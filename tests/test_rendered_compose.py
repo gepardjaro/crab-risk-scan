@@ -123,3 +123,16 @@ class RenderedComposeTests(unittest.TestCase):
         self.rendered.write_text("services: {web: {privileged: true}}")
         report, _ = self.scan("scan", 2)
         self.assertIn("rendered_compose_inside_target", report["container_coverage"]["compose-rendered"]["reasons"])
+
+    def test_changed_profile_is_not_a_comparable_deployment(self):
+        self.rendered.write_text("services: {web: {privileged: true}}")
+        report, _ = self.scan("scan", 1)
+        report["rendered_compose"]["profiles"] = ["debug"]
+        baseline = self.root / "different-profile.json"
+        baseline.write_text(json.dumps(report))
+        self.rendered.write_text("services: {web: {privileged: false}}")
+        policy = self.root / "new-only.json"
+        policy.write_text(json.dumps({"version": 1, "new_only": True}))
+        candidate, _ = self.scan("ci", 2, "--new-since", baseline, "--policy", policy)
+        self.assertEqual(candidate["comparison"]["rendered_compose"], "unverified")
+        self.assertEqual(candidate["comparison"]["fixed"], [])

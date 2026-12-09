@@ -204,7 +204,9 @@ def comparable(base, head):
                     or c["id"] in checked or c.get("result") not in ("PASS", "WARN", "INFO", "NOTE")):
                 return None
             checked[c["id"]] = c["result"]
-        if not all(checked.get(c) in ("PASS", "WARN") for c in expected_ids):
+        if len(set(expected_ids)) != len(expected_ids) or not all(checked.get(c) in ("PASS", "WARN") for c in expected_ids):
+            return None
+        if row.get("reasons") != []:
             return None
         return row["target"], tuple(sorted(expected_ids)), tuple(sorted(checked))
     old, new = record(base), record(head)
