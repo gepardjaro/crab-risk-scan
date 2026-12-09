@@ -2,11 +2,11 @@
 
 **The open-source security scanner with claws.**
 
-CRAB is an offline-first security scanning platform. One scanning core runs source-code checks, secret detection, infrastructure checks, dependency and container advisories, and SBOM generation for a local repository snapshot. It ranks findings, removes repeated observations, preserves their origin and applies a reviewed policy. The same core serves three interfaces: a local CLI, a CI runner and a self-hosted WebUI. None of them needs a hosted service or sends source code out of your environment.
+CRAB scans a local repository snapshot for source-code risks, exposed credentials, infrastructure misconfigurations and dependency advisories. It can also generate a software bill of materials (SBOM). The CLI, CI runner and self-hosted WebUI use the same scanning core. No hosted service is required. Uploads and online engines are optional; use network isolation when scanning untrusted code.
 
 ## Quick start
 
-Use Python 3.11 or newer. From this checkout:
+Use Python 3.11 or newer. These commands describe this checkout. For an installed release, consult the documentation at its [tag](https://github.com/jarhu/crab-risk-scan/releases) and the installed command’s `--help`. From this checkout:
 
 ```sh
 python -m pip install .
@@ -27,7 +27,7 @@ crab-risk-scan db update --cache-dir "$CRAB_CACHE_DIR"
 
 The [engine lock](crab_risk_scan/engines.lock.json) pins release assets by SHA-256; Bandit and Checkov use separate hash-locked wheel lists. The database contents roll independently. Transfer the prepared runtime and the **whole cache** to the offline host, outside the target checkout. Use a matching platform and installation paths (the pip-engine launchers reference their virtual environments), or transfer a scanner image built with `PREFETCH_DB=true`. Point `CRAB_ENGINE_DIR` and `CRAB_CACHE_DIR` at the transferred directories; `--cache-dir` overrides the cache location.
 
-Run `crab-risk-scan scan /path/to/checkout --sbom --output-dir crab-results` from a trusted directory. Scans use offline flags by default; use `--network none` with the container to enforce isolation. A [network policy](docs/network.md) limits the uploads, worker calls and downloads that CRAB itself makes to listed HTTPS destinations, or refuses them. The default `--engines auto` skips missing engines; use `--engines all` or name required engines to fail on a missing applicable engine. An installed database-backed engine missing its required offline database fails the scan (exit 2), even in `auto`. Exit 0 means the policy passed, 1 that it failed, 2 that the scan is incomplete. The SQL, Mojo, Jinja and Compose checks need the `pinch`, `templates` and `compose` extras (Mojo also `--mojo-grammar`); without them `auto` records those files as skipped (`parser_coverage`, or `container_coverage` for Compose) and `--engines all` exits 2. Without PyYAML, `--compose-hardening`, `--discover-images` or a `--compose-admin-ports` list other than `none` or the default list also exits 2, because those flags request Compose results. See [installation and engine selection](docs/integrations.md) and the [0.3.0 release decision](docs/release-0.3.0.md).
+Run `crab-risk-scan scan /path/to/checkout --sbom --output-dir crab-results` from a trusted directory. Scans use offline flags by default; use `--network none` with the container to enforce isolation. A [network policy](docs/network.md) limits the uploads, worker calls and downloads that CRAB itself makes to listed HTTPS destinations, or refuses them. The default `--engines auto` skips missing engines; use `--engines all` or name required engines to fail on a missing applicable engine. An installed database-backed engine missing its required offline database fails the scan (exit 2), even in `auto`. Exit 0 means the policy passed, 1 that it failed, 2 that the scan is incomplete. The SQL, Mojo, Jinja and Compose checks need the `pinch`, `templates` and `compose` extras (Mojo also `--mojo-grammar`); without them `auto` records those files as skipped (`parser_coverage`, or `container_coverage` for Compose) and `--engines all` exits 2. Without PyYAML, `--compose-hardening`, `--discover-images` or a `--compose-admin-ports` list other than `none` or the default list also exits 2, because those flags request Compose results. See [installation and engine selection](docs/integrations.md).
 
 ## Execution modes
 
@@ -41,6 +41,7 @@ Run `crab-risk-scan scan /path/to/checkout --sbom --output-dir crab-results` fro
 |---|---|---|
 | `scan DIRECTORY [options]` | Run built-in rules and installed engines, import saved reports, link or generate an SBOM, apply the policy, write reports. `--keep-raw DIR` keeps the raw engine reports privately for [debugging](docs/integrations.md#keeping-raw-engine-reports). | 0 policy passed, 1 policy failed, 2 incomplete |
 | `report REPORT.json --output FILE` | Render a saved report in another format | 0 success, 2 failure |
+| `remediation REPORT.json --format json\|markdown [--inventory MANIFEST BOM.json]` | Group saved dependency findings into [remediation actions](docs/reporting.md#dependency-remediation-worklist) without rescanning. Requires the `remediation` extra (included in the scanner image). | 0 success, 2 failure |
 | `gate REPORT.json [--policy FILE] [--exceptions FILE]` | Re-evaluate the policy for a saved report | 0, 1 or 2 as for `scan` |
 | `engines` and `engines install --dest DIR [--manifest FILE]` | List engines and versions, or install the pinned engines. `--manifest` records the installed files; `engines --engine-manifest FILE` verifies them. | 0 success, 2 failure |
 | `db update` | Prepare the Trivy and OSV-Scanner offline databases | 0 success, 2 failure |
@@ -67,7 +68,7 @@ To look up a finding by its rule ID, see the [detection rule reference](docs/det
 
 ## Policy and exceptions
 
-A versioned policy file sets the severity threshold and gates for secrets, malicious packages, known exploited vulnerabilities, EPSS scores, denied licenses, per-severity counts and new findings only. By default unsuppressed review signals count (`include_review: true`); setting it to `false` leaves them in the report but excludes them from gates. A versioned exceptions file records reviewed findings as accepted, false positive or not affected, with a reviewer, reason, optional ticket and optional expiry. Source fingerprints survive unrelated line shifts. Credential exceptions additionally require readable source and a project-specific key; expired and unmatched exceptions are reported. A `--new-since` baseline counts only when it names the same repository URL and directory as the scan. See [integrations and policy](docs/integrations.md).
+A versioned policy file sets the severity threshold and gates for secrets, malicious packages, known exploited vulnerabilities, EPSS scores, denied licenses, per-severity counts and new findings only. By default unsuppressed review signals count (`include_review: true`); setting it to `false` leaves them in the report but excludes them from gates. A versioned exceptions file records reviewed findings as accepted, false positive or not affected, with a reviewer, reason, optional ticket and optional expiry. Source fingerprints survive unrelated line shifts. Expired and unmatched exceptions are reported. Credential exceptions require readable, unchanged source lines and the same project-specific `CRAB_CREDENTIAL_KEY` in each scan; see [credential identity and its limits](docs/integrations.md#credential-identity). A `--new-since` baseline counts only when it names the same repository URL and directory as the scan. See [integrations and policy](docs/integrations.md).
 
 ```sh
 crab-risk-scan scan . --repository https://git.example.com/team/app --policy crab-policy.json --exceptions crab-exceptions.json --new-since main-report.json --epss epss.csv.gz --kev kev.json
@@ -91,7 +92,7 @@ For offline container checks, install `crab-risk-scan[compose]` (included in the
 `crab-risk-scan scan ./checkout --engines none --image-archive ./image.oci.tar`.
 See the [container detection rules and limits](docs/detection-rules.md). Omit the archive for source checks only. See [offline image discovery and scanning](docs/integrations.md#offline-image-discovery-and-archive-scanning) to require local images in CI or generate an image SBOM.
 
-[Roadmap](docs/roadmap.md) · [Gap analysis](docs/gap-analysis.md) · [Architecture](docs/architecture.md) · [Integrations](docs/integrations.md) · [Reporting](docs/reporting.md) · [CI](docs/ci.md) · [Network policy](docs/network.md) · [Server](docs/server.md) · [API](docs/api.md) · [WebUI](docs/webui.md) · [Language coverage](docs/coverage.md) · [Contributor workflows](AGENTS.md) · [Software license](LICENSE) · [Documentation license](docs/LICENSE.md)
+[Roadmap](docs/roadmap.md) · [Release decisions](docs/release-0.3.0.md) · [Architecture](docs/architecture.md) · [Integrations](docs/integrations.md) · [Reporting](docs/reporting.md) · [CI](docs/ci.md) · [Network policy](docs/network.md) · [Server](docs/server.md) · [API](docs/api.md) · [WebUI](docs/webui.md) · [Language coverage](docs/coverage.md) · [Contributor workflows](AGENTS.md) · [Software license](LICENSE) · [Documentation license](docs/LICENSE.md)
 
 ## License
 

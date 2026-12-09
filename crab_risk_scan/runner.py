@@ -353,6 +353,48 @@ def append_github_summary(path, markdown, compact):
         stream.write(text.rstrip("\n") + "\n\n")
 
 
+CREDENTIAL_KEY_CAUSES = {"missing": "CRAB_CREDENTIAL_KEY is not set",
+                         "invalid": "CRAB_CREDENTIAL_KEY is not 64 hexadecimal characters and was ignored",
+                         "present": "their source lines could not be read"}
+
+
+def credential_identity_line(report):
+    """One source-free line when credential findings lack an identity or the key was ignored."""
+    note = report.get("credential_identity")
+    if not isinstance(note, dict):
+        return None
+    count, cause = note.get("unidentified"), CREDENTIAL_KEY_CAUSES.get(note.get("key"))
+    if not isinstance(count, int) or isinstance(count, bool) or cause is None:
+        return None
+    if not count:
+        return f"Credential identity: {cause}; no credential findings were affected"
+    return (f"Credential identity: {count} credential finding{'s' * (count != 1)} without an identity "
+            f"({cause}); exceptions and baselines cannot match them")
+
+
+def _image_coverage_status(value):
+    """Return only fixed public status labels, never report-supplied text."""
+    if value == "complete":
+        return "complete"
+    if value == "partial":
+        return "partial"
+    if value == "unsupported":
+        return "unsupported"
+    return "unknown"
+
+
+def _image_coverage_line(coverage):
+    """Render fixed scope names and statuses; never log report keys, reasons or raw values."""
+    if not isinstance(coverage, dict):
+        return None
+    parts = []
+    for scope in ("filesystem", "configuration", "history", "deleted_layers"):
+        entry = coverage.get(scope)
+        status = _image_coverage_status(entry.get("status")) if isinstance(entry, dict) else "unknown"
+        parts.append(f"{scope} {status}")
+    return "Image secrets: " + ", ".join(parts)
+
+
 def summary_lines(report, *, exit_code, output_dir=None, upload=None):
     """Plain-text run summary for any CI console."""
     policy = report.get("policy", {})
@@ -367,6 +409,8 @@ def summary_lines(report, *, exit_code, output_dir=None, upload=None):
                  + (f"; violations: {violations}" if violations else ""))
     lines.append("Unsuppressed findings: " + ", ".join(f"{level} {counts[level]}" for level in LEVELS))
     lines += ownership_lines(report)
+    if credential := credential_identity_line(report):
+        lines.append(credential)
     imports = report.get("imports", [])
     done = summary.complete_inputs(imports)
     incomplete = [f"{plain(item.get('producer'))} {plain(item.get('status'))}"
@@ -387,8 +431,19 @@ def summary_lines(report, *, exit_code, output_dir=None, upload=None):
         lines.append(f"Local images: {matched} of {len(targets)} references matched")
     for image in report.get("image_archives", []):
         if "image_digest" in image:
-            lines.append(f"Image {plain(image['image_digest'])}: " + ", ".join(
-                f"{key} {plain(image[key])}" for key in ("configuration", "packages", "secrets", "sbom")))
+            lines.append(f"Image {plain(image['image_digest'])}: "
+                         f"configuration {plain(image['configuration'])}, packages {plain(image['packages'])}, "
+                         f"secrets {_image_coverage_status(image.get('secrets'))}, sbom {plain(image['sbom'])}")
+            if "secret_coverage" in image:
+                coverage_line = _image_coverage_line(image["secret_coverage"])
+                if coverage_line is not None:
+                    lines.append(coverage_line)
+            if lifecycle := image.get("os_lifecycle"):
+                lines.append(f"OS lifecycle: {plain(lifecycle.get('family', 'unknown'))} "
+                             f"{plain(lifecycle.get('version', 'unknown'))}; {plain(lifecycle['status'])}; "
+                             f"data {plain(lifecycle['source'])} as of {plain(lifecycle['as_of'])}"
+                             + (f"; support ends {plain(lifecycle['end_of_support'])} ({lifecycle['days_remaining']} days)"
+                                if "end_of_support" in lifecycle else f"; {plain(lifecycle['reason'])}"))
             if base := image.get("base"):
                 lines.append(f"Base image {plain(base['expected_digest'])}: {plain(base['status'])}"
                              + (f" ({plain(base['reason'])})" if base.get("reason") else f"; {base['prefix_layers']} inherited layers"))

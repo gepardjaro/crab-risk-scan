@@ -31,6 +31,7 @@
         "compose": {"$ref": "#/$defs/composeScope"},
         "compose-rendered": {"$ref": "#/$defs/composeScope"},
         "runtime-bench": {"$ref": "#/$defs/containerScope"},
+        "image-references": {"$ref": "#/$defs/containerScope"},
         "image-config": {"$ref": "#/$defs/containerScope"}
       }
     },
@@ -41,6 +42,14 @@
         "sql": {"$ref": "#/$defs/containerScope"},
         "mojo": {"$ref": "#/$defs/containerScope"},
         "jinja": {"$ref": "#/$defs/containerScope"}
+      }
+    },
+    "credential_identity": {
+      "type": "object", "additionalProperties": false,
+      "required": ["key", "unidentified"],
+      "properties": {
+        "key": {"enum": ["present", "missing", "invalid"]},
+        "unidentified": {"type": "integer", "minimum": 0}
       }
     },
     "imports": {"type": "array", "items": {"$ref": "#/$defs/import"}},
@@ -236,6 +245,37 @@
       "allOf": [{"if": {"properties": {"status": {"const": "unknown"}}},
                  "then": {"required": ["reason"]}, "else": {"required": ["base_digest"]}}]
     },
+    "osLifecycle": {
+      "type": "object", "additionalProperties": false, "required": ["status", "source", "as_of", "evaluated_on"],
+      "properties": {"status": {"enum": ["supported", "eol", "unknown"]}, "source": {"$ref": "#/$defs/identifier"},
+        "as_of": {"$ref": "#/$defs/date"}, "evaluated_on": {"$ref": "#/$defs/date"},
+        "family": {"$ref": "#/$defs/identifier"}, "version": {"$ref": "#/$defs/identifier"},
+        "end_of_support": {"$ref": "#/$defs/date"}, "days_remaining": {"type": "integer"},
+        "reason": {"enum": ["os_identity_unknown", "lifecycle_data_stale", "os_release_not_listed"]}},
+      "allOf": [{"if": {"properties": {"status": {"const": "unknown"}}}, "then": {"required": ["reason"]},
+                 "else": {"required": ["family", "version", "end_of_support", "days_remaining"]}}]
+    },
+    "imageSecretScope": {
+      "type": "object", "additionalProperties": false, "required": ["status", "reasons"],
+      "properties": {"status": {"enum": ["complete", "partial", "unknown"]},
+                     "reasons": {"type": "array", "uniqueItems": true, "items": {"$ref": "#/$defs/identifier"}}}
+    },
+    "imageSecretCoverage": {
+      "type": "object", "additionalProperties": false, "required": ["filesystem", "configuration", "history", "deleted_layers"],
+      "properties": {"filesystem": {"$ref": "#/$defs/imageSecretScope"}, "configuration": {"$ref": "#/$defs/imageSecretScope"},
+                     "history": {"$ref": "#/$defs/imageSecretScope"}, "deleted_layers": {"$ref": "#/$defs/imageSecretScope"}}
+    },
+    "imageSecret": {
+      "type": "object", "additionalProperties": false, "required": ["source", "detector"],
+      "properties": {"source": {"enum": ["filesystem", "deleted", "overwritten", "configuration", "history"]},
+                     "detector": {"enum": ["private-key", "github-token", "aws-access-key", "credential-assignment"]},
+                     "layer": {"type": "integer", "minimum": 0, "maximum": 255}, "member": {"$ref": "#/$defs/position"},
+                     "safe_path": {"type": "string", "maxLength": 512},
+                     "history_index": {"type": "integer", "minimum": 0, "maximum": 4095}},
+      "allOf": [{"if": {"properties": {"source": {"enum": ["filesystem", "deleted", "overwritten"]}}},
+                 "then": {"required": ["layer", "member", "safe_path"]}},
+                {"if": {"properties": {"source": {"const": "history"}}}, "then": {"required": ["history_index"]}}]
+    },
     "imageArchive": {
       "type": "object", "additionalProperties": false, "required": ["input"],
       "oneOf": [{"required": ["error"]}, {"required": ["image_digest", "identity", "platform", "configuration", "packages", "secrets", "sbom"]}],
@@ -252,7 +292,9 @@
         "base": {"$ref": "#/$defs/imageBase"},
         "package_input": {"$ref": "#/$defs/position"},
         "packages": {"enum": ["skipped", "complete", "failed", "partial"]},
-        "secrets": {"const": "unsupported"},
+        "os_lifecycle": {"$ref": "#/$defs/osLifecycle"},
+        "secrets": {"enum": ["unsupported", "complete", "partial"]},
+        "secret_coverage": {"$ref": "#/$defs/imageSecretCoverage"},
         "sbom": {"enum": ["skipped", "complete", "failed"]}
       }
     },
@@ -397,6 +439,10 @@
         "help_uri": {"$ref": "#/$defs/httpUri"},
         "confidence": {"$ref": "#/$defs/identifier"},
         "runtime_assessment": {"$ref": "#/$defs/runtimeFinding"},
+        "image_reference": {"type": "object", "additionalProperties": false, "required": ["form", "reason"],
+          "properties": {"form": {"enum": ["unknown", "implicit-latest", "explicit-latest", "tag", "digest", "tag-digest"]},
+                         "reason": {"enum": ["unresolved", "unpinned", "unapproved_registries", "unapproved_namespaces", "unapproved_images"]},
+                         "related_checkov": {"type": "array", "uniqueItems": true, "items": {"$ref": "#/$defs/fingerprint"}}}},
         "resource": {"type": "string", "maxLength": 512},
         "rendered_compose": {
           "type": "object", "additionalProperties": false, "required": ["deployment", "line"],
@@ -409,6 +455,7 @@
         "manifest": {"type": ["string", "null"], "maxLength": 4096},
         "image_digest": {"type": "string", "pattern": "^sha256:[0-9a-f]{64}(?!\\n)$"},
         "image_layer": {"$ref": "#/$defs/imageLayer"},
+        "image_secret": {"$ref": "#/$defs/imageSecret"},
         "image_origin": {"$ref": "#/$defs/imageOrigin"},
         "aliases": {"type": "array", "items": {"$ref": "#/$defs/identifier"}},
         "risk_type": {"enum": ["vulnerability", "malicious", "license"]},
@@ -547,7 +594,7 @@
             "additionalProperties": false,
             "required": ["gate", "count"],
             "properties": {
-              "gate": {"type": "string", "pattern": "^(severity|secrets|malicious|kev|epss|licenses|image_origin:(inherited|build_changed|application|unknown)|max:(critical|high|medium|low|info|unknown))(?!\\n)$"},
+              "gate": {"type": "string", "pattern": "^(severity|secrets|malicious|kev|epss|licenses|image_eol|image_secrets|image_origin:(inherited|build_changed|application|unknown)|max:(critical|high|medium|low|info|unknown))(?!\\n)$"},
               "count": {"type": "integer", "minimum": 0},
               "limit": {"type": "integer", "minimum": 0}
             }

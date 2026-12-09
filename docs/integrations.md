@@ -17,9 +17,11 @@ crab-risk-scan scan "$TARGET" --engines none --bandit bandit.json --sarif codeql
 | `auto` (default) | Runs installed engines whose file types are present. A missing engine is recorded as `skipped` with reason `not_installed`. |
 | `all` | Same selection. A missing engine is recorded as `failed`, which makes the exit status 2. |
 | `none` | Built-in rules and saved-report imports only. |
-| `NAME[,NAME]` | Runs only the named engines. A missing engine is `failed`. `trivy-image` requires `--image` or `--image-archive`. |
+| `NAME[,NAME]` | Runs only the named engines: `opengrep`, `bandit`, `gitleaks`, `checkov`, `shellcheck`, `psscriptanalyzer`, `trivy`, `trivy-image` and `osv-scanner`. `osv` is accepted for `osv-scanner`, its producer name. A missing engine is `failed`. `trivy-image` requires `--image` or `--image-archive`. `auto`, `all` and `none` cannot be combined with names. An unknown name exits 2 without a report. |
 
 An engine without matching files is `skipped` with reason `not_applicable` in every mode.
+
+The `osv` alias applies only to engine selection (`--engines`, job and schedule options, CI template inputs). `engines install --engine` and `--engine-path` take the tool name `osv-scanner`, and reports record the import with producer `osv`.
 
 | Status | Meaning | Reasons |
 |---|---|---|
@@ -129,6 +131,8 @@ CRAB validates metadata, stored blob digests where available and decoded layer D
 
 Platforms: `linux-x86_64`, `linux-aarch64`, `darwin-x86_64`, `darwin-arm64`, `windows-x86_64`. Digests come from the GitHub release asset `digest` metadata. The PSScriptAnalyzer nupkg has no GitHub digest. Its SHA-256 was recorded after the file matched the PowerShell Gallery SHA-512 package hash.
 
+Bandit 1.9.4 replaced 1.8.6 because some checks on Python 3.14 silently lost findings in 1.8.6. A zero exit status alone is not evidence that an engine produced the expected findings; keep positive fixtures when updating the lock.
+
 Pip engine requirement files select exact wheel versions and allowed SHA-256 hashes. Hash validation does not check whether the wheels' dependency declarations agree, so release qualification runs `pip check` in each engine environment of the scanner image. To update Bandit, change its `version` and `package` in the lock file, then regenerate its file from a one-line input holding the package pin:
 
 ```sh
@@ -216,6 +220,8 @@ Paths in imported reports are checked without touching the file system. An absol
 
 A malformed or out-of-scope report produces an `invalid_report[.DETAIL]` error for that input and keeps results from the others. The import's `reason` is the same; see [reason identifiers](#reason-identifiers).
 
+Imported findings are fingerprinted by the importing scan, like engine findings. When you import Gitleaks or other reports with credential findings, set `CRAB_CREDENTIAL_KEY` in the importing environment, or those findings get no credential identity and no exception suppresses them. See [policy, exceptions and gates](#policy-exceptions-and-gates).
+
 To try a saved Opengrep 2.0.0 trace without installing the engine, import the captured two-file Python fixture:
 
 ```sh
@@ -247,7 +253,15 @@ If a supplied trace is malformed, refers outside the checkout, or lacks a source
 | `--epss`, `--kev` | Offline EPSS CSV (optionally gzip) and CISA KEV JSON | Enrichment that drives the `epss` and `kev` gates |
 | `--new-since` | A previous schema-3 report of the same repository URL and target | Marks new, unchanged, fixed and unverified findings. A baseline without the scan's repository URL or target leaves every finding new ([trusted baselines](ci.md#trusted-baselines)) |
 
+Credential findings (all `secrets` findings and Bandit B105, B106 and B107) match `--exceptions` and `--new-since` entries only when the scan, and for `--new-since` also the baseline scan, had a valid `CRAB_CREDENTIAL_KEY` (64 hex characters), the same key, and could read the exact flagged lines. Otherwise they stay open and count as new. If the baseline had a key and the scan has none or a different one, the baseline's credential findings are listed as fixed when both scans ran the producing engine with comparable coverage, although the credentials are still present. `gate` uses the identities already in the saved report. See [coverage](coverage.md).
+
 `--fail-on LEVEL|none` overrides only the severity threshold, not the independent gates. By default every unsuppressed finding (including `kind: review`) fails. Set `include_review` to `false` to keep review findings visible but exclude them from gates. `crab-risk-scan gate REPORT.json [--policy ...]` re-evaluates a saved report. Exit status is 2 when the report has errors, 1 when the policy fails and 0 otherwise.
+
+### Credential identity
+
+All `secrets` findings and Bandit B105, B106 and B107 need a stable project key **and** readable, exact flagged lines to carry an exception. Generate 32 random bytes per project; store the 64 hexadecimal characters as `CRAB_CREDENTIAL_KEY` in the trusted scanner environment. Keep the key out of repositories, policy files and artifacts. The report carries `credential_identity: hmac-sha256-v1` when CRAB can establish identity, not the key or source line. A missing or malformed key or unreadable source leaves a tracking fingerprint: even a saved exception does not suppress it, and a new-only gate cannot treat it as unchanged.
+
+Use the same key on every scanner producing comparable reports for that project. If the key changes, re-review exceptions and establish a new baseline. With comparable producer coverage, comparing an older keyed scan to a scan without that key can report the old credential as `fixed` (history: `resolved`) and the same credential as `new`. Do not accept that as evidence of removal. See [the comparison limitation](https://github.com/jarhu/crab-risk-scan/issues/195) and [migration instructions](roadmap.md#upgrading-stored-scans-and-exceptions).
 
 When `scan` or `gate` exits 2 because the report has errors, stderr gets `crab-risk-scan scan: incomplete: N errors` (or `gate:`) and one `  LOCATION: REASON` line per error, at most 20, then `  ... and K more`. LOCATION is the file path, `input N (PRODUCER)` or the producer. Control characters become `?` and each field is cut to 256 characters. Stdout is unchanged. `ci` adds the same lines to its summary.
 
@@ -279,7 +293,7 @@ A local file that a built-in check cannot parse gives an error, and a `container
 
 ## Pinch parsers
 
-Install `python -m pip install '.[pinch]'` from the trusted scanner checkout. PostgreSQL parsing uses SQLFluff 4.2.0. For Mojo, pass the absolute path to a compiled trusted grammar with `--mojo-grammar`. CI builds commit `99fe918e69f087f910ef3b11eba31eb0d7e54edf` of HerringtonDarkholme/tree-sitter-mojo and uses py-tree-sitter 0.25.2. Keep the library outside the scanned snapshot. Unsupported syntax gives exit 2 for eligible files. A missing parser or grammar is recorded as skipped in `parser_coverage`, and fails the scan only with `--engines all`.
+Install `python -m pip install '.[pinch]'` from the trusted scanner checkout. PostgreSQL parsing uses SQLFluff 4.2.0. For Mojo, pass the absolute path to a compiled trusted grammar with `--mojo-grammar`. CI builds commit `99fe918e69f087f910ef3b11eba31eb0d7e54edf` of HerringtonDarkholme/tree-sitter-mojo and uses py-tree-sitter 0.25.2. Keep the library outside the scanned snapshot. Malformed Mojo produces a scan error. SQL the PostgreSQL dialect cannot fully read yields partial coverage; it produces an error only with `--engines all`. A missing parser or grammar is recorded as skipped in `parser_coverage`, and fails the scan only with `--engines all`.
 
 ```sh
 cc -O2 -fPIC -Isrc -c src/parser.c -o parser.o
@@ -291,7 +305,7 @@ c++ -shared parser.o scanner.o -o mojo.so
 
 | Risk | Detail |
 |---|---|
-| Inline suppressions | ShellCheck `# shellcheck disable=`, Checkov `checkov:skip=` comments and PowerShell `SuppressMessageAttribute` in the target still suppress results. None of these engines has a flag to ignore them. Bandit `# nosec`, Opengrep `nosemgrep` and `gitleaks:allow` are ignored. |
+| Inline suppressions | ShellCheck `# shellcheck disable=`, Checkov `checkov:skip=` comments and PowerShell `SuppressMessageAttribute` in the target still suppress results. The pinned PSScriptAnalyzer supports `-IncludeSuppressed`, but CRAB’s exporter does not request those records ([#127](https://github.com/jarhu/crab-risk-scan/issues/127)). Bandit `# nosec`, Opengrep `nosemgrep` and `gitleaks:allow` are ignored. |
 | Ignore files in the target | The orchestrated Gitleaks run sets `--gitleaks-ignore-path` to its private working directory rather than the checkout. Saved-report coverage depends on how its producer was invoked. |
 | Directory-scoped configuration | Checkov 3.2.495 adds `DIR/.checkov.yaml` to its config search only when `--directory` appears as a separate argument. CRAB passes `--directory=DIR` instead. This relies on Checkov internals. Review this, and any new configuration discovery in other engines, before updating the lock file. |
 | Engine parsers | Engines parse untrusted files. Process isolation limits configuration, environment and time. It does not sandbox file system or network access. Use the container image with `--network none` for strong isolation. |
@@ -384,3 +398,18 @@ crab-risk-scan scan ./checkout --engines none \
 The operator assigns a stable, nonsecret host or workload identity. This is not cryptographic proof of host identity or collection authenticity. An explicit check set is required for complete coverage; a filtered report cannot prove a missing check passed. INFO and NOTE are unverified, not PASS. Missing expected checks, stale or future timestamps, invalid format and conflicting/multiple assessments produce partial coverage and exit 2. Duplicate sanitized assessments are deduplicated. The input must be a regular file outside the scanned checkout, at most 4 MiB. Only validated check IDs, results, collection timestamps, producer version and the operator label are stored; descriptions, details, items, remediation, file names and raw output are discarded. Do not put secrets in identity labels.
 
 WARN creates a medium-severity review observation in the container category, not a confirmed CVE. Section 4/5 checks are runtime-collection evidence, not offline image scan evidence; other sections are host configuration evidence. A service-map entry matching the identity suffix (e.g. node-a) assigns owners without inventing checkout paths. The original host-specific check IDs and results remain under runtime_assessments; there is a separate runtime-bench coverage scope. Runtime fingerprints include the identity and benchmark version. Baselines require the same repository/target, matching host/workload identity and explicit check coverage. Absent runtime findings remain unverified; they are never automatically marked fixed. New-only gating fails closed on incomparable runtime baselines.
+
+
+### Offline image reference policy (#77)
+
+Pass `--image-reference-policy /trusted/images.json` to `scan` or `ci`. Example JSON: `{"version":1,"require_digest":true,"registries":["docker.io","registry.example"],"namespaces":["docker.io/library","registry.example/team"],"images":["alpine","registry.example/team/app"]}`. The optional lists are intersected when present; an empty list denies all. Images are exact repository names without tags or digests; namespaces require an exact component boundary. Docker Hub aliases and default library names normalize; tags alone are not immutable. Unresolved references are unknown (exit 2); missing local archives are independent. Exact-line Checkov CKV_DOCKER_7 evidence is linked by fingerprint, without hiding either producer. This applies to discovered source references, not deployment-time substitutions or registry provenance. No registry calls are made. Without the flag existing behavior is unchanged.
+
+
+### Offline OS lifecycle (#80)
+
+Pass `--image-lifecycle /trusted/lifecycle.json` with one or more local `--image-archive` inputs. Use an operator-maintained snapshot from the distribution vendor's support lifecycle: `{"version":1,"source":"vendor-snapshot","as_of":"2026-01-01","releases":[{"family":"example","version":"1","end_of_support":"2026-06-30"}]}` (illustrative values, not real vendor dates). Refresh the snapshot from authoritative vendor sources at least every 90 days; exact ID and VERSION_ID matches only, no guessing major/minor versions. The support end date is inclusive. CRAB reads literal OS identity from verified layer bytes, never executes os-release or extracts to the host. Conventional /etc/os-release links to /usr/lib/os-release are supported; unsupported links, missing identity (scratch/distroless), ambiguous metadata, stale/future data and absent exact release rows are unknown (exit 2). JSON and CI output retain digest, identity, source/date, end date and remaining days. Policy v1 `{"version":1,"fail_on":"none","gates":{"image_eol":true}}` fails on EOL independently of CVEs, severity, suppression or new-only; missing coverage fails closed. No network refresh is performed by a scan.
+
+
+### Offline image secret review (#76)
+
+Enable `--image-secrets` with a verified local `--image-archive`. CRAB examines regular file bytes as layers are verified, runtime configuration (including ENV), legacy container configuration and history. Overlay whiteouts and later replacements retain prior observations as deleted or overwritten, separately from final filesystem findings. The detector pack recognizes private key markers, GitHub token shapes, AWS access-key identifiers and credential assignments; these are high-severity review signals, not proof that a credential is valid. Binary encodings, encrypted/packed content and secrets outside those detectors may be missed. Files over 1 MiB, total file capture above 128 MiB per archive, more than 4096 observations, unavailable history/configuration, unsupported platforms and ambiguous layer paths yield partial/unknown coverage and exit 2. No symlink is followed; same-layer hard links retain detector provenance. No file is extracted or executed. Only fixed detector IDs, digest, layer/member coordinates, a path with nonallowlisted components redacted, and history indices are retained. The value and value hash are never persisted; source credential exceptions requiring keyed material are not eligible for these observations. The default image-secret gate is independent of the repository secret gate: set `gates.image_secrets` false to disable that gate (severity policy still applies), or true to additionally require complete image-secret coverage. A missing baseline observation is not automatically a verified fix. Without the flag existing archive secret coverage remains unsupported.

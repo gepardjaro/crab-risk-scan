@@ -581,6 +581,32 @@ class FindingTests(ServerCase):
         self.assertEqual([row["fingerprint"] for row in rows], [secret["fingerprint"]])
         self.assertFalse(rows[0]["suppressed"])
 
+    def test_findings_report_exception_eligibility(self):
+        items = {f["rule"]: f for f in self.findings()["items"]}
+        self.assertIs(items["aws-access-token"]["exception_eligible"], True)
+        self.assertIs(items["G204"]["exception_eligible"], True)
+        base_id = self.upload()["id"]
+        report = fixture()
+        secret = next(f for f in report["findings"] if f["category"] == "secrets")
+        secret.pop("credential_identity")
+        secret["fingerprint"] = "c" * 64
+        # A Bandit hard-coded password rule is a credential finding outside the secrets category.
+        password = dict(next(f for f in report["findings"] if f["producer"] == "bandit"),
+                        rule="B105", cwe=["CWE-259"], fingerprint="d" * 64)
+        password.pop("help_uri", None)
+        report["findings"].append(password)
+        head = self.upload(report=report)["id"]
+        rows = self.ok("GET", f"/scans/{head}/findings?category=secrets")["items"]
+        self.assertEqual([(r["fingerprint"], r["exception_eligible"]) for r in rows], [("c" * 64, False)])
+        rows = {r["rule"]: r["exception_eligible"] for r in self.ok("GET", f"/scans/{head}/findings?category=sast")["items"]
+                if r["producer"] == "bandit"}
+        self.assertEqual(rows, {"B323": True, "B105": False})
+        expected = [("c" * 64, False), ("d" * 64, False)]
+        result = self.ok("GET", f"/scans/{head}/compare?base={base_id}")
+        self.assertEqual(sorted((f["fingerprint"], f["exception_eligible"]) for f in result["new"]), expected)
+        result = self.ok("GET", f"/scans/{base_id}/compare?base={head}")
+        self.assertEqual(sorted((f["fingerprint"], f["exception_eligible"]) for f in result["unverified"]), expected)
+
     def test_exceptions_round_trip_and_export(self):
         secret = fingerprint("aws-access-token")
         body = {"status": "accepted", "reason": "Rotated", "expires": "2999-01-01", "ticket": "SEC-1"}
@@ -773,6 +799,68 @@ class JobTests(ServerCase):
         self.assertEqual(self.ok("GET", "/projects/demo/jobs")["total"], 3)
         self.assertEqual(self.call("GET", "/jobs?status=bogus").status_code, 422)
 
+    def test_results_for_a_cancelled_job_are_refused_as_cancelled(self):
+        job = self.job()
+        self.claim()
+        self.ok("POST", f"/jobs/{job['id']}/cancel")
+        claim = {"worker": "w1", "attempt": 1}
+        calls = [("complete", {"report": fixture()}), ("fail", {"error": "scan timed out"})]
+        for route, body in calls:
+            for fields in ({}, claim):
+                with self.subTest(route=route, fields=fields):
+                    holder = self.call("POST", f"/jobs/{job['id']}/{route}", self.worker, json={**body, **fields})
+                    self.assertEqual((holder.status_code, holder.json()), (409, {"detail": "job was cancelled"}))
+                    other = self.call("POST", f"/jobs/{job['id']}/{route}", self.worker2, json={**body, **fields})
+                    self.assertEqual((other.status_code, other.json()),
+                                     (409, {"detail": "job lease is not held by this worker"}))
+        self.assertEqual(self.ok("POST", f"/jobs/{job['id']}/heartbeat", self.worker, json=claim),
+                         {"lease_seconds": 0, "cancelled": True})
+        detail = self.ok("GET", f"/jobs/{job['id']}")
+        self.assertEqual((detail["status"], detail["scan_id"], detail["error"]), ("cancelled", None, None))
+        self.assertEqual(self.ok("GET", "/projects/demo/scans")["total"], 0)
+
+    def test_heartbeat_reports_a_cancel_only_to_the_cancelled_attempt(self):
+        job = self.job()
+        self.claim(name="w1")
+        self.expire(job["id"])
+        self.assertEqual(self.claim(self.worker2, name="w2")["job"]["attempts"], 2)
+        self.ok("POST", f"/jobs/{job['id']}/cancel")
+        for fields in ({"worker": "w1", "attempt": 1}, {"worker": "w1"}, {}):
+            with self.subTest(fields=fields):
+                stale = self.call("POST", f"/jobs/{job['id']}/heartbeat", self.worker, json=fields)
+                self.assertEqual((stale.status_code, stale.json()),
+                                 (409, {"detail": "job lease is not held by this worker"}))
+        other = self.call("POST", f"/jobs/{job['id']}/heartbeat", self.worker, json={"worker": "w2", "attempt": 2})
+        self.assertEqual(other.status_code, 409)
+        self.assertEqual(self.ok("POST", f"/jobs/{job['id']}/heartbeat", self.worker2,
+                                 json={"worker": "w2", "attempt": 2}),
+                         {"lease_seconds": 0, "cancelled": True})
+
+    def test_cancel_while_complete_stores_the_scan_discards_it(self):
+        job = self.job()
+        self.claim()
+        store_scan = service.store_scan
+
+        def cancel_then_store(db, *args, **kwargs):
+            # The request holds SQLite's write lock (BEGIN IMMEDIATE) from its first held_job
+            # check, so a second session could not commit a cancel here. The request has only
+            # read so far: end its transaction, cancel from another session, then store.
+            self.assertFalse(db.new or db.dirty or db.deleted)
+            db.commit()
+            with self.app.state.sessions() as other:
+                service.cancel_job(other, other.get(Job, job["id"]))
+                other.commit()
+            return store_scan(db, *args, **kwargs)
+
+        with mock.patch.object(service, "store_scan", side_effect=cancel_then_store) as patched:
+            response = self.call("POST", f"/jobs/{job['id']}/complete", self.worker,
+                                 json={"report": fixture(), "worker": "w1", "attempt": 1})
+        self.assertEqual(patched.call_count, 1)
+        self.assertEqual((response.status_code, response.json()), (409, {"detail": "job was cancelled"}))
+        detail = self.ok("GET", f"/jobs/{job['id']}")
+        self.assertEqual((detail["status"], detail["scan_id"]), ("cancelled", None))
+        self.assertEqual(self.ok("GET", "/projects/demo/scans")["total"], 0)
+
     def test_invalid_report_fails_the_job(self):
         job = self.job()
         self.claim()
@@ -816,6 +904,72 @@ class ScheduleApiTests(ServerCase):
                          403)
         self.assertEqual(self.call("DELETE", f"/schedules/{created['id']}").status_code, 204)
         self.assertEqual(self.call("DELETE", f"/schedules/{created['id']}").status_code, 404)
+
+
+class EngineOptionTests(ServerCase):
+    def setUp(self):
+        super().setUp()
+        self.created = self.project()
+        self.source = {"type": "path", "path": str(self.repos / "demo")}
+
+    def job(self, engines, status):
+        return self.ok("POST", "/projects/demo/jobs", status=status,
+                       json={"source": self.source, "options": {"engines": engines}})
+
+    def test_job_engines_are_checked_against_the_registry(self):
+        detail = self.job("trivy,nosuch", 422)["detail"]
+        self.assertIn("nosuch", detail)
+        self.assertIn("osv-scanner", detail)
+        self.assertIn("cannot be combined", self.job("auto,trivy", 422)["detail"])
+        self.assertIn("jobs do not accept", self.job("trivy-image", 422)["detail"])
+        self.assertEqual(self.job("trivy,osv", 201)["options"]["engines"], "trivy,osv-scanner")
+        self.assertEqual(self.job("bandit,bandit", 201)["options"]["engines"], "bandit")
+        for value in ("auto", "all", "none"):
+            with self.subTest(value=value):
+                self.assertEqual(self.job(value, 201)["options"]["engines"], value)
+
+    def test_schedule_engines_are_checked(self):
+        self.assertEqual(self.call("POST", "/projects/demo/schedules", json={
+            "cron": "0 3 * * *", "source": self.source, "options": {"engines": "nosuch"}}).status_code, 422)
+        created = self.ok("POST", "/projects/demo/schedules", status=201, json={
+            "cron": "0 3 * * *", "source": self.source, "options": {"engines": "osv"}})
+        self.assertEqual(created["options"]["engines"], "osv-scanner")
+        self.assertEqual(self.call("PATCH", f"/schedules/{created['id']}",
+                                   json={"options": {"engines": "nosuch"}}).status_code, 422)
+
+    def legacy(self, options, source=None):
+        with self.app.state.sessions() as db:
+            schedule = Schedule(project_id=self.created["id"], cron="0 3 * * *", source=source or self.source,
+                                options=options, enabled=True, admin_source=True,
+                                next_run_at=utcnow() - timedelta(minutes=1))
+            db.add(schedule)
+            db.commit()
+            return schedule.id
+
+    def fire(self):
+        with self.app.state.sessions() as db:
+            created = service.enqueue_due(db, self.settings)
+            return [db.get(Job, job_id) for job_id in created]
+
+    def test_legacy_schedule_with_unknown_engine(self):
+        schedule_id = self.legacy({"engines": "nosuch"})
+        self.assertEqual(self.call("PATCH", f"/schedules/{schedule_id}",
+                                   json={"options": {"engines": "nosuch"}}).status_code, 422)
+        job, = self.fire()
+        self.assertEqual(job.status, "failed")
+        self.assertTrue(job.error.startswith("schedule options rejected: options.engines: unknown engine"), job.error)
+        self.assertIn("nosuch", job.error)
+        self.assertIsNone(self.ok("PATCH", f"/schedules/{schedule_id}", json={"enabled": False})["next_run_at"])
+
+    def test_legacy_schedule_alias_and_source_errors(self):
+        self.legacy({"engines": "osv"})
+        job, = self.fire()
+        self.assertEqual(job.status, "queued")
+        self.assertEqual(job.options, {"engines": "osv-scanner"})
+        self.legacy({"engines": "none"}, source={"type": "path", "path": str(self.base / "elsewhere")})
+        job, = self.fire()
+        self.assertEqual(job.status, "failed")
+        self.assertTrue(job.error.startswith("schedule source rejected:"), job.error)
 
 
 class DashboardTests(ServerCase):
@@ -964,7 +1118,7 @@ class UploadAuthorizationTests(ServerCase):
         def errors():
             yield ValidationError("invalid", validator="type")
             self.fail("validation continued after the first error")
-        with mock.patch.object(service, "_validator") as validator:
+        with mock.patch.object(service, "report_validator") as validator:
             validator.return_value.iter_errors.return_value = errors()
             with self.assertRaises(service.ApiError):
                 service.validate_report({})

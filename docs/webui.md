@@ -10,10 +10,10 @@ The WebUI is a single-page application for the CRAB server. It lives in `web/` (
 | `/` | Organization dashboard | Severity cards, category bars, policy pass, fail and incomplete counts, a daily trend (7 to 365 days), top rules, top packages and the posture scan for each project, marked "coverage incomplete" when it skipped or partially evaluated an input. All figures come from each visible project's posture scan: its newest scan that evaluated at least what the previous posture scan did (see the [API reference](api.md#dashboards)). A project whose newest scan did not replace it shows "Newer scan #N not counted". |
 | `/projects` | Projects | List with role, and the policy status (marked "coverage incomplete" when the scan skipped or partially evaluated an input) and open findings of each project's posture scan. A project whose newest scan did not replace it shows "Newer scan #N not counted". Administrators also see a create form. |
 | `/projects/:key` | Project overview | Severity cards, category bars, policy status, trend, top rules and packages, and recent scans, all from the posture scan. Scans are marked "coverage incomplete" in the same way. When the latest scan did not replace the posture scan, a notice names both scans and why, for example the producers the latest scan did not evaluate. Maintainers can use the latest scan for figures from that notice. |
-| `/projects/:key/scans` | Scan history | Scans from newest to oldest, with the same coverage marker. Select two scans to compare them. |
+| `/projects/:key/scans` | Scan history | Scans from newest to oldest, with the same coverage marker. Select two scans on the same history page; cross-page selection can compare a scan with itself ([#113](https://github.com/jarhu/crab-risk-scan/issues/113)). |
 | `/scans/:id` | Scan detail | Metadata, policy result and violations, a coverage marker and notice when coverage is incomplete without errors, expired and stale exceptions, coverage table from `imports` plus built-in scopes from `container_coverage` and `parser_coverage` that had something to evaluate, errors, embedded comparison, and report downloads. |
 | `/scans/:id/findings` | Findings | Filters for severity, category, status, producer, kind, new and free text. When the scan has ownership data, filters for service, owner (with "Unowned" for findings without owners) and ownership state (one service, shared, no service, no path) and a Service column are added. Filters are kept in the URL. Opening a finding shows a detail drawer with the finding's service and owners, its history, and a triage form. |
-| `/scans/:id/compare?base=:id` | Compare | Lists new and fixed findings and counts unchanged ones. Marks a base or head scan with incomplete coverage. |
+| `/scans/:id/compare?base=:id` | Compare | Lists new, fixed and unverified findings and counts unchanged ones. Marks a base or head scan with incomplete coverage. |
 | `/projects/:key/exceptions` | Exceptions | Lists, edits and deletes exceptions, and downloads the exceptions v2 export for CI. |
 | `/projects/:key/jobs` | Jobs | A run form for a server path or git source, with engines, SBOM and fail-on options, and the project's job list. The list refreshes every 3 seconds while a job is queued or running. |
 | `/projects/:key/schedules` | Schedules | Creates, edits, enables, disables and deletes cron schedules, with the next and last run in UTC. |
@@ -22,7 +22,7 @@ The WebUI is a single-page application for the CRAB server. It lives in `web/` (
 | `/admin/tokens` | Service tokens | Worker, upload and read tokens, either global or bound to a project. A new token's secret is shown once. |
 | `/admin/workers` | Workers and job queue | Worker state and capabilities, plus the job queue for every project with status and project filters. The page refreshes every 5 seconds. |
 
-The scan detail page downloads JSON, SARIF, Markdown, HTML, CSV, GitLab Code Quality, CycloneDX VEX, DOCX technical, DOCX executive and the stored CycloneDX SBOM. The server renders each download when it is requested and applies the project's current exceptions. The browser fetches the file with the bearer token and saves it as a blob.
+The scan detail page downloads JSON, SARIF, Markdown, HTML, CSV, GitLab Code Quality, CycloneDX VEX, DOCX technical, DOCX executive and, when available, the stored SBOM. The server renders reports on request using current exceptions; the stored gate result is from scan time. The SBOM endpoint returns the stored CycloneDX or SPDX document, even though the button says “CycloneDX”.
 
 ### Finding history
 
@@ -35,16 +35,20 @@ The finding drawer has a History section loaded from `GET /api/v1/projects/{key}
 
 A finding with a tracking identity is never resolved automatically, and the block says so. When the server has no history for the fingerprint, the section shows "No history yet". The review decision stays in the Current exception section.
 
+When the API returns `exception_eligible: false` for a credential finding without a credential identity, the drawer shows an "Exceptions do not apply" notice instead of the triage form. The notice explains that exceptions cannot suppress the finding and comparisons cannot match it, and links to the project's Exceptions page, where stored exceptions are listed.
+
+A previous **keyed** credential can appear resolved when the next scanner lacks the same key, even though the credential is still present. Check the [triage limitations](server.md#triage-and-reports) before closing it.
+
 ## Roles
 
 | Role | What the WebUI shows |
 |---|---|
 | Global `admin` | Every page and every control, including project create and delete, users, service tokens, workers and the global job queue. |
 | Project `maintainer` | The triage form, exception edit and delete, the run form, job cancel, schedule controls, project detail edits, member management and project tokens. |
-| Project `viewer` | Read-only pages. Edit controls are hidden. |
+| Project `viewer` | Read-only access. Some Jobs, Schedules and Settings tabs may be visible even when the API refuses access ([#115](https://github.com/jarhu/crab-risk-scan/issues/115)). |
 | Global `member` without membership | An empty project list. |
 
-Hidden controls only make the interface simpler. The server enforces every permission. When it returns 403, the page shows the server's `detail` message, and a 401 clears the session and opens the login page.
+Hidden controls only make the interface simpler. The server enforces every permission. When it returns 403, the page shows the server's `detail` message, and a 401 clears the session and opens the login page. The initial `/auth/me` check also clears the session on other failures, including a network error ([#118](https://github.com/jarhu/crab-risk-scan/issues/118)).
 
 ## Security properties
 
@@ -73,13 +77,13 @@ On first start, set `CRAB_ADMIN_USERNAME` and `CRAB_ADMIN_PASSWORD` to create th
 |---|---|
 | `npm run dev` | Vite dev server with hot reload and the `/api` proxy. |
 | `npm run typecheck` | `tsc --noEmit` in strict mode. |
-| `npm test` | Vitest with jsdom and Testing Library. Covers API client auth and errors, findings filter state including the ownership filters, the finding detail ownership rows and history, the triage payload, the severity summary, link and text safety, and role-gated controls. |
+| `npm test` | Vitest with jsdom and Testing Library. Covers API client auth and errors, findings filter state including the ownership filters, the finding detail ownership rows, history and exception eligibility notice, the triage payload, the severity summary, link and text safety, and role-gated controls. |
 | `npm run build` | Type check, then a production build into `crab_risk_scan/server/static/`. |
 
 ## Build output and packaging
 
 `vite build` writes `index.html` and hashed files under `assets/` to `crab_risk_scan/server/static/`, and empties that folder first. The folder is git-ignored. `pyproject.toml` includes `server/static/**/*` as package data, so run `npm ci && npm run build` in `web/` before you build a wheel. When the folder has no `index.html`, `crab-risk-scan serve` serves a short page that explains how to build the WebUI.
 
-The server image builds the WebUI in a Node stage (`npm ci && npm run build` in `web/`). It then copies `crab_risk_scan/server/static/` into the Python stage before installing the package. The image therefore needs no Node runtime. `package-lock.json` pins every dependency so builds are reproducible.
+The server image builds the WebUI in a Node stage (`npm ci && npm run build` in `web/`). It then copies `crab_risk_scan/server/static/` into the Python stage before installing the package. The image therefore needs no Node runtime. `npm ci` uses `package-lock.json` for dependencies; the lock alone does not pin the Node runtime or guarantee byte-identical builds.
 
 [Server](server.md) · [API](api.md) · [Reporting](reporting.md) · [Architecture](architecture.md)

@@ -4,7 +4,7 @@ import sys
 from pathlib import Path
 
 from . import engines, netpolicy, pipeline, runner
-from .evidence import INVALID, LEVELS, array, load_json, mapping, validate_saved_flow
+from .evidence import INVALID, LEVELS, array, load_json, mapping, network_path, validate_saved_flow
 from .policy import exit_status, reevaluate
 from .reports import UnsafeOutputError, atomic_write
 from .sbom import SBOM_FORMATS, SbomError, generate
@@ -45,6 +45,8 @@ def run_scan(args):
         pipeline.write_scan_outputs(result, args)
     except (OSError, ValueError) as exc:
         return fail("scan", f"cannot write outputs: {exc}")
+    if credential := runner.credential_identity_line(result.report):
+        print(f"crab-risk-scan scan: warning: {credential}", file=sys.stderr)
     if result.exit_code == 2:
         incomplete("scan", result.report)
     if result.raw_error:
@@ -71,6 +73,36 @@ def run_report(args):
         pipeline.write_report_outputs(report, args)
     except (OSError, ValueError) as exc:
         return fail("report", f"cannot write outputs: {exc}")
+    return 0
+
+
+def run_remediation(args):
+    from .reports import remediation
+    try:
+        from .validation import report_validator
+    except ModuleNotFoundError as exc:
+        if exc.name != "jsonschema":
+            raise
+        return fail("remediation", "install the remediation extra: crab-risk-scan[remediation]")
+
+    try:
+        if network_path(str(args.report)) or any(network_path(path) for _, path in args.inventory):
+            return fail("remediation", "expected local report and inventory files")
+        report = load_report(args.report)
+        if not report_validator().is_valid(report):
+            return fail("remediation", "invalid schema-3 report")
+        work = remediation.worklist(report, args.inventory)
+        content = remediation.markdown(work) if args.format == "markdown" else json.dumps(work, indent=2) + "\n"
+        data = content.encode("utf-8")
+    except INVALID:
+        return fail("remediation", "invalid or unreadable schema-3 report or manifest-scoped CycloneDX graph")
+    try:
+        if args.output is None:
+            sys.stdout.buffer.write(data)
+        else:
+            atomic_write(args.output, data, preserve=(args.report, *(path for _, path in args.inventory)))
+    except (OSError, ValueError) as exc:
+        return fail("remediation", f"cannot write output: {exc}")
     return 0
 
 
@@ -180,6 +212,14 @@ def build_parser():
     report.add_argument("report", type=Path, metavar="REPORT.json")
     pipeline.add_output_arguments(report)
     report.set_defaults(handler=run_report)
+
+    work = sub.add_parser("remediation", help="group saved dependency advisories by manifest and reported fix")
+    work.add_argument("report", type=Path, metavar="REPORT.json")
+    work.add_argument("--format", choices=("json", "markdown"), default="json")
+    work.add_argument("--output", type=Path, help="write the worklist atomically instead of printing it")
+    work.add_argument("--inventory", nargs=2, action="append", default=[], metavar=("MANIFEST", "BOM.json"),
+                      help="add dependency paths from this manifest's local CycloneDX graph (repeatable)")
+    work.set_defaults(handler=run_remediation)
 
     gate = sub.add_parser("gate", help="re-evaluate the policy of a saved report; prints the policy result")
     gate.add_argument("report", type=Path, metavar="REPORT.json")

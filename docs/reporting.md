@@ -1,6 +1,6 @@
 # Report formats
 
-CRAB renders one schema-3 report into every export format. The `scan`, `report` and `ci` commands and the server download endpoint all use `crab_risk_scan.reports.render`. Pick the format with `--format` or with the output file name.
+Use `scan`, `report` and `ci` to export a schema-3 scan in the formats below. Pick the report format with `--format` or the output file name. For a worklist grouped by dependency change rather than finding, use the separate [offline remediation command](#dependency-remediation-worklist).
 
 | Format | File name | Content | Template |
 |---|---|---|---|
@@ -15,11 +15,13 @@ CRAB renders one schema-3 report into every export format. The `scan`, `report` 
 | CycloneDX SBOM | `*.cdx.json` | Inventory generated with `--sbom` | none |
 | SPDX SBOM | `*.spdx.json` | Inventory generated with `--sbom` | none |
 
-Machine formats are deterministic. Markdown, HTML, DOCX and VEX print a generation time only when the caller passes one. DOCX core properties and archive entry times use that time, or 1980-01-01 when none is given.
+The report renderers are deterministic for the same report, template and generation time. The CLI supplies the current render time for Markdown, HTML, DOCX and VEX. Without a time, DOCX core properties and archive entries use 1980-01-01. Raw Syft inventories are not guaranteed to be byte-identical across scans: CycloneDX serial numbers, timestamps and root IDs, and SPDX namespaces and creation times, can vary.
+
+Server downloads apply the project's current triage to finding states but retain the scan's stored policy result; a download does not rerun the gate. Its generation time is the download's render time, not the scan time. See [server reporting](server.md).
 
 ## Shared content
 
-Every human-readable format uses the same summary model.
+The standard human-readable reports use the same summary model. Schema-3 correlation groups link observations; they do not deduplicate the policy gates or per-finding exports. See [#132](https://github.com/jarhu/crab-risk-scan/issues/132).
 
 | Element | Rule |
 |---|---|
@@ -116,6 +118,31 @@ The region is line 1. A `logicalLocations` entry names the package and its purl,
 | GitLab SARIF ingestion (Ultimate) | Ingests the finding with the synthetic path. The package segment keeps identities distinct, because GitLab builds finding identity from file, start line and end line. |
 | GitLab Code Quality | Excludes them; Code Quality needs a file in the merge request |
 
+## Dependency remediation worklist
+
+Render a saved report offline, without running a scanner or resolving a package. Stage the `remediation` extra before going offline (`python -m pip install '.[remediation]'` from this checkout). The scanner image includes it.
+
+```sh
+crab-risk-scan remediation report.json --output work.json
+crab-risk-scan remediation report.json --format markdown \
+  --inventory services/api/package-lock.json api.cdx.json --output work.md
+```
+
+`--format json` (default) writes the [remediation v1 document](../crab_risk_scan/schemas/remediation-v1.schema.json); `markdown` writes a readable worklist. Both validate the input against the bundled report schema before exporting. Use stdout or choose `--output` distinct from the report and every input inventory. Exit `0` means the export succeeded, **not** that the policy passed; exit `2` means an input or output failed. The worklist preserves the stored policy separately from coverage: a skipped applicable engine can make coverage incomplete even when the policy passed and no scan error was recorded.
+
+Start with a manifest and an installed package. Equivalent versioned package URLs share one work item, even if producers spell the package or ecosystem differently. Qualifiers, subpaths and installed versions can distinguish packages. Within each scope CRAB correlates advisory IDs and aliases, then groups identities with the same reported fix and review reasons. Each observation keeps its reported package, fingerprint, correlation group, input numbers, severity and suppression. License policy findings, container images and findings without a package or manifest are outside this worklist.
+
+| Worklist result | What to do |
+|---|---|
+| Known fixed package version | The listed advisories agree on an exact package release. New OSV scans mark `tool.version` with `+osvfix.1` when using the range-aware adapter and duplicate-fix checks. The exporter requires this provenance and a newer SemVer. Older reports remain readable, but a larger version alone cannot establish that the fix applies to the installed release line. Re-import the original OSV evidence to reassess it. |
+| Manual review | Inspect the findings and source inputs. A fix may be missing, producers or advisories may report different releases, or the stored value may not establish an upgrade. CRAB does not assume the highest version fixes every advisory or split conflicting aliases into separate recommendations. |
+| Trivy release line unknown | Schema 3 retains only the first entry in Trivy's comma-separated `FixedVersion`. Even a single stored value cannot establish which branch applies and can be a downgrade ([#149](https://github.com/jarhu/crab-risk-scan/issues/149)). Check the original producer report; the worklist never promotes this value to an upgrade. |
+| Parent upgrade not verified | A path shows how the **installed** dependency is reached. It says nothing about which future parent release, if any, resolves the advisory. Neither a fixed leaf version nor an installed parent edge verifies a parent upgrade. |
+
+`--inventory MANIFEST BOM.json` is repeatable, once per exact manifest in the report. An unknown manifest is an error. Supply a local CycloneDX inventory for **that manifest and revision**; CRAB cannot authenticate the pairing. Component declarations may be nested below top-level components or the metadata component. Only explicit `dependencies[].dependsOn` edges establish a path from `metadata.component.bom-ref`; containment does not. An ambiguous join, missing root, unmatched component or disconnected graph yields no path. The direct/indirect flag in a saved scan is **not** a path.
+
+Cycles are skipped. The exporter keeps up to eight simple paths of at most 32 components per package. A graph may contain at most 8,192 components and 32,768 edges and occupy at most 16 MiB. Traversal stops after 65,536 edge visits or 8,192 emitted path nodes per inventory; `truncated` means more paths may exist. Duplicate component or graph-node references and oversized inputs fail the export rather than merging graphs. Preserve the supplied BOM alongside the source report for inspection.
+
 ## Ownership
 
 `scan` and `ci` can name the service and the owners of every finding. Ownership is opt-in: without `--service-map` or `--codeowners`, reports are unchanged. It is reporting metadata only. It never changes fingerprints, exceptions, policy gates or server authorization: a user named in CODEOWNERS gains no access to a project.
@@ -185,7 +212,7 @@ Each finding gets `ownership`: `service` (`matched`, `shared`, `unmatched` or `n
 | `owners` | Every owner with open `findings`, busiest first |
 | `counts` | Open findings that are `matched`, `shared`, `unmatched`, `no_path` and `unowned` (no owners) |
 
-Counts cover unsuppressed findings only. `gate` and `report` keep the per-finding values of a saved report and recompute the counts after exceptions change. The Markdown report and the GitHub job summary add an Ownership section; the CI console summary adds `Ownership:` and `Owners:` lines with the ten busiest services and owners.
+Counts cover unsuppressed findings only. `gate` can recompute counts after exceptions change; `report` renders the saved values. The Markdown report and the GitHub job summary add an Ownership section; the CI console summary adds `Ownership:` and `Owners:` lines with the ten busiest services and owners.
 
 ## Security notes
 
@@ -200,7 +227,7 @@ Counts cover unsuppressed findings only. `gate` and `report` keep the per-findin
 
 ## Output files and directories
 
-`scan`, `report`, `ci` and `sbom --output` write each file atomically: to a temporary file in the same directory, then by rename. The temporary file has mode 0600 on POSIX and the directory's ACL on Windows. A failure before the rename leaves the previous file intact and removes the temporary file. A hard process kill can leave a `.crab-*.tmp` file; delete it.
+`scan`, `report`, `remediation`, `ci` and `sbom --output` write each file atomically: to a temporary file in the same directory, then by rename. The temporary file has mode 0600 on POSIX and the directory's ACL on Windows. A failure before the rename leaves the previous file intact and removes the temporary file. A hard process kill can leave a `.crab-*.tmp` file; delete it.
 
 A checkout can ship a link such as `crab-results -> ~/.ssh`. CRAB therefore treats these directories as untrusted: the scanned directory, the CI workspace (`ci`), and the working directory, unless it is the filesystem root or your home directory. Below an untrusted directory, no component of an output path may be a symbolic link, junction or other reparse point, and every component must be a directory. Above them, links belong to your environment and are followed. On macOS, for example, `/var` is a link to `/private/var`. A followed link that leads into an untrusted directory or any directory below it, such as `/tmp/results -> checkout/build`, counts as inside that directory, so a link after it is refused. CRAB determines where the link really leads from the directory it reaches, not from its spelling, and refuses a link whose real location it cannot check. On POSIX, a link owned by a user other than you or root is refused there too. CRAB normalizes `..` before checking, so `a/link/../report.json` writes `a/report.json`. An existing destination must be a regular file. A link, directory, FIFO or device is refused. A refusal fails the command with exit 2 and a message that names the path. Choose a trusted destination outside the checkout, such as a temporary directory of the CI job, rather than the target of a link that the checkout provides.
 
@@ -228,6 +255,17 @@ VEX contains sca and container findings with a package. License findings are pol
 | not_affected | `state: not_affected` with the exception's justification |
 
 Ratings come from the CVSS score and vector (`CVSSv4`, `CVSSv31`, `CVSSv3`, `CVSSv2` or `other`). Without CVSS, one rating carries the CRAB severity. CWE identifiers become numbers.
+
+## Credential identity
+
+Credential findings (category `secrets`, and Bandit B105, B106 and B107) get a `credential_identity` only when the scan has a valid `CRAB_CREDENTIAL_KEY` and can read the flagged source lines. Without one, no exception suppresses the finding and baselines never match it. When a scan produces credential findings without an identity, or `CRAB_CREDENTIAL_KEY` is set but is not exactly 64 hexadecimal characters, the report gains an optional top-level `credential_identity` object:
+
+| Field | Value |
+|---|---|
+| `key` | `missing` (not set), `invalid` (set but malformed, so ignored) or `present` (valid; the source lines could not be read or the finding has no line range) |
+| `unidentified` | Number of credential findings without an identity |
+
+The field holds no key material or source text. `scan` prints the same statement as a warning on stderr, and the `ci` console summary adds a `Credential identity:` line. Reports without the field had either no credential findings without an identity or were produced by an older CRAB.
 
 ## Consumer notes
 

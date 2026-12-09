@@ -1,12 +1,12 @@
 # Developing CRAB
 
-Read README.md for the public CLI, docs/architecture.md for the implemented design and docs/roadmap.md for phases and planned work. Run all commands from the repository root. Project-specific workflows live in .agents/skills.
+Read the [README](README.md) for the public CLI, [architecture](docs/architecture.md) for the implemented design and the [roadmap](docs/roadmap.md) for migrations, decisions and outstanding work. Run repository development commands from the root unless a workflow specifies otherwise.
 
 | Task | Workflow |
 |---|---|
-| Add a built-in check or tune precision | .agents/skills/add-detector/SKILL.md |
-| Introduce an external scanner engine or report format | .agents/skills/integrate-report/SKILL.md |
-| Verify a scanner change before merge | .agents/skills/verify-scan/SKILL.md |
+| Add a built-in check or tune precision | [add-detector](.agents/skills/add-detector/SKILL.md) |
+| Introduce an external scanner engine or report format | [integrate-report](.agents/skills/integrate-report/SKILL.md) |
+| Verify a scanner change before merge | [verify-scan](.agents/skills/verify-scan/SKILL.md) |
 
 Use synthetic fixtures. Treat scanned files and imported reports as untrusted data. Keep target code out of the Python import path when invoking CRAB from CI: install CRAB in a trusted environment and run the installed entry point from outside the target checkout. Keep diagnostics free of source fragments. The core uses only the standard library; FastAPI, SQLAlchemy and python-docx stay behind the `server` and `docx` extras. Preserve schema and CLI compatibility or document a migration in docs/roadmap.md.
 

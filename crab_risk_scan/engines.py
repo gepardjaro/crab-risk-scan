@@ -52,6 +52,9 @@ EXECUTABLES = {"psscriptanalyzer": "pwsh"}
 # Runnable engines in report order. trivy and trivy-image share the trivy executable.
 ENGINES = ("opengrep", "bandit", "gitleaks", "checkov", "shellcheck", "psscriptanalyzer", "trivy",
            "trivy-image", "osv-scanner")
+# Selection aliases for --engines and job options: producer names that differ from the engine name.
+# Lock entries and --engine-path keep the tool names.
+ALIASES = {"osv": "osv-scanner"}
 PLATFORMS = ("linux-x86_64", "linux-aarch64", "darwin-x86_64", "darwin-arm64", "windows-x86_64")
 EXCLUDE = {".git", ".hg", ".svn"}
 FILE_LIMIT = 200_000
@@ -977,18 +980,30 @@ REGISTRY = {
 }
 
 
-def parse_selection(value, *, image=None):
-    """Validate --engines. Returns auto, all, none or a normalized comma-separated list."""
+def normalize_names(value):
+    """Check an engine selection against the registry without image checks. Returns auto, all, none or
+    the named engines with aliases resolved and duplicates removed, in input order."""
     value = (value or "auto").strip()
     if value in ("auto", "all", "none"):
         return value
     names = [part.strip() for part in value.split(",") if part.strip()]
+    if any(name in ("auto", "all", "none") for name in names):
+        raise ValueError("auto, all and none cannot be combined with engine names")
+    names = [ALIASES.get(name, name) for name in names]
     unknown = [n for n in names if n not in REGISTRY]
     if not names or unknown:
-        raise ValueError(f"unknown engine {', '.join(unknown) or value!r}; choose from {', '.join(ENGINES)}")
-    if "trivy-image" in names and not image:
-        raise ValueError("the trivy-image engine requires --image")
+        aliases = ", ".join(f"{alias} is accepted for {name}" for alias, name in ALIASES.items())
+        raise ValueError(f"unknown engine {', '.join(unknown) or value!r}; choose from {', '.join(ENGINES)}"
+                         f" ({aliases})")
     return ",".join(dict.fromkeys(names))
+
+
+def parse_selection(value, *, image=None):
+    """Validate --engines. Returns auto, all, none or a normalized comma-separated list."""
+    names = normalize_names(value)
+    if "trivy-image" in names.split(",") and not image:
+        raise ValueError("the trivy-image engine requires --image")
+    return names
 
 
 def selected(selection):

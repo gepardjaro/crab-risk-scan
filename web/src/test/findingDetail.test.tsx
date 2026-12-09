@@ -2,7 +2,7 @@ import { screen, within } from "@testing-library/react";
 import { describe, expect, it } from "vitest";
 import type { Finding, FindingHistory, FindingHistoryEntry } from "../api/types";
 import { FindingDetail } from "../components/FindingDetail";
-import { MEMBER, fakeClient, jsonResponse, renderRoute } from "./helpers";
+import { MAINTAINER, MEMBER, fakeClient, jsonResponse, renderRoute } from "./helpers";
 
 const FP = "f".repeat(64);
 
@@ -98,5 +98,29 @@ describe("finding detail ownership and history", () => {
     expect(within(current).getByText("Older events are not kept.")).toBeInTheDocument();
     expect(within(streams[1]!).getByText("Resolved").closest("div")).toHaveTextContent("Scan #9");
     expect(fetchSpy).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("finding detail exception eligibility", () => {
+  function renderTriage(overrides: Partial<Finding>) {
+    const { client } = fakeClient(() => jsonResponse({ detail: "Finding not found" }, 404));
+    const props = { canTriage: true, project: "demo", onTriage: async () => undefined };
+    renderRoute(<FindingDetail finding={{ ...finding, ...overrides }} {...props} />, { path: "/", url: "/", client, user: MAINTAINER });
+  }
+
+  it("replaces the triage form with a notice for a credential finding without identity", async () => {
+    renderTriage({ category: "secrets", exception_eligible: false });
+    const notice = screen.getByRole("region", { name: "Exceptions do not apply" });
+    expect(notice).toHaveTextContent("no credential identity");
+    expect(within(notice).getByRole("link", { name: "Exceptions page" })).toHaveAttribute("href", "/projects/demo/exceptions");
+    expect(screen.queryByRole("heading", { name: "Triage" })).not.toBeInTheDocument();
+    expect(await screen.findByText("No history yet.")).toBeInTheDocument();
+  });
+
+  it.each([true, undefined])("keeps the triage form when exception_eligible is %s", async (eligible) => {
+    renderTriage({ exception_eligible: eligible });
+    expect(screen.getByRole("heading", { name: "Triage" })).toBeInTheDocument();
+    expect(screen.queryByRole("region", { name: "Exceptions do not apply" })).not.toBeInTheDocument();
+    expect(await screen.findByText("No history yet.")).toBeInTheDocument();
   });
 });

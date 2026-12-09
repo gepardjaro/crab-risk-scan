@@ -10,7 +10,7 @@ inputs:
     description: Directory to scan, relative to the workspace.
     default: "."
   engines:
-    description: Engine selection (auto, all, none or a comma-separated list).
+    description: Engine selection (auto, all, none or a comma-separated list of opengrep, bandit, gitleaks, checkov, shellcheck, psscriptanalyzer, trivy, trivy-image and osv-scanner; osv is accepted for osv-scanner).
     default: auto
   fail-on:
     description: Minimum failing severity (critical, high, medium, low, info, unknown or none). Overrides the policy file.
@@ -59,6 +59,9 @@ inputs:
     default: ""
   token:
     description: CRAB API token with the scan:upload scope. Pass it from a secret.
+    default: ""
+  credential-key:
+    description: CRAB_CREDENTIAL_KEY for the scan (64 hexadecimal characters; use the same key for all scans of a project, including CRAB server workers). Pass it from a secret. Without it, credential findings (secrets and Bandit B105, B106, B107) get no credential identity, so exceptions cannot suppress them and new-since comparisons cannot match them, offline and connected.
     default: ""
   require-upload:
     description: Fail when the upload to the CRAB server fails (true or false).
@@ -110,6 +113,7 @@ runs:
       shell: bash
       env:
         CRAB_TOKEN: ${{ inputs.token }}
+        CRAB_CREDENTIAL_KEY: ${{ inputs.credential-key }}
         INPUT_PATH: ${{ inputs.path }}
         INPUT_ENGINES: ${{ inputs.engines }}
         INPUT_FAIL_ON: ${{ inputs.fail-on }}
@@ -219,6 +223,10 @@ runs:
         [ -n "$INPUT_NEW_SINCE" ] && scan_args+=(--new-since "$INPUT_NEW_SINCE")
         [ "$INPUT_SBOM" = "true" ] && scan_args+=(--sbom)
         [ "$INPUT_NO_FAIL" = "true" ] && scan_args+=(--no-fail)
+        # Only the scan fingerprints credentials; docker reads the key from this environment (name only).
+        if [ -n "${CRAB_CREDENTIAL_KEY:-}" ]; then
+          docker_args+=(-e CRAB_CREDENTIAL_KEY)
+        fi
         if [ -n "$INPUT_SERVER_URL" ]; then
           scan_args+=(--server "$INPUT_SERVER_URL" --project "$INPUT_PROJECT")
           [ "$INPUT_REQUIRE_UPLOAD" = "true" ] && scan_args+=(--require-upload)

@@ -175,7 +175,7 @@ class ReportTests(unittest.TestCase):
             self.assertEqual((hit["original_severity"], hit["severity"]), ("UNRATED", "unknown"))
 
     def test_trivy_cvss_cwe_and_fixed_version_are_retained(self):
-        # Regression: docs/gap-analysis.md section 2, Trivy fields were dropped.
+        # Regression: Trivy fields were dropped.
         with tempfile.TemporaryDirectory() as tmp:
             row = trivy_row(CweIDs=["CWE-79", "CWE-79", "NVD-CWE-noinfo"], FixedVersion="1.0.1, 1.1.0",
                             PrimaryURL="https://avd.aquasec.com/nvd/cve-2099-0001",
@@ -210,7 +210,7 @@ class ReportTests(unittest.TestCase):
         self.assertIsNone(adapters.osv_fixed(advisory, dict(package, version="1.2.0")))
 
     def test_malicious_osv_advisory_is_critical(self):
-        # Regression: docs/gap-analysis.md section 2, MAL-* advisories had severity unknown.
+        # Regression: MAL-* advisories had severity unknown.
         with tempfile.TemporaryDirectory() as tmp:
             Path(tmp, "package-lock.json").write_text("{}")
             advisories = [
@@ -232,7 +232,7 @@ class ReportTests(unittest.TestCase):
             self.assertIn({"gate": "malicious", "count": 1}, data["policy"]["violations"])
 
     def test_cyclonedx_licenses_and_direct_dependencies_are_retained(self):
-        # Regression: docs/gap-analysis.md section 2, licenses and dependencies were ignored.
+        # Regression: licenses and dependencies were ignored.
         with tempfile.TemporaryDirectory() as tmp:
             components = [
                 {"name": "widget", "version": "1.0.0", "purl": "pkg:npm/widget@1.0.0", "bom-ref": "w",

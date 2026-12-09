@@ -10,14 +10,15 @@ import os
 import re
 import zlib
 from datetime import date, datetime, time, timedelta
-from functools import lru_cache
 from pathlib import Path
 from urllib.parse import unquote_to_bytes, urlsplit
 
 from sqlalchemy import and_, delete, func, not_, or_, select, update
 
+from .. import engines as engine_registry
 from ..evidence import CREDENTIAL_RULES, exception_eligible
 from ..ownership import summarize as summarize_ownership
+from ..validation import report_validator
 from .cron import CronExpression
 from .db import Finding, Job, LoginFailure, Project, ProjectException, Scan, Schedule, Worker, utcnow
 from .safety import blocked_address, contained, host_allowed, resolve_contained, unc_or_device, within
@@ -44,7 +45,6 @@ SCANNED_AT = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z
 UPLOAD_ID = re.compile(r"[A-Za-z0-9._-]{1,64}")
 BAD_ESCAPE = re.compile(r"%(?![0-9A-Fa-f]{2})")
 OWNERSHIP_STATES = ("matched", "shared", "unmatched", "no_path")
-SCHEMA_PATH = Path(__file__).resolve().parent.parent / "schemas" / "report-v3.schema.json"
 
 
 class ApiError(Exception):
@@ -83,14 +83,6 @@ def chunks(values):
 
 # Upload validation ----------------------------------------------------------------------------
 
-@lru_cache(maxsize=1)
-def _validator():
-    from jsonschema import Draft202012Validator
-    schema = json.loads(SCHEMA_PATH.read_text(encoding="utf-8"))
-    Draft202012Validator.check_schema(schema)
-    return Draft202012Validator(schema)
-
-
 def check_document_size(name, document, limit):
     if document_size(document) > limit:
         raise ApiError(413, f"{name} exceeds the {limit // (1024 * 1024)} MiB limit")
@@ -101,7 +93,7 @@ def validate_report(report):
     keyword, never instance values, because reports may contain sensitive data."""
     if not isinstance(report, dict):
         raise ApiError(422, "report must be a JSON object")
-    error = next(_validator().iter_errors(report), None)
+    error = next(report_validator().iter_errors(report), None)
     if error is not None:
         location = "/" + "/".join(str(part) for part in error.absolute_path)
         raise ApiError(422, f"report does not match schema 3 at {location} ({error.validator})")
@@ -488,6 +480,7 @@ def finding_item(finding, row, day):
     item = overlay_finding(finding, row, day)
     item["status"] = "suppressed" if item["suppressed"] else "open"
     item["exception"] = item.get("exception")
+    item["exception_eligible"] = exception_eligible(finding)
     return item
 
 
@@ -650,6 +643,12 @@ def validate_options(options):
         engines = options["engines"]
         if not isinstance(engines, str) or not ENGINES.fullmatch(engines):
             raise ApiError(422, "options.engines must be auto, all, none or a comma-separated engine list")
+        try:
+            engines = engine_registry.normalize_names(engines)
+        except ValueError as exc:
+            raise ApiError(422, f"options.engines: {exc}") from None
+        if "trivy-image" in engines.split(","):
+            raise ApiError(422, "options.engines: trivy-image needs an image reference, which jobs do not accept")
         result["engines"] = engines
     if options.get("sbom") is not None:
         if not isinstance(options["sbom"], bool):
@@ -778,15 +777,21 @@ def locked_job(db, job_id):
     return job
 
 
-def held_job(db, job_id, token_id, worker_name, attempt=None, *, replay=False):
-    job = locked_job(db, job_id)
+def require_holder(job, token_id, worker_name, attempt):
     # Legacy workers can finish an initial claim. Reassignments require the claim generation.
     generation = 1 if attempt is None else attempt
     if (type(generation) is not int or generation != job.attempts or job.token_id != token_id
             or (worker_name is not None and job.worker != worker_name)):
         raise ApiError(409, "job lease is not held by this worker")
+
+
+def held_job(db, job_id, token_id, worker_name, attempt=None, *, replay=False):
+    job = locked_job(db, job_id)
+    require_holder(job, token_id, worker_name, attempt)
     if replay and attempt is not None and job.status == "succeeded" and job.scan_id is not None:
         return job
+    if job.status == "cancelled":
+        raise ApiError(409, "job was cancelled")
     if job.status != "running" or job.lease_expires_at is None or job.lease_expires_at <= utcnow():
         raise ApiError(409, "job lease is no longer active")
     return job
@@ -795,6 +800,9 @@ def held_job(db, job_id, token_id, worker_name, attempt=None, *, replay=False):
 def heartbeat(db, settings, job_id, token_id, worker_name=None, attempt=None):
     job = locked_job(db, job_id)
     if job.status == "cancelled":
+        # Only the attempt that was cancelled hears so; a worker whose lease ran out earlier and
+        # whose job was reassigned before the cancel learns that it lost the lease.
+        require_holder(job, token_id, worker_name, attempt)
         return {"lease_seconds": 0, "cancelled": True}
     job = held_job(db, job_id, token_id, worker_name, attempt)
     job.lease_expires_at = utcnow() + timedelta(seconds=settings.lease_seconds)
@@ -865,10 +873,14 @@ def enqueue_due(db, settings, now=None):
             scan_path = db.scalar(select(Project.scan_path).where(Project.id == project_id))
             checked = validate_source(source, settings, scan_path=scan_path, confined=not admin_source)
             job.source = queued_source(checked, admin_source=admin_source, scan_path=scan_path)
-            job.options = validate_options(options)
         except ApiError as exc:
             job.status, job.finished_at, job.error = "failed", now, f"schedule source rejected: {exc.detail}"
         else:
+            try:
+                job.options = validate_options(options)
+            except ApiError as exc:
+                job.status, job.finished_at, job.error = "failed", now, f"schedule options rejected: {exc.detail}"
+        if job.status != "failed":
             try:
                 check_queue_capacity(db, project_id)
             except ApiError as exc:

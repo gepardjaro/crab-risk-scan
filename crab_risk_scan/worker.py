@@ -38,6 +38,8 @@ MAX_WORKER_ERRORS = 3
 GIT_TIMEOUT = 600
 # Seconds a cancelled or timed-out scan gets to stop its engine and remove its workspaces.
 STOP_GRACE = 15
+# Most seconds between two cancellation checks of a running job, whatever the lease.
+CANCEL_POLL = 10.0
 GIT_REF = re.compile(r"[A-Za-z0-9._/][A-Za-z0-9._/-]{0,199}")
 COMMIT = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
 ENGINES = re.compile(r"auto|all|none|[a-z][a-z-]{0,31}(,[a-z][a-z-]{0,31}){0,15}")
@@ -171,6 +173,11 @@ def lease_value(value):
     return min(value, LEASE_LIMIT) if math.isfinite(value) and value > 0 else None
 
 
+def heartbeat_interval(lease_seconds):
+    """A third of the lease keeps it alive; the cap bounds how late the worker sees a cancel."""
+    return max(1.0, min(lease_seconds / 3, CANCEL_POLL))
+
+
 class Heartbeat(threading.Thread):
     """Extends the job lease until stopped; flags cancellation or a lost lease.
 
@@ -197,6 +204,31 @@ class Heartbeat(threading.Thread):
         # Not `_stop`: threading.Thread defines a private _stop() method before Python 3.13.
         self._halt = threading.Event()
 
+    def check(self):
+        """Send one heartbeat and return its outcome without touching shared state, so it is safe
+        to call while the thread may still run: ("cancelled", None), ("lost", None),
+        ("ok", lease_seconds or None) or ("error", message). A heartbeat succeeds only when the
+        server answers with a lease duration or a cancellation flag."""
+        try:
+            status, body = self.client.request("POST", f"/jobs/{self.job_id}/heartbeat", self.claim_identity)
+        except ServerError as exc:
+            if exc.status in (401, 403, 404, 409):
+                return "lost", None
+            return "error", str(exc)
+        except OSError as exc:
+            return "error", type(exc).__name__
+        except (ValueError, RecursionError) as exc:  # Client raises InvalidResponse; kept for other clients
+            return "error", f"unreadable answer ({type(exc).__name__})"
+        if not isinstance(body, dict):
+            return "error", str(InvalidResponse(status))
+        if body.get("cancelled"):
+            return "cancelled", None
+        lease = lease_value(body.get("lease_seconds"))
+        if lease is None and not isinstance(body.get("cancelled"), bool):
+            # Some other JSON object, such as a gateway's error: the lease was not extended.
+            return "error", str(InvalidResponse(status, "response is not a heartbeat answer"))
+        return "ok", lease
+
     def run(self):
         while not self._halt.wait(self.interval):
             try:
@@ -210,37 +242,25 @@ class Heartbeat(threading.Thread):
                 return
 
     def beat(self):
-        """Send one heartbeat. Returns False when the job must stop."""
-        try:
-            status, body = self.client.request("POST", f"/jobs/{self.job_id}/heartbeat", self.claim_identity)
-        except ServerError as exc:
-            if exc.status in (401, 403, 404, 409):
-                self.lose()
-                return False
-            self.failed(exc)
-            return True
-        except OSError as exc:
-            self.failed(type(exc).__name__)
-            return True
-        if not isinstance(body, dict):
-            self.failed(InvalidResponse(status))
-            return True
-        if body.get("cancelled"):
+        """Send one heartbeat and apply its outcome. Returns False when the job must stop."""
+        outcome, value = self.check()
+        if outcome == "lost":
+            self.lose()
+            return False
+        if outcome == "cancelled":
             self.cancelled.set()
             return False
-        lease = lease_value(body.get("lease_seconds"))
-        if lease is None and not isinstance(body.get("cancelled"), bool):
-            # Some other JSON object, such as a gateway's error: the lease was not extended.
-            self.failed(InvalidResponse(status, "response is not a heartbeat answer"))
+        if outcome == "error":
+            self.failed(value)
             return True
         self.renewed = time.monotonic()
-        if lease is not None:
-            self.set_lease(lease)
+        if value is not None:
+            self.set_lease(value)
         return True
 
     def set_lease(self, seconds):
         self.lease = min(seconds, LEASE_LIMIT)
-        self.interval = max(1.0, self.lease / 3)
+        self.interval = heartbeat_interval(self.lease)
 
     def log(self, message):
         try:
@@ -406,11 +426,18 @@ class Worker:
                    "--output", str(output / "report.json")]
         if options.get("sbom"):
             command += ["--sbom", "--output", str(output / "sbom.cdx.json")]
-        engines = options.get("engines")
-        if engines:
-            if not ENGINES.fullmatch(engines):
+        selection = options.get("engines")
+        if selection:
+            if not ENGINES.fullmatch(selection):
                 raise JobError("invalid engines option")
-            command += ["--engines", engines]
+            try:
+                selection = engines.normalize_names(selection)
+            except ValueError as exc:
+                raise JobError(f"invalid engines option: {exc}") from None
+            if "trivy-image" in selection.split(","):
+                raise JobError("invalid engines option: trivy-image needs an image reference, "
+                               "which jobs do not accept")
+            command += ["--engines", selection]
         if options.get("fail_on"):
             if options["fail_on"] not in LEVELS:
                 raise JobError("invalid fail_on option")
@@ -506,6 +533,8 @@ class Worker:
                     raise InvalidResponse(status, "response is not the expected answer")
                 return status, response
             except ServerError as exc:
+                # A retry may reach a server that stored the first attempt and now refuses the job.
+                exc.retried = attempt > 0
                 # An invalid response is retried like a 5xx: /complete replays a stored result, and a
                 # /fail that went through answers the retry with 409.
                 if (exc.status < 500 and not isinstance(exc, InvalidResponse)) or attempt == attempts - 1:
@@ -543,7 +572,7 @@ class Worker:
         if workspace is not None and os.path.lexists(workspace.name):
             self.say(f"could not remove the workspace of job {job_id}: {workspace.name}")
         if heartbeat.cancelled.is_set():
-            self.say(f"job {job_id} {'lease was lost' if heartbeat.lost else 'was cancelled'}; stopped")
+            self.say(f"job {job_id} {cancel_reason(heartbeat)}; stopped")
             return "cancelled"
         try:
             if result is not None:
@@ -569,7 +598,17 @@ class Worker:
                                                **heartbeat.claim_identity})
             self.say(f"job {job_id} failed: {str(error)[:200]}")
         except (ServerError, OSError) as exc:
-            self.say(f"could not report the result of job {job_id}: {exc}")
+            # The server refuses a result for a job cancelled after the last heartbeat, so ask it why.
+            reason = cancel_reason(heartbeat) if isinstance(exc, ServerError) and exc.status == 409 else None
+            # After a retry the job may have ended through our own first attempt, which also reads
+            # as a lost lease; only a cancel is unambiguous then.
+            if reason == "lease was lost" and getattr(exc, "retried", False):
+                reason = None
+            if reason is None:
+                self.say(f"could not report the result of job {job_id}: {exc}")
+                return outcome
+            self.say(f"job {job_id} {reason}; result discarded")
+            return "cancelled"
         except Exception as exc:  # noqa: BLE001 - the lease returns the job to the queue
             self.say(f"could not report the result of job {job_id}: {type(exc).__name__}")
         return outcome
@@ -578,6 +617,24 @@ class Worker:
 def scan_answer(response):
     """True for the answer of /complete: a JSON object with an integer scan ID."""
     return isinstance(response, dict) and type(response.get("scan_id")) is int
+
+
+def cancel_reason(heartbeat):
+    """Why the job ended under the worker: "was cancelled", "lease was lost" or None (unknown).
+
+    Uses the heartbeat thread's verdict when it has one, else one probe that sets no shared state,
+    since the thread may still be running after stop() gave up waiting for it."""
+    if heartbeat.cancelled.is_set():
+        lost = heartbeat.lost
+    else:
+        try:
+            outcome, _ = heartbeat.check()
+        except Exception:  # noqa: BLE001 - the probe only refines a message
+            return None
+        if outcome not in ("cancelled", "lost"):
+            return None
+        lost = outcome == "lost"
+    return "lease was lost" if lost else "was cancelled"
 
 
 def scan_environment(scratch):

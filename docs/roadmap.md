@@ -1,18 +1,8 @@
 # CRAB roadmap
 
-The CLI, CI runner and self-hosted WebUI use one scanning core. The core never depends on the WebUI, an external API or a database server. Phases 1–4 describe the implementation and its acceptance targets, not a published release. **0.3.0 is a candidate on hold**: see the [release decision and evidence](release-0.3.0.md) and [measured coverage](gap-analysis.md#7-status-in-030).
+The CLI, CI runner and self-hosted WebUI use one scanning core; it does not depend on the WebUI or database. See [architecture](architecture.md) for the module boundaries, [coverage](coverage.md) for measured behavior, and [releases](https://github.com/jarhu/crab-risk-scan/releases) for tagged versions. Commands on `main` may be newer than an installed release.
 
-```mermaid
-flowchart TD
-  CLI["CLI: crab-risk-scan scan"] --> CORE
-  RUN["Runner: crab-risk-scan ci"] --> CORE
-  WEB["WebUI + API: crab-risk-scan serve"] --> JOBS["Job queue"]
-  JOBS --> WRK["Workers: crab-risk-scan worker"]
-  WRK --> CLI
-  CORE["Core: orchestration, adapters, normalization, correlation, policy, prioritization"] --> ENG["Pinned engines: SAST, secrets, IaC, SCA, SBOM"]
-  CORE --> REP["Reports: JSON, SARIF, Markdown, HTML, CSV, DOCX, Code Quality, VEX, CycloneDX, SPDX"]
-  RUN -. "connected mode" .-> WEB
-```
+The [original phases 1–4](https://github.com/jarhu/crab-risk-scan/blob/c9aee35af8646287569bd29a82a629e971f8b527/docs/roadmap.md#phase-1-scanning-engine-and-cli) are implementation history, not a feature or release checklist. The [0.2 gap analysis](https://github.com/jarhu/crab-risk-scan/blob/c9aee35af8646287569bd29a82a629e971f8b527/docs/gap-analysis.md) records the comparison, rejected alternatives and original priorities. The [0.3.0 decision record](release-0.3.0.md) preserves the later qualification evidence and its limits.
 
 ## CLI migration
 
@@ -44,6 +34,18 @@ Reports using `--compose-rendered` add optional schema-3 `rendered_compose` depl
 
 Reports using `--docker-bench` add optional schema-3 `runtime_assessments`, `container_coverage.runtime-bench`, finding-level `runtime_assessment` and `comparison.runtime_bench`. Older strict validators and receiving CRAB servers reject these additions (HTTP 422). Upgrade receiving servers and external report validators before enabling Docker Bench imports in scanners, workers or CI. Historical reports remain readable but lack runtime evidence; collect a fresh assessment with explicit expected checks before using runtime new-only gates. Roll back producers before consumers.
 
+### Image reference policy compatibility (#77)
+
+Opt-in `--image-reference-policy` adds schema-3 `container_coverage.image-references` and finding `image_reference` fields. Upgrade receiving servers and external validators before enabling it. Existing reports remain readable; historical reports do not establish this policy coverage.
+
+### OS lifecycle compatibility (#80)
+
+Opt-in `--image-lifecycle` adds `image_archives[].os_lifecycle` and policy v1 `gates.image_eol` with its corresponding violation. Upgrade receiving schema-3 validators, servers and policy validators before enabling these options. Older reports remain readable; they cannot establish lifecycle coverage.
+
+### Image secret report compatibility (#76)
+
+Opt-in `--image-secrets` extends `image_archives[].secrets` with complete/partial, adds `secret_coverage` and finding `image_secret`, and adds policy v1 `gates.image_secrets` and its violation identifier. Upgrade receiving servers, external report validators and policy validators before enabling the feature. Older reports remain readable but provide no image-secret evidence. Roll back producers before consumers.
+
 ## Decisions
 
 | Topic | Choice | Reason |
@@ -51,75 +53,20 @@ Reports using `--docker-bench` add optional schema-3 `runtime_assessments`, `con
 | Command name | `crab-risk-scan` with subcommands `scan`, `ci`, `serve`, `worker` | Bare `crab` and "Crab-Runner" already identify other projects |
 | Python | 3.11 or newer | Python 3.10 reached end of life in October 2026. Current FastAPI and SQLAlchemy releases require 3.11. |
 | Core dependencies | Standard library only, with `argparse` for the CLI | The core CLI can be installed from one wheel. Optional parsers, engines and their data require separate staging. |
-| Optional extras | `docx`, `server`, `postgres`, `pinch` | Each interface pulls its own dependencies |
+| Optional extras | Separate parser, document and server extras in [pyproject.toml](../pyproject.toml) | Install only dependencies needed by the selected interfaces. |
 | Policy and exception files | JSON, versioned | Matches the run manifest and keeps one input convention |
-| Server | FastAPI with SQLAlchemy. SQLite by default, PostgreSQL optional. React and TypeScript UI built with Vite. | Matches the planned stack. One process for small installations. |
+| Server | FastAPI with SQLAlchemy. SQLite by default, PostgreSQL optional. React and TypeScript UI built with Vite. | A small installation does not need a separate database server. |
 | Workers | The stock scanner image runs `crab-risk-scan worker`, which calls the CLI in a subprocess | The scan path is identical in every mode. Workers need no server dependencies. |
 | Offline operation | Stage both `engines install` (version- and hash-pinned tools) and `db update` (rolling Trivy and OSV data) with network access. | Transfer the prepared runtime and cache outside the target; select the cache via `CRAB_CACHE_DIR` or `--cache-dir`. Offline flags do not replace network isolation. |
 | Isolation | Restricted environment, private working directory, timeouts and POSIX resource limits. Containers add `--network none` or an internal network. | Third-party engines parse untrusted repositories |
 | Outbound network | Optional [network policy](network.md): an operator file at a fixed system location, narrowed by `CRAB_NETWORK_POLICY` and `--network-policy`. It lists exact HTTPS origins per purpose (upload, server, git, engines, databases, analysis). CRAB connects directly, without proxies, and refuses engine traffic unless `engine_network` is `allow`. | Destinations that a checkout, flag or environment variable chooses cannot widen the operator's policy. CRAB can check only its own connections. |
 
-## Module layout
+## Where to find implemented behavior
 
-| Logical module | Location |
-|---|---|
-| crab-core | `crab_risk_scan/pipeline.py`, `engines.py`, `integrity.py`, `reporting.py`, `triage.py`, `enrich.py`, `netpolicy.py` |
-| crab-adapters | `crab_risk_scan/adapters.py`, `engines.lock.json`, `engines/` |
-| crab-cli | `crab_risk_scan/__main__.py` |
-| crab-runner | `crab_risk_scan/runner.py`, `integrations/` |
-| crab-api | `crab_risk_scan/server/`, `crab_risk_scan/worker.py` |
-| crab-web | `web/` (built into `crab_risk_scan/server/static/`) |
-| crab-reporting | `crab_risk_scan/reports/` |
-| crab-sbom | `crab_risk_scan/sbom.py` |
-| crab-policies | `crab_risk_scan/policy.py`, `crab_risk_scan/schemas/` |
-| deployments | `deployments/docker/`, `compose.yaml` |
-
-## Phase 1: scanning engine and CLI
-
-| Deliverable | Acceptance |
-|---|---|
-| Report schema 3 | Findings carry category and kind. Adapters retain supported evidence such as CWE, CVSS and applicable fixed versions. A JSON Schema validates report structure. |
-| Line-independent fingerprints | Unrelated line shifts preserve source fingerprints. Carrying a credential exception forward also requires exact source evidence and the project key. |
-| Engine orchestration | `auto` skips missing engines. `all` or named engines fail if applicable but missing. Missing required offline data or truncated engine discovery gives incomplete coverage (exit 2). |
-| Generic SARIF import | SARIF 2.1.0 from any producer becomes normalized findings |
-| Policy v1 and exceptions v2 | Gates include unsuppressed `kind: review` by default (`include_review: true`); opting out leaves those findings visible. Exceptions carry status, optional expiry and ticket. Stale and expired entries are reported. |
-| Prioritization | Offline EPSS and KEV files enrich findings and drive gates |
-| Reports | JSON, SARIF with rule metadata, Markdown, standalone HTML, CSV, DOCX, GitLab Code Quality and CycloneDX VEX |
-| SBOM | CycloneDX and SPDX inventories from one Syft run, license policy findings |
-| Offline databases | A prepared cache supports Trivy and OSV-Scanner under `--network none`; the [release rehearsal](release-0.3.0.md#evidence) is not proof of a published image. |
-| Container configuration | Final Dockerfile `USER`; Compose privileged mode, socket mounts, writable sensitive host paths, devices and device cgroup rules, disabled confinement, explicit root, host namespaces, added capabilities and administrative ports on all interfaces, plus opt-in hardening checks; and a local OCI image archive's runtime user, reported per scope in `container_coverage`. A partially evaluated scope gives exit 2. |
-| Checkov framework coverage | Each selected Checkov framework reports its own evaluation status. A missing Checkov finding is fixed only after a completed evaluation of the same framework. |
-| Interfile taint | Opengrep's `crab-python-request-sql` follows Flask request input to SQL text in another file. JSON `data_flow` and SARIF `codeFlows` keep the ordered trace. |
-
-## Phase 2: container and CI runner
-
-| Deliverable | Acceptance |
-|---|---|
-| Runner | `crab-risk-scan ci` detects GitHub Actions, GitLab CI, Azure Pipelines and Jenkins, writes an artifact folder, a job summary and annotations, and exits with the policy result |
-| Baseline comparison | `--new-since` distinguishes new, unchanged, fixed and unverified findings against a baseline with the same repository URL and target. A missing result is not a verified fix without comparable coverage. |
-| Scanner image | Pinned engines installed with checksum verification, non-root user, offline by default |
-| CI templates | GitHub Action, GitLab template with separate scan and gate jobs, Azure DevOps steps, Jenkinsfile, pre-commit hook |
-| Connected mode | The runner uploads the report and SBOM to a CRAB server when given a URL and token |
-
-## Phase 3: WebUI and API
-
-| Deliverable | Acceptance |
-|---|---|
-| Deployment | `docker compose up -d` starts the API with the WebUI, one or more workers and optional PostgreSQL |
-| Projects and history | Projects, scan history, upload from runners and scan jobs |
-| Findings | Filtering, triage into exceptions and export of the exceptions file for CI |
-| Comparison | New, unchanged, fixed and unverified findings between two scans |
-| Reports | Server downloads render stored scan results; DOCX needs the optional renderer. An SBOM is downloadable only if stored with that scan. |
-
-## Phase 4: advanced reporting and centralized runners
-
-| Deliverable | Acceptance |
-|---|---|
-| DOCX templates and executive summaries | Technical and executive templates, plus custom DOCX templates |
-| RBAC | Administrators and project members with maintainer or viewer roles |
-| Distributed workers | Leased jobs, heartbeats and automatic requeue after a lost worker |
-| Scheduled scans | Cron schedules per project without duplicate runs across API instances |
-| Organization dashboards | Severity, category, policy and trend views across projects |
+- [Coverage](coverage.md) and [rule catalog](detection-rules.md): which inputs were tested, what findings mean, and what the scanner cannot establish.
+- [Integrations](integrations.md) and [CI](ci.md): offline staging, pinned engines, baseline identity, and scan/gate exit status.
+- [Reporting](reporting.md): output contracts, policy results, inventories and rendering saved evidence.
+- [Server](server.md), [API](api.md) and [WebUI](webui.md): jobs, history, triage, authorization and operator workflows.
 
 ## Migration from 0.2
 
@@ -136,6 +83,8 @@ of those jobs outside the project boundary, submit it again after upgrading. Set
 uses a filesystem alias so workers can compare it to the resolved scan directory.
 
 `PATCH /schedules/{id}` no longer re-validates a `source` equal to the stored one (an empty git `ref` is ignored) and no longer gives it to the caller. Previously any PATCH that carried the source, such as the WebUI's cron-only edit, re-validated it under the caller's role: maintainers got 422 on administrator path schedules, and an administrator's edit silently widened a maintainer schedule to the worker scope. An administrator who wants the wider scope now changes the source or re-creates the schedule. Clients that re-send the source unchanged need no change.
+
+Job and schedule `options.engines` are checked against the engine registry (#160): unknown names, keywords mixed with names and `trivy-image` now answer 422 instead of creating a job that always failed, and the returned value is normalized (`osv` becomes `osv-scanner`).
 
 ### Upgrading to posture scans
 
@@ -158,6 +107,8 @@ History groups scans by project, target, repository, branch and scan root. The r
 Schema 2 adds one scan per worker job. The upgrade keeps historical scans and preserves the result linked from each job. Any older duplicate scans remain in history with the redundant job association cleared. Upgrade workers alongside the API for retries after a lease expires.
 
 For stable credential exceptions, configure `CRAB_CREDENTIAL_KEY` in the trusted scanner environment with a separate randomly generated 32-byte key per project, encoded as 64 hexadecimal characters. Store it in the project's secret store. The key stays out of reports and external engine environments. Re-review existing credential exceptions after upgrading or rotating the key. Findings with missing source evidence remain open and actionable under a new-only gate. Other fingerprints retain their existing semantics.
+
+The server, CI and integration guides and `worker --help` now name `CRAB_CREDENTIAL_KEY`. `compose.yaml` passes it from `.env` to the workers. The GitHub Action adds an optional `credential-key` input, the Azure Pipelines template an optional `credentialKeyVariable` parameter (default `CRAB_CREDENTIAL_KEY`) and the Jenkinsfile an optional `CRAB_CREDENTIAL_KEY_CREDENTIAL` Secret text credential ID (default empty, no key). All three forward a non-empty key to the scan in standalone and connected mode. Finding items in the scan findings and compare API responses gain an additive `exception_eligible` boolean, derived from the stored report, and the WebUI finding drawer shows a notice instead of the triage form when it is `false`; older servers omit the field. Schema-3 reports gain an optional top-level `credential_identity` object (`key`: `missing`, `invalid` or `present`; `unidentified`: count) when credential findings lack an identity or the configured key is malformed and was ignored; `scan` prints a matching stderr warning and the `ci` console summary a `Credential identity:` line (see [reporting](reporting.md#credential-identity)). These changes are additive: no database or CLI migration, older reports omit the field, and exit statuses and gates are unchanged. A server deployment's workers apply one key to every project they serve, so separate per-project keys need separate deployments.
 
 Schema-3 comparisons may include `unverified` for missing findings whose producer or scan target lacks comparable coverage. Older reports can omit this field.
 
@@ -197,22 +148,12 @@ Error and coverage reasons can now carry a dotted suffix that names the cause: `
 
 `scan` and `ci` accept `--keep-raw DIR`, which keeps a private copy of each executed engine's raw report and a replayable `run-manifest.json`. The option is additive: without it, nothing changes. With it, the report schema, stdout and exit statuses are unchanged on success; when a copy is refused, the scan exits 2 after writing its outputs, and `ci` records the reason in the new `crab-run.json` key `raw_error` (`null` otherwise). Workers never pass it. Raw reports that a killed worker job leaves in the system temporary directory are tracked separately (#158).
 
-## Planned Docker and OCI work
+## Docker and OCI work
 
-GitHub milestones group upcoming work separately from the implementation phases above. See the [rule catalog](detection-rules.md) and [coverage guide](coverage.md) for current behavior.
+The milestones track work across releases, not a capability matrix. For example, `main` can [discover image references and scan local archives](integrations.md#offline-image-discovery-and-archive-scanning), run [Compose checks](detection-rules.md), [attribute findings to verified layer/base evidence](integrations.md#image-vulnerability-layer-and-base-evidence), [inspect pre-rendered Compose](integrations.md#effective-compose-deployments-offline-input) and [import saved Docker Bench assessments](integrations.md#saved-docker-bench-for-security-evidence). These modes do not inspect a live deployment.
 
-| Milestone | Planned work |
-|---|---|
-| [3 · Docker misconfiguration detection](https://github.com/jarhu/crab-risk-scan/milestone/3) | Discover image references ([#75](https://github.com/jarhu/crab-risk-scan/issues/75)), detect image secrets ([#76](https://github.com/jarhu/crab-risk-scan/issues/76)), enforce digest and source policies ([#77](https://github.com/jarhu/crab-risk-scan/issues/77)), expand Compose checks ([#78](https://github.com/jarhu/crab-risk-scan/issues/78)), scan Docker and OCI exports without a daemon ([#79](https://github.com/jarhu/crab-risk-scan/issues/79)), and flag unsupported operating systems ([#80](https://github.com/jarhu/crab-risk-scan/issues/80)). |
-| [4 · Finding ownership and remediation](https://github.com/jarhu/crab-risk-scan/milestone/4) | Trace affected packages to layers ([#81](https://github.com/jarhu/crab-risk-scan/issues/81)), separate inherited and application changes ([#82](https://github.com/jarhu/crab-risk-scan/issues/82)), compare image versions ([#83](https://github.com/jarhu/crab-risk-scan/issues/83)), assess rendered Compose services ([#84](https://github.com/jarhu/crab-risk-scan/issues/84)), and import saved runtime assessments ([#85](https://github.com/jarhu/crab-risk-scan/issues/85)). |
-| [5 · Dependency prioritization and remediation](https://github.com/jarhu/crab-risk-scan/milestone/5) | Scan selected platforms ([#86](https://github.com/jarhu/crab-risk-scan/issues/86)), correlate per-image SBOMs with advisories ([#87](https://github.com/jarhu/crab-risk-scan/issues/87)), check Dockerfile downloads and build secrets ([#88](https://github.com/jarhu/crab-risk-scan/issues/88)), verify signatures and provenance offline ([#89](https://github.com/jarhu/crab-risk-scan/issues/89)), and map evidence to opt-in CIS and OWASP profiles ([#90](https://github.com/jarhu/crab-risk-scan/issues/90)). |
-
-Start with image discovery and archive identity. Use verified digests and platforms to connect findings to their sources. Layer evidence supports base-image attribution, and comparable coverage is required before marking a finding resolved. Keep host assessments separate from image findings.
-
-Verify new checks with positive and corrected offline fixtures through both `scan` and `ci`. Report missing inputs and unsupported checks explicitly. Keep secret values out of stored evidence, logs and reports.
+`--image-select` chooses a manifest, not every platform in an index ([#86](https://github.com/jarhu/crab-risk-scan/issues/86)); `--image-sbom` accepts one archive, not a fleet of images ([#87](https://github.com/jarhu/crab-risk-scan/issues/87)). Opt-in `--image-secrets` reviews a verified archive's files, configuration and history with a fixed detector pack ([#76](https://github.com/jarhu/crab-risk-scan/issues/76), [image secret review](integrations.md#offline-image-secret-review-76)). Signature verification ([#89](https://github.com/jarhu/crab-risk-scan/issues/89)) and CIS/OWASP policy profiles ([#90](https://github.com/jarhu/crab-risk-scan/issues/90)) are tracked work, not guarantees of an offline scan. See [open milestones](https://github.com/jarhu/crab-risk-scan/milestones) for the backlog.
 
 ## Later
 
-These items from the gap analysis follow the four phases: further Opengrep taint rule packs, reachability, monorepo subprojects, an MCP server, signed report attestations and compliance mappings for OWASP, PCI DSS and the EU Cyber Resilience Act.
-
-[Gap analysis](gap-analysis.md) · [Architecture](architecture.md) · [Integrations](integrations.md)
+Open work includes [dependency reachability](https://github.com/jarhu/crab-risk-scan/issues/43) and [remediation deadlines](https://github.com/jarhu/crab-risk-scan/issues/41). A package path is not a call path, and ownership mapping is not a per-subproject policy gate. Signed reports, MCP integration and regulatory qualification were proposals in the historical comparison, not release commitments.

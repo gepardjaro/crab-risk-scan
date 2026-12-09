@@ -7,12 +7,16 @@ from . import __version__
 from .adapters import ADAPTERS, trivy
 from .jinja import MESSAGES as JINJA_CONTEXTS
 from .image_provenance import classify, merge_evidence
-from .evidence import (CATEGORIES, INVALID, LEVELS, SourceLines, array, assign_fingerprints, error_reason, http_uri,
+from .evidence import (CATEGORIES, INVALID, LEVELS, SourceLines, array, assign_fingerprints,
+                       credential_identity_summary, error_reason, http_uri,
                        load_json, fingerprint, mapping, relative_path, token)
 from .policy import evaluate
 from .triage import link_inventory
 
 INVENTORY_LIMIT = 32 * 1024 * 1024
+# Report-local build metadata, not a deployment or OSV-Scanner version. It identifies
+# range-aware OSV fixes checked for agreement across *all* copies of each fingerprint.
+OSV_FIX_EVIDENCE_SUFFIX = "+osvfix.1"
 # CWE for each built-in rule.
 BUILTIN_CWE = {"CRAB-PY-001": ["CWE-295"], "CRAB-CTR-001": ["CWE-250"], "CRAB-HTML-001": ["CWE-319"],
                "CRAB-SQL-001": ["CWE-732"], "CRAB-IMG-001": ["CWE-250"],
@@ -56,9 +60,11 @@ def manifest(path):
 def builtin(local, root, sources):
     findings = []
     for hit in local:
-        if "image_digest" in hit or "runtime_assessment" in hit:
+        if "image_secret" in hit:
+            module = "Sniffer"
+        elif "image_digest" in hit or "runtime_assessment" in hit:
             module = "Exoskeleton"
-        elif hit["rule"] == "CRAB-CTR-001" or hit["rule"].startswith("CRAB-COMPOSE-"):
+        elif hit["rule"] == "CRAB-CTR-001" or hit["rule"].startswith(("CRAB-COMPOSE-", "CRAB-IMGREF-")):
             module = "Burrow"
         else:
             module = "Claws"
@@ -74,12 +80,19 @@ def builtin(local, root, sources):
             entry.update(producer="docker-bench-security", producer_version=meta["version"],
                          rule_pack="docker-bench-security@" + meta["version"],
                          runtime_assessment=meta, resource=meta["target"], fingerprint=hit["fingerprint"])
+        elif "image_secret" in hit:
+            entry.update(image_digest=hit["image_digest"], image_secret=hit["image_secret"],
+                         fingerprint=hit["fingerprint"], cwe=["CWE-798"])
         elif "image_digest" in hit:
             entry["image_digest"] = hit["image_digest"]
             entry["fingerprint"] = fingerprint(["crab", hit["rule"], hit["image_digest"]])
         elif "rendered_compose" in hit:
             entry.update(framework="compose-rendered", resource=hit["resource"], rendered_compose=hit["rendered_compose"],
                          fingerprint=hit["fingerprint"])
+        elif "image_reference" in hit:
+            entry.update(image_reference=hit["image_reference"],
+                         _identity=[hit["reference_context"], hit["image_reference"]["reason"],
+                                    hit["resolved_reference"]])
         elif "resource" in hit:
             entry.update(framework="compose", resource=hit["resource"], _identity=hit["resource"])
         if hit["rule"] in BUILTIN_CWE:
@@ -154,6 +167,7 @@ def collect(local, *, root, inputs=(), run_manifest=None, revision=None, branch=
         except INVALID as exc:
             errors.append({"reason": error_reason("invalid_run_manifest", exc)})
     imports = []
+    report_version = __version__
     for index, (name, path, meta) in enumerate(inputs, 1):
         meta = dict(meta or {})
         version, rule_pack = (identifier(meta.get(k)) for k in ("version", "rule_pack"))
@@ -200,6 +214,8 @@ def collect(local, *, root, inputs=(), run_manifest=None, revision=None, branch=
                 hit.setdefault("producer_version", version)
                 hit.update(rule_pack=rule_pack, inputs=[index])
             findings.extend(assign_fingerprints(batch.findings, root, sources))
+            if name == "osv":
+                report_version = __version__ + OSV_FIX_EVIDENCE_SUFFIX
             if name == "checkov":
                 _checkov_coverage(entry, meta, batch)
         except INVALID as exc:
@@ -215,6 +231,9 @@ def collect(local, *, root, inputs=(), run_manifest=None, revision=None, branch=
         kept = unique.setdefault(hit["fingerprint"], hit)
         if kept is not hit and "inputs" in hit:
             kept.setdefault("inputs", []).extend(hit["inputs"])
+            # Absence counts as disagreement too; once dropped, a later fix cannot restore it.
+            if kept["producer"] == "osv" and kept.get("fixed_version") != hit.get("fixed_version"):
+                kept.pop("fixed_version", None)
             if "image_layer" in kept or "image_layer" in hit:
                 kept["image_layer"] = merge_evidence(kept.get("image_layer"), hit.get("image_layer"))
             if "data_flow" not in kept and "data_flow" in hit:
@@ -222,11 +241,19 @@ def collect(local, *, root, inputs=(), run_manifest=None, revision=None, branch=
             if "aliases" in hit:
                 kept["aliases"] = sorted(set(kept.get("aliases", []) + hit["aliases"]))
     observations = list(unique.values())
+    # Correlate only an exact source-line overlap; retain both independent producers and fingerprints.
+    checkov = {}
+    for hit in observations:
+        if hit["producer"] == "checkov" and hit["rule"] == "CKV_DOCKER_7" and hit.get("line"):
+            checkov.setdefault((hit["path"], hit["line"]), []).append(hit["fingerprint"])
+    for hit in observations:
+        if hit.get("image_reference") and hit["rule"] == "CRAB-IMGREF-001" and (related := checkov.get((hit["path"], hit["line"]))):
+            hit["image_reference"]["related_checkov"] = sorted(set(related))
     for hit in observations:
         if "inputs" in hit:
             hit["inputs"] = sorted(set(hit["inputs"]))
     target = root.resolve().name[:256] or "target"
-    report = {"schema_version": 3, "tool": {"name": "crab-risk-scan", "version": __version__},
+    report = {"schema_version": 3, "tool": {"name": "crab-risk-scan", "version": report_version},
               "target": target, "revision": revision, "branch": branch, "repository": repository,
               "files_scanned": local["files_scanned"], "imports": imports, "findings": observations,
               "groups": [], "errors": errors}
@@ -236,6 +263,8 @@ def collect(local, *, root, inputs=(), run_manifest=None, revision=None, branch=
     for key in ("image_targets", "image_archives", "rendered_compose", "runtime_assessments"):
         if key in local:
             report[key] = local[key]
+    if note := credential_identity_summary(observations):
+        report["credential_identity"] = note
     for row in report.get("image_archives", []):
         if "package_input" in row:
             row["packages"] = imports[row["package_input"] - 1]["status"]

@@ -118,7 +118,12 @@ def add_cli(subparsers):
                             "throttling per client relies on it behind a proxy")
     serve.set_defaults(handler=run_serve)
 
-    command = subparsers.add_parser("worker", help="claim and run scan jobs from a CRAB server")
+    command = subparsers.add_parser(
+        "worker", help="claim and run scan jobs from a CRAB server",
+        description="Claim and run scan jobs from a CRAB server.",
+        epilog="Set CRAB_CREDENTIAL_KEY (64 hex characters) in the worker environment so that credential "
+               "findings (secrets and hard-coded passwords) can be excepted and matched across scans. "
+               "Without a valid key, no exception suppresses them. See docs/server.md.")
     worker.add_arguments(command)
     command.set_defaults(handler=worker.run)
 

@@ -6,7 +6,8 @@ from pathlib import Path
 from unittest import mock
 
 from crab_risk_scan.adapters import checkov, gitleaks, sarif, trivy
-from crab_risk_scan.evidence import assign_fingerprints, purl_key
+from crab_risk_scan import runner
+from crab_risk_scan.evidence import assign_fingerprints, credential_identity_summary, purl_key
 from test_reports import cli, validate
 
 
@@ -93,7 +94,7 @@ class ArchitectureTests(unittest.TestCase):
         self.assertEqual(doc["imports"][0]["status"], "partial")
 
     def test_inserted_line_keeps_fingerprint_and_exception(self):
-        # Regression: docs/gap-analysis.md section 2, an inserted line dropped the suppression.
+        # An unrelated insertion must not invalidate an exception.
         source = "import ssl\nctx = ssl._create_unverified_context()\n"
         (self.root / "client.py").write_text(source)
         (self.root / "Dockerfile").write_text("FROM scratch\nUSER root\n")
@@ -123,7 +124,7 @@ class ArchitectureTests(unittest.TestCase):
         self.assertEqual(len(changed["policy"]["stale_exceptions"]), 2)
 
     def test_gitleaks_cloud_credential_fails_high_threshold(self):
-        # Regression: docs/gap-analysis.md section 2, aws-access-token had severity unknown and exit 0.
+        # An aws-access-token finding previously had severity unknown and exited 0.
         (self.root / "app.env").write_text("KEY=SYNTHETIC_CANARY\n")
         leaks = self.save("leaks.json", [{"RuleID": "aws-access-token", "File": "app.env", "StartLine": 1,
                                           "EndLine": 1, "StartColumn": 5, "EndColumn": 20,
@@ -158,6 +159,45 @@ class ArchitectureTests(unittest.TestCase):
         crlf = assign_fingerprints([dict(r) for r in source], self.root)[0]["fingerprint"]
         (self.root / "a.py").write_bytes(b"x  =  1\n")
         self.assertEqual(crlf, assign_fingerprints([dict(r) for r in source], self.root)[0]["fingerprint"])
+
+    def test_report_states_when_credential_findings_lack_a_key(self):
+        leaks = self.save("leaks.json", [{"RuleID": "generic-api-key", "File": "app.env", "StartLine": 1,
+                                          "EndLine": 1, "StartColumn": 5, "EndColumn": 24}])
+        (self.root / "app.env").write_text("KEY=placeholder-value-01\n")
+        key = "11" * 32
+        for case, value, expected in (("missing", "", {"key": "missing", "unidentified": 1}),
+                                      ("invalid", key[:-1], {"key": "invalid", "unidentified": 1}),
+                                      ("present", key, None)):
+            with self.subTest(key=case), mock.patch.dict(os.environ, {"CRAB_CREDENTIAL_KEY": value}):
+                run = cli("scan", self.root, "--engines", "none", "--gitleaks", leaks)
+                self.assertEqual(run.returncode, 1, run.stderr)
+                doc = validate(json.loads(run.stdout))
+                self.assertEqual(doc.get("credential_identity"), expected)
+                warning = [line for line in run.stderr.splitlines() if "Credential identity" in line]
+                if expected is None:
+                    self.assertEqual(warning, [])
+                    continue
+                self.assertEqual(len(warning), 1, run.stderr)
+                self.assertIn("1 credential finding without an identity", warning[0])
+                self.assertIn("CRAB_CREDENTIAL_KEY", warning[0])
+                self.assertIn("ignored" if case == "invalid" else "not set", warning[0])
+                self.assertNotIn(key[:-1], run.stderr + run.stdout)
+                self.assertNotIn("placeholder-value", run.stderr + run.stdout)
+                lines = runner.summary_lines(doc, exit_code=1)
+                self.assertIn(warning[0].split("warning: ", 1)[1], lines)
+        # A malformed key is reported even when the scan has no credential findings.
+        with mock.patch.dict(os.environ, {"CRAB_CREDENTIAL_KEY": "zz" * 32}):
+            doc = self.collect(0)
+            self.assertEqual(doc["credential_identity"], {"key": "invalid", "unidentified": 0})
+        with mock.patch.dict(os.environ, {"CRAB_CREDENTIAL_KEY": ""}):
+            self.assertNotIn("credential_identity", self.collect(0))
+
+    def test_credential_identity_summary_counts_bandit_password_rules(self):
+        hits = [{"producer": "bandit", "rule": rule, "category": "sast"} for rule in ("B105", "B106", "B107", "B602")]
+        hits.append({"producer": "bandit", "rule": "B105", "category": "sast", "credential_identity": "hmac-sha256-v1"})
+        with mock.patch.dict(os.environ, {"CRAB_CREDENTIAL_KEY": ""}):
+            self.assertEqual(credential_identity_summary(hits), {"key": "missing", "unidentified": 3})
+            self.assertIsNone(credential_identity_summary(hits[3:]))
 
     @mock.patch.dict(os.environ, {"CRAB_CREDENTIAL_KEY": "11" * 32})
     def test_exception_for_a_placeholder_does_not_cover_a_swapped_secret(self):

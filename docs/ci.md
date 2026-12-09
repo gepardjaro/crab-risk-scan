@@ -28,6 +28,8 @@ For [ownership](reporting.md#ownership), `--service-map` and `--codeowners auto`
 
 Install CRAB in a trusted environment and run the installed command from outside the target checkout's import path. The scanner image does this for you.
 
+Set `CRAB_CREDENTIAL_KEY` (64 hex characters) from the CI secret store, as you would `CRAB_TOKEN`. Without a valid key at scan time, credential findings (all `secrets` findings and Bandit B105, B106 and B107) get no credential identity: `--exceptions` and server exceptions never suppress them, and a `--new-since` baseline or a new-only gate treats them as new. The key is needed in standalone and connected mode. When credential findings lack an identity or the key is malformed, the report records it in a top-level [`credential_identity`](reporting.md#credential-identity) object and the console summary prints a `Credential identity:` line. Use the same key for every scan of a project, including the server's workers, because a different key changes every credential fingerprint: a baseline or server comparison can then list the earlier credential findings as fixed and the same credentials as new. See [coverage](coverage.md) and the [server workers](server.md#workers).
+
 ## Artifacts
 
 | File | Content |
@@ -93,6 +95,8 @@ Exit 2 takes precedence. `--no-fail` never hides an incomplete scan.
 
 A baseline applies only to the same repository and target. CRAB compares the report's `repository` URL and `target` (the scanned directory's name) with the baseline's. `ci` takes the repository URL from the CI platform: `GITHUB_SERVER_URL` and `GITHUB_REPOSITORY`, `CI_PROJECT_URL`, `BUILD_REPOSITORY_URI` or Jenkins `GIT_URL`; `scan` takes it only from `--repository`. If the scan has no repository URL, or either value differs, no finding counts as unchanged and no missing finding as fixed: every finding stays new and missing ones are `unverified`. Pass the same `--repository` URL when producing the baseline and the scan, whether with `scan` or with `ci` where the platform provides no URL. A monorepo needs one baseline per scan root: CRAB records only the directory name, not its path in the checkout.
 
+If a new-only gate or server triage relies on credential identity, inject the project’s `CRAB_CREDENTIAL_KEY` into the **scanner process** from a trusted secret store. For containerized scans it must be available inside the container; setting it only on a host runner is not sufficient. Do not expose it to untrusted pipelines. Missing or rotated keys invalidate credential comparisons; see [credential identity](integrations.md#credential-identity).
+
 ### Comparing image versions offline
 
 Generate a trusted baseline with `scan --repository https://git.example/team/app --image-archive baseline.tar --engines trivy-image`. Then use the same repository and scan-root name, `ci --image-archive candidate.tar --engines trivy-image --new-since BASE_REPORT.json` (or `scan` with the same repository). No image is pulled. A single verified archive on each side must share the selected Linux platform and the same immutable identity or a single unambiguous normalized repository name from archive tags/matched references. Tags are operator-supplied lineage metadata, not signatures; protect the baseline and exports. Multi-image, unnamed changed-digest or different-platform comparisons remain unverified.
@@ -146,15 +150,15 @@ docker run --rm --network none --cap-drop ALL --security-opt no-new-privileges -
   crab-risk-scan ci . --output-dir /out --cache-dir /cache
 ```
 
-The CI templates run the container under the host uid so results stay writable. They therefore mount their own cache directory. A database prefetched into the image (`PREFETCH_DB=true`) is used only when the container runs as uid 10001, for example in the GitLab template.
+The CI templates run the container under the host uid so results stay writable. They therefore mount their own cache directory. For GitHub Actions and Azure, restore a trusted cache or enable `update-db`/`updateDb` on a connected run. For Jenkins, populate the mounted cache separately before starting the offline job. An applicable installed engine without its database makes the scan incomplete (exit 2), even in `auto`. A database prefetched into the image (`PREFETCH_DB=true`) is used only when the container runs as uid 10001, for example in the GitLab template.
 
 ### Hash-locked image requirements
 
-The server image uses `deployments/docker/requirements-server.txt` (server, DOCX and PostgreSQL extras), the scanner image `requirements-scanner.txt` (DOCX, templates and Compose extras). Both include `setuptools` from `deployments/docker/build-requirements.in`, which must equal the `[build-system]` pin in `pyproject.toml`. The files are universal: one set of hashes covers `linux/amd64` and `linux/arm64`. Regenerate them after any dependency change, with `uv` installed in a throwaway virtual environment outside the repository:
+The server image uses `deployments/docker/requirements-server.txt` (server, DOCX and PostgreSQL extras), the scanner image `requirements-scanner.txt` (DOCX, templates, Compose and remediation extras). Both include `setuptools` from `deployments/docker/build-requirements.in`, which must equal the `[build-system]` pin in `pyproject.toml`. The files are universal: one set of hashes covers `linux/amd64` and `linux/arm64`. Regenerate them after any dependency change, with `uv` installed in a throwaway virtual environment outside the repository:
 
 ```sh
 python -m venv /tmp/uv-venv && /tmp/uv-venv/bin/pip install uv
-for spec in "scanner --extra docx --extra compose --extra templates" "server --extra server --extra docx --extra postgres"; do
+for spec in "scanner --extra docx --extra compose --extra templates --extra remediation" "server --extra server --extra docx --extra postgres"; do
   set -- $spec; name=$1; shift
   /tmp/uv-venv/bin/uv pip compile pyproject.toml deployments/docker/build-requirements.in "$@" \
     --universal --python-version 3.13 --generate-hashes \
@@ -172,7 +176,7 @@ rm -rf /tmp/uv-venv
 | `postgres:17-alpine` | `compose.yaml` |
 | `tonistiigi/binfmt`, `moby/buildkit` | `setup-qemu-action` `image` and `setup-buildx-action` `driver-opts` in `release.yml` |
 
-All are pinned to the multi-arch index digest. To update one, read the digest from the registry, for example `docker buildx imagetools inspect node:24-slim`, and replace tag and digest together. `tests/test_delivery.py` fails on an unpinned image.
+All are pinned to the multi-arch index digest. To update one, read the digest from the registry, for example `docker buildx imagetools inspect node:24-slim`, and replace tag and digest together. The server image’s Node build stage uses this digest pin; the WebUI jobs outside Docker in `test.yml` and `release.yml` use `node-version: lts/*`, not the same pinned runtime. `tests/test_delivery.py` checks the image pins.
 
 ### Verifying published images
 
@@ -187,7 +191,7 @@ Use the verified digest as `ghcr.io/jarhu/crab-risk-scan:0.3.2@sha256:...` in `i
 
 ### Release settings
 
-The first offline candidate is **0.3.0**. The [release decision and findings ledger](release-0.3.0.md) distinguishes merged fixes from release evidence. A successful PR smoke, a matching version or a tag alone is not approval.
+For the first offline release’s qualification history, see the [0.3.0 decision and findings ledger](release-0.3.0.md). Use the following process for a new release. A successful PR smoke, a matching version or a tag alone is not approval.
 
 | Setting | Value |
 |---|---|
@@ -198,7 +202,7 @@ The first offline candidate is **0.3.0**. The [release decision and findings led
 
 1. Rehearse without publishing. Run **Release** via `workflow_dispatch` on the proposed commit's branch, or push a `release/**` branch. It runs the upstream suite, builds the wheel **from the sdist** after compiling the WebUI, installs the wheel without an index, and builds and smokes the scanner and server on native Linux amd64 and arm64. The release scanner includes PowerShell and prefetched databases. `pip check` must pass in the installed application and pip-engine environments; a valid download hash does not prove that dependencies are compatible.
 2. Before tagging, run `python tests/deployment/release_controls.py jarhu/crab-risk-scan` with a GitHub CLI login. It checks for actual required reviewers, a single `v*` **tag** deployment policy on each environment, and enforced creation, update and deletion rules covering `refs/tags/v*` (or all tags) without exclusions. A maintainer must separately review who can bypass those rules and confirm the exact owner, project, workflow and environment in the PyPI trusted-publisher settings. A public PyPI lookup cannot verify a pending publisher. Do not tag if any check is missing.
-3. Record the reviewed full SHA, passing run/attempt URLs, evidence files, and any explicitly accepted residual finding with its owner and rationale. Create `v0.3.0` only on the approved commit on `main`. In the tag run the suite and the distribution build start at once. After the build and the tag checks, `stage` requests the `release` environment and pushes each multi-architecture index once, by digest and without tags; the native amd64 and arm64 deployment jobs then qualify those staged indexes. `pypi` and the promotion job `images` wait for the build, the suite, that qualification, the `public` check and their environment approvals. Approve only that SHA and run. Do not use a fork tag, a PyPI API token or a manual registry upload as a substitute.
+3. Record the reviewed full SHA, passing run/attempt URLs, evidence files, and any explicitly accepted residual finding with its owner and rationale. On the approved commit on `main`, create `v<VERSION>` where `VERSION` exactly matches `crab_risk_scan.__version__`. Use a new version, not an already published tag. In the tag run the suite and the distribution build start at once. After the build and the tag checks, `stage` requests the `release` environment and pushes each multi-architecture index once, by digest and without tags; the native amd64 and arm64 deployment jobs then qualify those staged indexes. `pypi` and the promotion job `images` wait for the build, the suite, that qualification, the `public` check and their environment approvals. Approve only that SHA and run. Do not use a fork tag, a PyPI API token or a manual registry upload as a substitute.
 4. After `stage` creates `ghcr.io/jarhu/crab-risk-scan` and `ghcr.io/jarhu/crab-risk-scan-server`, make both packages public. The `public` job resolves both staged indexes without credentials; if it fails, change the visibility and re-run the failed jobs. After publication the tag run fetches the wheel and sdist from PyPI, compares their SHA-256s with the built files and installs the downloaded wheel in a fresh offline environment. On both architectures it pulls the scanner and server using the **index digests returned by the pushes** and repeats the network-isolated scan and the SQLite/PostgreSQL deployment checks without rebuilding. Each platform image carries the databases fetched during its own build: record `database-sha256.json` for both architectures. Download `built-dist-evidence`, `offline-deployment-*`, both `image-ref-*` files and `published-evidence-*` and archive them with the release decision, because Actions artifacts expire. A partial upload or failed post-publication check is **not** a qualified release: retain the evidence and do not move the tag or replace published bytes. Before retrying, the workflow verifies the hashes of all existing PyPI files. Container tag promotion waits for verification of the complete public distribution. Re-run the failed jobs of the same run, never a new build: `pypi` uploads only the files PyPI does not have yet, and `verify-published` requires every published file and image to match the built artifacts.
 
 ## Repository security checks
@@ -297,6 +301,7 @@ jobs:
           server-url: https://crab.example.com
           project: demo-service
           token: ${{ secrets.CRAB_TOKEN }}
+          credential-key: ${{ secrets.CRAB_CREDENTIAL_KEY }}
 ```
 
 | Input | Default | Purpose |
@@ -310,6 +315,7 @@ jobs:
 | `upload-sarif`, `sarif-category` | `true`, `crab-risk-scan` | Code scanning upload. Needs `security-events: write`. |
 | `artifact-name` | `crab-results` | Workflow artifact. Empty disables it. |
 | `server-url`, `project`, `token`, `require-upload` | none | Connected mode |
+| `credential-key` | none | `CRAB_CREDENTIAL_KEY` for the scan. Pass it from a secret. When set, it is passed to the scanner container by name, in standalone and connected mode. |
 | `image`, `image-tag` | `ghcr.io/jarhu/crab-risk-scan`, `0.3.2` (the release version) | Scanner image. `image-tag` accepts `TAG` or `TAG@sha256:DIGEST`. |
 | `args` | none | Extra `ci` arguments, split on spaces |
 | `network-policy` | none | Absolute path of a [network policy](network.md) on the runner, outside the workspace. It is mounted read-only as the system policy for the database update and the scan. |
@@ -343,11 +349,11 @@ variables:
 
 Reserve `CRAB_RESULTS` (default `crab-results`) for generated artifacts in the job checkout. Each scan discards previous contents before preparing the cache or running the scanner. Use a relative directory with ordinary parent directories.
 
-Set `CRAB_TOKEN` as a masked CI/CD variable and `CRAB_SERVER_URL` and `CRAB_PROJECT` for connected mode. The scanner image runs as uid 10001. The GitLab Docker executor's default umask makes the checkout writable for it.
+Set `CRAB_TOKEN` as a masked CI/CD variable and `CRAB_SERVER_URL` and `CRAB_PROJECT` for connected mode. Set `CRAB_CREDENTIAL_KEY` as a masked CI/CD variable too. The jobs run in the scanner image, so the scan reads CI/CD variables from its environment in both modes. The scanner image runs as uid 10001. The GitLab Docker executor's default umask makes the checkout writable for it.
 
 On a cache miss, the GitLab job seeds its writable cache from the scanner image’s prepared databases in `/opt/crab/cache` when present. Build or supply a prefetched image for offline use.
 
-The cache key includes `CI_COMMIT_REF_PROTECTED`. Only branch pipelines on protected branches push the cache (`policy: pull-push`); merge request, unprotected and tag pipelines only pull it. `crab-scan` refuses to run when `CRAB_CACHE_DIR` is a symlink, is tracked by git or is not a directory, because the scanned repository would then supply the vulnerability databases.
+The cache key includes `CI_COMMIT_REF_PROTECTED`. Only branch pipelines on protected branches push the cache (`policy: pull-push`); merge request, unprotected and tag pipelines only pull. Unprotected refs do not read the protected key, and the template never pushes the unprotected key. On a cache miss the scan copies `/opt/crab/cache` from the image if present; without a prepared image or cache, fetch the databases before relying on an offline result. `crab-scan` refuses to run when `CRAB_CACHE_DIR` is a symlink, is tracked by git or is not a directory, because the scanned repository would then supply the vulnerability databases.
 
 ## Azure Pipelines
 
@@ -374,11 +380,11 @@ steps:
       updateDb: true
 ```
 
-The scan step publishes `report.sarif` as the `CodeAnalysisLogs` build artifact, which the SARIF SAST Scans Tab extension displays, and the full folder as the `crab-results` pipeline artifact. The results folder in `$(Agent.TempDirectory)` must be new or empty and must not be a link; the SARIF copy is made only from a regular file. The gate step runs `crab-risk-scan gate`. Set `gate: false` to skip it. Relative `cacheDir` paths resolve against `$(Pipeline.Workspace)`; without `cacheDir` the step uses an empty cache in `$(Agent.TempDirectory)`. The sources are mounted read-only; only the results folder and the cache are writable. For connected mode, set `serverUrl` and `project` and define the secret variable named by `tokenVariable` (default `CRAB_TOKEN`). `networkPolicy` takes the absolute path of a [network policy](network.md) on the agent, outside the sources directory. It is mounted read-only as the system policy for the database update and the scan.
+The scan step publishes `report.sarif` as the `CodeAnalysisLogs` build artifact, which the SARIF SAST Scans Tab extension displays, and the full folder as the `crab-results` pipeline artifact. The results folder in `$(Agent.TempDirectory)` must be new or empty and must not be a link; the SARIF copy is made only from a regular file. The gate step runs `crab-risk-scan gate`. Set `gate: false` to skip it. Relative `cacheDir` paths resolve against `$(Pipeline.Workspace)`; without `cacheDir` the step uses an empty cache in `$(Agent.TempDirectory)`. The sources are mounted read-only; only the results folder and the cache are writable. For connected mode, set `serverUrl` and `project` and define the secret variable named by `tokenVariable` (default `CRAB_TOKEN`). Define the secret variable named by `credentialKeyVariable` (default `CRAB_CREDENTIAL_KEY`) for the credential key; when it is defined, the scan step passes it to the scanner container in both modes. `networkPolicy` takes the absolute path of a [network policy](network.md) on the agent, outside the sources directory. It is mounted read-only as the system policy for the database update and the scan.
 
 ## Jenkins
 
-`integrations/jenkins/Jenkinsfile` needs the Docker Pipeline plugin and a Linux agent with Docker. The scan stage removes any stale results folder, runs `ci --no-fail`, archives the folder and records the SARIF findings with the Warnings Next Generation plugin. It fails when `ci` exits 2, which means incomplete coverage or an artifact that was refused or not written, even if `report.json` exists. The gate stage runs `crab-risk-scan gate`. The console shows the runner summary. An empty `CRAB_CACHE_DIR` uses `$WORKSPACE_TMP/crab-cache`. For connected mode, set `CRAB_SERVER_URL` and `CRAB_PROJECT` and store the token as a Secret text credential named by `CRAB_TOKEN_CREDENTIAL`.
+`integrations/jenkins/Jenkinsfile` needs the Docker Pipeline plugin and a Linux agent with Docker. The scan stage removes any stale results folder, runs `ci --no-fail`, archives the folder and records the SARIF findings with the Warnings Next Generation plugin. It fails when `ci` exits 2, which means incomplete coverage or an artifact that was refused or not written, even if `report.json` exists. The gate stage runs `crab-risk-scan gate`. The console shows the runner summary. An empty `CRAB_CACHE_DIR` uses `$WORKSPACE_TMP/crab-cache`. For connected mode, set `CRAB_SERVER_URL` and `CRAB_PROJECT` and store the token as a Secret text credential named by `CRAB_TOKEN_CREDENTIAL`. For credential exceptions, store the project's `CRAB_CREDENTIAL_KEY` as a Secret text credential and set `CRAB_CREDENTIAL_KEY_CREDENTIAL` to its ID; the scan stage binds it in standalone and connected mode. The default, empty, scans without a key. The gate stage does not need the key.
 
 ## pre-commit
 
