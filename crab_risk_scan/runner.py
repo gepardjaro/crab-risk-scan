@@ -372,6 +372,29 @@ def credential_identity_line(report):
             f"({cause}); exceptions and baselines cannot match them")
 
 
+def _image_coverage_status(value):
+    """Return only fixed public status labels, never report-supplied text."""
+    if value == "complete":
+        return "complete"
+    if value == "partial":
+        return "partial"
+    if value == "unsupported":
+        return "unsupported"
+    return "unknown"
+
+
+def _image_coverage_line(coverage):
+    """Render fixed scope names and statuses; never log report keys, reasons or raw values."""
+    if not isinstance(coverage, dict):
+        return None
+    parts = []
+    for scope in ("filesystem", "configuration", "history", "deleted_layers"):
+        entry = coverage.get(scope)
+        status = _image_coverage_status(entry.get("status")) if isinstance(entry, dict) else "unknown"
+        parts.append(f"{scope} {status}")
+    return "Image secrets: " + ", ".join(parts)
+
+
 def summary_lines(report, *, exit_code, output_dir=None, upload=None):
     """Plain-text run summary for any CI console."""
     policy = report.get("policy", {})
@@ -408,8 +431,13 @@ def summary_lines(report, *, exit_code, output_dir=None, upload=None):
         lines.append(f"Local images: {matched} of {len(targets)} references matched")
     for image in report.get("image_archives", []):
         if "image_digest" in image:
-            lines.append(f"Image {plain(image['image_digest'])}: " + ", ".join(
-                f"{key} {plain(image[key])}" for key in ("configuration", "packages", "secrets", "sbom")))
+            lines.append(f"Image {plain(image['image_digest'])}: "
+                         f"configuration {plain(image['configuration'])}, packages {plain(image['packages'])}, "
+                         f"secrets {_image_coverage_status(image.get('secrets'))}, sbom {plain(image['sbom'])}")
+            if "secret_coverage" in image:
+                coverage_line = _image_coverage_line(image["secret_coverage"])
+                if coverage_line is not None:
+                    lines.append(coverage_line)
             if lifecycle := image.get("os_lifecycle"):
                 lines.append(f"OS lifecycle: {plain(lifecycle.get('family', 'unknown'))} "
                              f"{plain(lifecycle.get('version', 'unknown'))}; {plain(lifecycle['status'])}; "

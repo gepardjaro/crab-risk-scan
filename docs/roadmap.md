@@ -40,6 +40,10 @@ Opt-in `--image-reference-policy` adds schema-3 `container_coverage.image-refere
 
 Opt-in `--image-lifecycle` adds `image_archives[].os_lifecycle` and policy v1 `gates.image_eol` with its corresponding violation. Upgrade receiving schema-3 validators, servers and policy validators before enabling these options. Older reports remain readable; they cannot establish lifecycle coverage.
 
+### Image secret report compatibility (#76)
+
+Opt-in `--image-secrets` extends `image_archives[].secrets` with complete/partial, adds `secret_coverage` and finding `image_secret`, and adds policy v1 `gates.image_secrets` and its violation identifier. Upgrade receiving servers, external report validators and policy validators before enabling the feature. Older reports remain readable but provide no image-secret evidence. Roll back producers before consumers.
+
 ## Decisions
 
 | Topic | Choice | Reason |

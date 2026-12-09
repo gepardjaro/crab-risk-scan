@@ -504,6 +504,8 @@ def _inspect(reader, selector, output, verify, observer=None):
         platform += "/" + config["variant"]
     image = Image(digest, "manifest" if oci else "config", _hash(raw), platform, tags, root, reason, output)
     verified = []
+    if observer is not None and hasattr(observer, "configure"):
+        observer.configure(config)
     history = history_indices(config, len(ids))
 
     def layer_record(index, stored, diff_id):

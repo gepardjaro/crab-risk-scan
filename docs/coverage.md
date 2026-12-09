@@ -132,4 +132,6 @@ Source fingerprints use the producer, rule, path, flagged content, occurrence an
 
 Image reference policy (opt-in): evaluates static Dockerfile FROM/external COPY and Compose image inventory against digest and source allowlists. Dynamic build/deployment overrides and registry content authenticity are not established. Unknown or incomplete discovery is partial.
 
+Image secret review (opt-in): verified regular file content, image configuration and history, including observed deleted/overwritten layer content. Separate coverage is reported; file/aggregate bounds, unknown metadata and unsupported layer formats never establish complete coverage. Does not follow symlinks or decode arbitrary nested archives.
+
 [Fixture and integration tests](../tests/) · [Producer formats, parsing dependencies and examples](integrations.md) · [Open gaps](roadmap.md#later) · [Release evidence](release-0.3.0.md) · [SARIF specification](https://docs.oasis-open.org/sarif/sarif/v2.1.0/sarif-v2.1.0.html)

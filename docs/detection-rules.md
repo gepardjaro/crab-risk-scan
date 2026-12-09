@@ -200,3 +200,8 @@ Record the exact emitted ID, trigger, default severity, limitations and positive
 ### Image reference policy
 
 `CRAB-IMGREF-001` reports a reference without an immutable digest; `CRAB-IMGREF-002` reports a registry, namespace or exact repository outside the configured allowlists; `CRAB-IMGREF-003` reports an unresolved reference. All are medium review signals, enabled only by `--image-reference-policy`. See `image_reference_policy.py` and `tests/test_image_reference_policy.py` for pinned versus unpinned and boundary fixtures.
+
+
+### Image secret review
+
+`CRAB-IMGSEC-private-key`, `CRAB-IMGSEC-github-token`, `CRAB-IMGSEC-aws-access-key` and `CRAB-IMGSEC-credential-assignment` are high-severity review signals (CWE-798). They are opt-in and retain only image digest, detector and redacted coordinates. See `image_secrets.py` and `tests/test_image_secrets.py` for positive, corrected and whiteout fixtures. Encoded, encrypted and unrecognized credentials are not detected by this initial pack.

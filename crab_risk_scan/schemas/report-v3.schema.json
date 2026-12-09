@@ -255,6 +255,27 @@
       "allOf": [{"if": {"properties": {"status": {"const": "unknown"}}}, "then": {"required": ["reason"]},
                  "else": {"required": ["family", "version", "end_of_support", "days_remaining"]}}]
     },
+    "imageSecretScope": {
+      "type": "object", "additionalProperties": false, "required": ["status", "reasons"],
+      "properties": {"status": {"enum": ["complete", "partial", "unknown"]},
+                     "reasons": {"type": "array", "uniqueItems": true, "items": {"$ref": "#/$defs/identifier"}}}
+    },
+    "imageSecretCoverage": {
+      "type": "object", "additionalProperties": false, "required": ["filesystem", "configuration", "history", "deleted_layers"],
+      "properties": {"filesystem": {"$ref": "#/$defs/imageSecretScope"}, "configuration": {"$ref": "#/$defs/imageSecretScope"},
+                     "history": {"$ref": "#/$defs/imageSecretScope"}, "deleted_layers": {"$ref": "#/$defs/imageSecretScope"}}
+    },
+    "imageSecret": {
+      "type": "object", "additionalProperties": false, "required": ["source", "detector"],
+      "properties": {"source": {"enum": ["filesystem", "deleted", "overwritten", "configuration", "history"]},
+                     "detector": {"enum": ["private-key", "github-token", "aws-access-key", "credential-assignment"]},
+                     "layer": {"type": "integer", "minimum": 0, "maximum": 255}, "member": {"$ref": "#/$defs/position"},
+                     "safe_path": {"type": "string", "maxLength": 512},
+                     "history_index": {"type": "integer", "minimum": 0, "maximum": 4095}},
+      "allOf": [{"if": {"properties": {"source": {"enum": ["filesystem", "deleted", "overwritten"]}}},
+                 "then": {"required": ["layer", "member", "safe_path"]}},
+                {"if": {"properties": {"source": {"const": "history"}}}, "then": {"required": ["history_index"]}}]
+    },
     "imageArchive": {
       "type": "object", "additionalProperties": false, "required": ["input"],
       "oneOf": [{"required": ["error"]}, {"required": ["image_digest", "identity", "platform", "configuration", "packages", "secrets", "sbom"]}],
@@ -272,7 +293,8 @@
         "package_input": {"$ref": "#/$defs/position"},
         "packages": {"enum": ["skipped", "complete", "failed", "partial"]},
         "os_lifecycle": {"$ref": "#/$defs/osLifecycle"},
-        "secrets": {"const": "unsupported"},
+        "secrets": {"enum": ["unsupported", "complete", "partial"]},
+        "secret_coverage": {"$ref": "#/$defs/imageSecretCoverage"},
         "sbom": {"enum": ["skipped", "complete", "failed"]}
       }
     },
@@ -433,6 +455,7 @@
         "manifest": {"type": ["string", "null"], "maxLength": 4096},
         "image_digest": {"type": "string", "pattern": "^sha256:[0-9a-f]{64}(?!\\n)$"},
         "image_layer": {"$ref": "#/$defs/imageLayer"},
+        "image_secret": {"$ref": "#/$defs/imageSecret"},
         "image_origin": {"$ref": "#/$defs/imageOrigin"},
         "aliases": {"type": "array", "items": {"$ref": "#/$defs/identifier"}},
         "risk_type": {"enum": ["vulnerability", "malicious", "license"]},
@@ -571,7 +594,7 @@
             "additionalProperties": false,
             "required": ["gate", "count"],
             "properties": {
-              "gate": {"type": "string", "pattern": "^(severity|secrets|malicious|kev|epss|licenses|image_eol|image_origin:(inherited|build_changed|application|unknown)|max:(critical|high|medium|low|info|unknown))(?!\\n)$"},
+              "gate": {"type": "string", "pattern": "^(severity|secrets|malicious|kev|epss|licenses|image_eol|image_secrets|image_origin:(inherited|build_changed|application|unknown)|max:(critical|high|medium|low|info|unknown))(?!\\n)$"},
               "count": {"type": "integer", "minimum": 0},
               "limit": {"type": "integer", "minimum": 0}
             }
