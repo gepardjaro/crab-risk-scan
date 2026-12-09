@@ -232,7 +232,7 @@ def collect(local, *, root, inputs=(), run_manifest=None, revision=None, branch=
         if hit["producer"] == "checkov" and hit["rule"] == "CKV_DOCKER_7" and hit.get("line"):
             checkov.setdefault((hit["path"], hit["line"]), []).append(hit["fingerprint"])
     for hit in observations:
-        if hit["rule"] == "CRAB-IMGREF-001" and (related := checkov.get((hit["path"], hit["line"]))):
+        if hit.get("image_reference") and hit["rule"] == "CRAB-IMGREF-001" and (related := checkov.get((hit["path"], hit["line"]))):
             hit["image_reference"]["related_checkov"] = sorted(set(related))
     for hit in observations:
         if "inputs" in hit:

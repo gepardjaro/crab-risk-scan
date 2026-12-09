@@ -296,6 +296,7 @@ def verified_absence(finding, covered, stable, disabled):
     scope = (producer, finding.get("framework") if producer == "checkov" else None)
     return (finding["fingerprint"] in stable and scope in covered and finding["rule"] != LICENSE_RULE
             and finding["category"] != "container" and finding.get("framework") != "compose-rendered"
+            and not (producer == "crab" and finding["rule"].startswith("CRAB-IMGREF-"))
             and f"{finding['producer']}/{finding['rule']}" not in disabled)
 
 

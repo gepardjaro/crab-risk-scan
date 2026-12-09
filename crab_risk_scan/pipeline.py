@@ -628,6 +628,8 @@ def execute(options):
 
     Raises netpolicy.PolicyError or PolicyDenied (both ValueError) before any engine starts when
     the network policy is invalid or refuses an online scan."""
+    if options.image_reference_policy is not None:
+        image_reference_policy.load(options.image_reference_policy, options.directory)
     if not options.offline:
         (options.network_policy or netpolicy.load()).require_engine_network("--online")
     root = options.directory
