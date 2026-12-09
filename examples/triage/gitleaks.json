@@ -1,0 +1,15 @@
+[
+  {
+    "RuleID": "generic-api-key",
+    "Description": "Synthetic example: a generic API key pattern.",
+    "File": "settings.env",
+    "StartLine": 1,
+    "EndLine": 1,
+    "StartColumn": 1,
+    "EndColumn": 32,
+    "Secret": "",
+    "Match": "",
+    "Commit": "",
+    "Fingerprint": ""
+  }
+]
