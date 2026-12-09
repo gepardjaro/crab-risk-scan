@@ -2,7 +2,7 @@
 
 This guide is for the system owner: the person who installs CRAB for an organization, decides who may use it and keeps it running. It walks through one supported deployment, Docker Compose with SQLite on a single Linux host, from a fresh checkout to a verified scan. It then covers routine operation, backups, upgrades and recovery. The [server reference](../server.md) remains the source for every setting, role and limit, and the [API reference](../api.md) for every endpoint.
 
-> **Verified revision.** Every command in this guide was run on 9 December 2026 against commit [`4a36c4a5d3d65bfb2e3011f066b85d63cfd570fe`](https://github.com/jarhu/crab-risk-scan/commit/4a36c4a5d3d65bfb2e3011f066b85d63cfd570fe) (CRAB 0.3.2 plus unreleased changes), with both images built from source. The Docker host was the Linux virtual machine of Docker Desktop: Docker Engine 29.10.1, Compose 5.8.1 and Buildx 0.39 on `linux/amd64`. The commands ran as root in a Linux shell with bash 5.3, curl 8.23 and jq 1.8. The [upgrade](#upgrade) and [rollback](#roll-back-an-upgrade) were rehearsed with SQLite from `v0.3.2` to that commit; the PostgreSQL commands ran on that commit. Other revisions can behave differently: read the [migration notes](../roadmap.md) of the revision you deploy.
+> **Verified revision.** Every command in this guide was run on 9 December 2026 against commit [`664f1f41a4039fb3a1f434d7481fee9ea42b7a71`](https://github.com/jarhu/crab-risk-scan/commit/664f1f41a4039fb3a1f434d7481fee9ea42b7a71) (CRAB 0.3.2 plus unreleased changes), with both images built from source. The host was a GitHub-hosted Ubuntu 24.04 runner on `linux/amd64` with Docker Engine 28.0.4, Compose 2.38.2, Buildx 0.39.1, bash 5.2, curl 8.5 and jq 1.7. The commands ran as an unprivileged user in the `docker` group, with `sudo` for the one command that needs it; a script typed the passwords at the prompts. The [upgrade](#upgrade) and [rollback](#roll-back-an-upgrade) were rehearsed with SQLite from `v0.3.2` to that commit; the PostgreSQL commands ran on that commit. Other revisions can behave differently: read the [migration notes](../roadmap.md) of the revision you deploy.
 
 ## Choose a deployment
 
@@ -11,7 +11,7 @@ This guide is for the system owner: the person who installs CRAB for an organiza
 | Components | `crab-risk-scan scan` or `crab-risk-scan ci`, from the scanner image or a Python installation, once per scan | `crab-risk-scan serve` (API, WebUI and scheduler), one or more `crab-risk-scan worker` processes on the scanner image, and SQLite or PostgreSQL |
 | Results | Report files and CI artifacts that you keep | The server database: scans, finding history, exceptions, jobs, schedules and dashboards |
 | Pass or fail | The pipeline acts on the exit status | Uploaded scans keep the result of their pipeline's gate. A job scan records its policy result for review; no pipeline enforces it. |
-| Secrets to protect | An optional upload token and credential key in the CI system | Passwords, sessions, API tokens, the instance-wide worker token, the database password, an optional credential key and the backups |
+| Secrets to protect | An optional upload token and credential key in the CI system | Passwords, sessions, API tokens, the instance-wide worker token, the credential key, the database password and the backups |
 | Choose it when | Each repository's pipeline is the control point and CI artifacts are enough history | Several projects need shared history, triage and dashboards, or the server should scan repositories on a schedule |
 
 The two combine. A CI runner can upload every result to the server with a project token ([connected mode](../ci.md#standalone-and-connected-modes)): the pipeline still gates, and the server keeps the history. A server job and a CI upload of the same branch form separate history streams.
@@ -40,7 +40,7 @@ flowchart LR
 | `./scan` (`CRAB_SCAN_DIR`), `/scan` read-only in `api` and `worker` | The repository snapshots that path jobs scan | Your source control is the backup |
 | `/tmp` in `worker`, an in-memory file system of 2 GiB | Each job's private directory: Git checkouts, engine reports and the report before upload | Removed after each job |
 | Images `crab-risk-scan-server:local` and `crab-risk-scan:local` | CRAB, the WebUI and the engines | Keep the previous images when you upgrade |
-| `.env` beside `compose.yaml` | The worker token and other settings: a database password, a credential key | Your secret store, separately from database backups |
+| `.env` beside `compose.yaml` | The worker token, the credential key and other settings, such as a database password | Your secret store, separately from database backups |
 | `compose.override.yaml`, if you add one | Your changes to the Compose services | With your configuration |
 
 ## Access boundaries
@@ -50,7 +50,7 @@ flowchart LR
 - **Tokens.** API tokens have the scope `scan:upload` (CI uploads), `read` (reporting) or `worker`. A worker token can claim the jobs of every project and receives their source: treat it as an instance-wide credential. The server stores only a digest of each token and shows the secret once. See [API tokens](../server.md#api-tokens).
 - **Source.** The API accepts path jobs only inside `CRAB_SCAN_ROOTS` (`/scan` in Compose), and the worker only inside its `--scan-root` (`/scan`). A maintainer's job must also stay inside the project's `scan_path`, which only administrators set. Every worker can read all of `./scan`, so keep only repositories that this deployment may scan there. Git sources stay off until you [enable them](#enable-git-sources).
 - **Engines.** Engines run in the worker container with a restricted environment, a private working directory, a timeout and resource limits. They parse untrusted files and are not sandboxed from the rest of the container, which includes all of `./scan` and the worker's environment. The container drops all Linux capabilities and sets `no-new-privileges`.
-- **Credential key.** Exceptions for credential findings need a project-specific key on the scanning process. See [decide on the credential key](#decide-on-the-credential-key).
+- **Credential key.** Exceptions for credential findings need `CRAB_CREDENTIAL_KEY` on the scanning process, and all workers of a deployment share one key. See [keep the credential key](#keep-the-credential-key).
 
 ## Network access by step
 
@@ -66,14 +66,14 @@ A [network policy](../network.md) restricts or refuses the connections that CRAB
 
 ## Deploy with Docker Compose and SQLite
 
-You need a Linux host with Docker Engine, the Compose v2 and Buildx plugins, bash, git, curl 7.76 or newer and jq, and about 10 GB of free disk space for the images, the databases and the build cache. Run the commands as a user who may use Docker, in one bash session, from the checkout.
+You need a Linux host with Docker Engine, the Compose v2 and Buildx plugins, bash, git, curl 7.76 or newer and jq, and about 10 GB of free disk space for the images, the databases and the build cache. Run the commands as a user who may use Docker and `sudo`, in one bash session, from the checkout.
 
 ### 1. Check out a reviewed revision
 
 ```bash
 git clone https://github.com/jarhu/crab-risk-scan.git
 cd crab-risk-scan
-git checkout --detach 4a36c4a5d3d65bfb2e3011f066b85d63cfd570fe
+git checkout --detach 664f1f41a4039fb3a1f434d7481fee9ea42b7a71
 git rev-parse HEAD
 ```
 
@@ -111,6 +111,7 @@ The command exits 0 even when an engine is missing, so read every row. PSScriptA
 ### 4. Start the API and set the administrator password
 
 ```bash
+mkdir -p scan
 docker compose up -d --wait api
 curl -fsS http://127.0.0.1:8080/api/v1/health; echo
 docker compose exec api crab-risk-scan admin set-password admin
@@ -121,25 +122,25 @@ docker compose exec api crab-risk-scan admin set-password admin
 Password updated for admin; sessions revoked.
 ```
 
-`set-password` asks for the new password twice; passwords have 10 to 1024 characters. Leave `CRAB_ADMIN_PASSWORD` unset: on the first start with an empty database the server then creates `admin` with an undisclosed random password, and no password stays in `.env` or in the container's environment. In a script, pass the password on standard input with `docker compose exec -T api crab-risk-scan admin set-password admin --password-stdin`.
+Create `./scan` before the first start: Docker creates a missing bind-mount directory owned by root, and you could not stage repositories in it later without `sudo`. `set-password` asks for the new password twice; passwords have 10 to 1024 characters. Leave `CRAB_ADMIN_PASSWORD` unset: on the first start with an empty database the server then creates `admin` with an undisclosed random password, and no password stays in `.env` or in the container's environment. In a script, pass the password on standard input with `docker compose exec -T api crab-risk-scan admin set-password admin --password-stdin`.
 
-### 5. Create the worker token and start the worker
+### 5. Create the worker credentials and start the worker
 
 ```bash
 umask 077
 docker compose exec api crab-risk-scan admin create-token compose-workers --scope worker --output-file /var/lib/crab/worker.token
 printf 'CRAB_WORKER_TOKEN=%s\n' "$(docker compose exec -T api cat /var/lib/crab/worker.token < /dev/null)" >> .env
 docker compose exec api rm /var/lib/crab/worker.token
+printf 'CRAB_CREDENTIAL_KEY=%s\n' "$(head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n')" >> .env
 docker compose up -d worker
-docker compose logs --no-log-prefix worker
+docker compose exec -T worker sh -c 'test "${#CRAB_CREDENTIAL_KEY}" -eq 64 && echo "worker has a 64-character key"' < /dev/null
 ```
 
 ```text
-worker: warning: --allow-insecure-server is set; the worker token travels unencrypted over plain http
-worker 371115460e5b: polling http://api:8080 (git disabled)
+worker has a 64-character key
 ```
 
-The token moves from a file in the data volume into `.env`, which `umask 077` makes readable by you alone and which `.gitignore` and `.dockerignore` exclude. Removing the file keeps the token out of database volume backups. `< /dev/null` stops `docker compose exec -T` from reading the following lines when you paste several commands at once. The warning is expected: the token crosses only the internal `workers` network. After you change `.env`, apply it with `docker compose up -d`, which recreates the container; `docker compose restart` keeps the old environment.
+The token moves from a file in the data volume into `.env`, which `umask 077` makes readable by you alone and which `.gitignore` and `.dockerignore` exclude. Removing the file keeps the token out of database volume backups. `< /dev/null` stops `docker compose exec -T` from reading the following lines when you paste several commands at once. `compose.yaml` passes `CRAB_CREDENTIAL_KEY` from `.env` to the workers. The key, 32 random bytes as 64 hexadecimal characters, gives credential findings a stable identity, so that exceptions and comparisons can match them; [keep it](#keep-the-credential-key) as carefully as the token. After you change `.env`, apply it with `docker compose up -d`, which recreates the container; `docker compose restart` keeps the old environment.
 
 ### 6. Prepare the vulnerability databases
 
@@ -164,11 +165,11 @@ The worker's network has no internet access, so a separate container on Docker's
 ```bash
 mkdir -p scan/demo
 cp -R examples/demo/. examples/inventory/. scan/demo/
-chgrp -R 10001 scan
+sudo chgrp -R 10001 scan
 chmod -R u=rwX,g=rX,o= scan
 ```
 
-This copies the shipped [demo](../../examples/demo) and [inventory](../../examples/inventory) fixtures: a Dockerfile, a Python file and an npm manifest with a lockfile for a synthetic package. The API and the worker run as user and group 10001 and see the mounted files' own permissions. Group read access lets them read the files without opening them to other local users; if a group on the host already uses ID 10001, its members can read them too. Keep real checkouts current with your own process: CRAB never writes to `./scan`.
+This copies the shipped [demo](../../examples/demo) and [inventory](../../examples/inventory) fixtures: a Dockerfile, a Python file and an npm manifest with a lockfile for a synthetic package. The API and the worker run as user and group 10001 and see the mounted files' own permissions. Group read access lets them read the files without opening them to other local users; if a group on the host already uses ID 10001, its members can read them too. Only root, or a member of that group, can give the files to group 10001, hence `sudo`. Keep real checkouts current with your own process: CRAB never writes to `./scan`.
 
 ### 8. Provision project access
 
@@ -227,13 +228,13 @@ crab_api alice "$API/jobs/$JOB" | jq '{status, attempts, worker, scan_id, error}
 {
   "status": "succeeded",
   "attempts": 1,
-  "worker": "371115460e5b",
+  "worker": "07167ec5aa94",
   "scan_id": 1,
   "error": null
 }
 ```
 
-The loop waits at most ten minutes and also ends on `failed` or `cancelled`, with the reason in `error`. The verified scan took about 20 seconds. Without `options.engines`, the worker runs every installed engine that applies (`auto`). A path outside the project's scan path is refused before any job exists:
+The loop waits at most ten minutes and also ends on `failed` or `cancelled`, with the reason in `error`. The verified job took about 30 seconds. Without `options.engines`, the worker runs every installed engine that applies (`auto`). A path outside the project's scan path is refused before any job exists:
 
 ```bash
 crab_api alice --data '{"source": {"type": "path", "path": "/scan"}}' "$API/projects/demo/jobs"
@@ -250,27 +251,29 @@ curl also reports the HTTP status 422 and exits with status 22.
 ```bash
 crab_api admin "$API/workers" | jq '.items[] | {name, active, last_seen_at, current_job, capabilities}'
 docker compose ps --format 'table {{.Service}}\t{{.Status}}'
-docker compose logs --no-log-prefix --tail 2 worker
+docker compose logs --no-log-prefix worker
 ```
 
 ```text
 {
-  "name": "371115460e5b",
+  "name": "07167ec5aa94",
   "active": true,
-  "last_seen_at": "2026-12-09T09:14:43Z",
+  "last_seen_at": "2026-12-09T15:17:28Z",
   "current_job": null,
   "capabilities": {
     "git": false
   }
 }
 SERVICE   STATUS
-api       Up 3 minutes (healthy)
-worker    Up 43 seconds
-worker 371115460e5b: claimed job 1 for project demo
-worker 371115460e5b: job 1 completed as scan 1
+api       Up About a minute (healthy)
+worker    Up 34 seconds
+worker: warning: --allow-insecure-server is set; the worker token travels unencrypted over plain http
+worker 07167ec5aa94: polling http://api:8080 (git disabled)
+worker 07167ec5aa94: claimed job 1 for project demo
+worker 07167ec5aa94: job 1 completed as scan 1
 ```
 
-A worker asks for work every 10 seconds, and `active` means that it did so within the last `CRAB_LEASE_SECONDS` (300 by default, at least 60). The name is the container's host name, so a recreated worker appears under a new name, and the old one stays listed as active until that time has passed. The `api` service has a Docker health check; the worker has none, so use this list and its log. Neither shows that the engines and databases work: the scan's coverage does.
+The warning is expected: the token crosses only the internal `workers` network. A worker asks for work every 10 seconds, and `active` means that it did so within the last `CRAB_LEASE_SECONDS` (300 by default, at least 60). The name is the container's host name, so a recreated worker appears under a new name, and the old one stays listed as active until that time has passed. The `api` service has a Docker health check; the worker has none, so use this list and its log. Neither shows that the engines and databases work: the scan's coverage does.
 
 ### 11. Verify scan coverage
 
@@ -361,24 +364,9 @@ Look for workers that stopped polling, failed jobs, scans marked "coverage incom
 
 Repeat [step 6](#6-prepare-the-vulnerability-databases) as often as your policy requires: the advisory data changes daily, and scans only see what the cache holds. Keep each `cache-sha256.txt` with your evidence.
 
-### Decide on the credential key
+### Keep the credential key
 
-Exceptions for credential findings (every `secrets` finding and Bandit B105, B106 and B107) apply only when the flagged lines were readable and the scanning process had the project's `CRAB_CREDENTIAL_KEY`: 32 random bytes as 64 hexadecimal characters ([credential identity](../integrations.md#credential-identity)). A worker applies its key to every project it scans, and the `compose.yaml` of the verified revision does not pass a key to the worker. If every project on the server may share one key, for example on a server dedicated to one project, add it with an override file:
-
-```bash
-cat > compose.override.yaml <<'EOF'
-services:
-  worker:
-    environment:
-      CRAB_CREDENTIAL_KEY: ${CRAB_CREDENTIAL_KEY:?set CRAB_CREDENTIAL_KEY in .env}
-EOF
-umask 077
-printf 'CRAB_CREDENTIAL_KEY=%s\n' "$(head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n')" >> .env
-docker compose up -d worker
-docker compose exec -T worker sh -c 'test "${#CRAB_CREDENTIAL_KEY}" -eq 64 && echo "worker has a 64-character key"' < /dev/null
-```
-
-Compose reads `compose.override.yaml` automatically. In the verified run, a Bandit B105 finding from the worker then carried `"credential_identity": "hmac-sha256-v1"`. Keep a copy of the key in your secret store: without the same key, earlier credential exceptions stop matching, and a comparison can show a credential that is still present as fixed ([#195](https://github.com/jarhu/crab-risk-scan/issues/195)). If projects must not share a key, leave the workers without one and run keyed credential triage in project-scoped CI scans that upload to the server ([workers](../server.md#workers)).
+Exceptions for credential findings (every `secrets` finding and Bandit B105, B106 and B107) apply only when the flagged lines were readable and the scan had a valid `CRAB_CREDENTIAL_KEY` ([credential identity](../integrations.md#credential-identity)). In the verified run, a Bandit B105 finding from a worker scan carried `"credential_identity": "hmac-sha256-v1"` and `"exception_eligible": true`. All workers of a deployment share the key from `.env` and apply it to every project they scan, so projects that need separate keys need separate deployments. CI runners that upload to the same projects need the same key, or their fingerprints differ from the workers' ([workers](../server.md#workers)). Keep a copy in your secret store. A changed or lost key changes every credential fingerprint: credential exceptions stop matching and need a new review, and the first scan with the new key can list earlier credential findings as fixed and the same credentials as new ([#195](https://github.com/jarhu/crab-risk-scan/issues/195)).
 
 ### Put a TLS reverse proxy in front
 
@@ -388,7 +376,7 @@ The server speaks plain HTTP. Terminate TLS in a reverse proxy, forward to `127.
 docker network inspect crab_frontend --format '{{(index .IPAM.Config 0).Gateway}}'
 ```
 
-In the verified runs this printed `172.18.0.1` and, after the networks had been recreated, `172.19.0.1`. Trust that address for `X-Forwarded-For`: add `FORWARDED_ALLOW_IPS=ADDRESS` to `.env`, and add this service to `compose.override.yaml`:
+In the verified run this printed `172.19.0.1`; on another runner it was `172.18.0.1`, because Docker picks a free subnet when it creates the network. Trust that address for `X-Forwarded-For`: add `FORWARDED_ALLOW_IPS=ADDRESS` to `.env`, and create `compose.override.yaml` with this service:
 
 ```yaml
 services:
@@ -414,17 +402,16 @@ Git sources are not part of the verified walkthrough. They need all of the follo
 
 ### Use PostgreSQL
 
-Set PostgreSQL up before the first start, then follow steps 4 to 12 unchanged:
+To use PostgreSQL, add its settings to `.env` before [step 4](#4-start-the-api-and-set-the-administrator-password), then follow steps 4 to 12 unchanged:
 
 ```bash
 umask 077
 PGPW=$(head -c 24 /dev/urandom | od -An -tx1 | tr -d ' \n')
 printf 'COMPOSE_PROFILES=postgres\nPOSTGRES_PASSWORD=%s\nCRAB_DATABASE_URL=postgresql+psycopg://crab:%s@db:5432/crab\n' "$PGPW" "$PGPW" >> .env
 unset PGPW
-docker compose up -d --wait api
 ```
 
-`COMPOSE_PROFILES` makes every `docker compose` command include the `db` service, which the API waits for. The hexadecimal password needs no escaping in the database URL.
+`COMPOSE_PROFILES` makes every `docker compose` command include the `db` service, which the API waits for at startup. The hexadecimal password needs no escaping in the database URL.
 
 ## Back up and restore
 
@@ -466,7 +453,7 @@ for table in ("users", "projects", "scans"):
 ok
 users 2
 projects 1
-scans 3
+scans 1
 ```
 
 Prove that a backup restores by loading it into a separate Compose project on another port, signing in and reading a scan, then removing that project and its volume:
@@ -492,7 +479,7 @@ docker compose -p crab-restore-check down --volumes
 ```
 
 ```text
-[{"id":3,"status":"failed"},{"id":2,"status":"incomplete"},{"id":1,"status":"failed"}]
+[{"id":1,"status":"failed"}]
 ```
 
 To restore the live deployment, stop the worker and the API, load the backup with the same one-off command without `-p crab-restore-check`, and start the services again:
@@ -578,11 +565,12 @@ docker compose stop worker
    ```
 
 6. If the new revision changes Trivy or OSV-Scanner in `crab_risk_scan/engines.lock.json`, [refresh the databases](#6-prepare-the-vulnerability-databases).
-7. Start the workers: `docker compose up -d worker` recreates them with the new image and the new `compose.yaml`.
-8. Run a scan as in [steps 9 to 11](#9-run-a-scan-as-the-maintainer) and compare its coverage with the last scan before the upgrade.
-9. Upgrade CI runners and other report producers last.
+7. Add the settings that the new `compose.yaml` reads to `.env`. For example, an upgrade from `v0.3.2` needs `CRAB_CREDENTIAL_KEY`: generate it with the `printf 'CRAB_CREDENTIAL_KEY=…'` line of [step 5](#5-create-the-worker-credentials-and-start-the-worker).
+8. Start the workers: `docker compose up -d worker` recreates them with the new image, the new `compose.yaml` and `.env`.
+9. Run a scan as in [steps 9 to 11](#9-run-a-scan-as-the-maintainer) and compare its coverage with the last scan before the upgrade.
+10. Upgrade CI runners and other report producers last.
 
-The rehearsed upgrade from `v0.3.2` moved the database from schema 2 to schema 4, kept the existing scan, and added `--allow-insecure-server` and `init: true` to the worker service. Scans stored before the upgrade form their own history stream ([finding history](../roadmap.md#upgrading-to-finding-history-and-ownership)), so the four findings of the demo appeared as eight open history entries, four in the old stream and four in the new one. The comparison between the scans before and after the upgrade showed all four as unchanged.
+The rehearsed upgrade from `v0.3.2` changed `compose.yaml` and the scanner image's hash-locked Python requirements, not the engines. The worker service gained `init: true`, `--allow-insecure-server` and `CRAB_CREDENTIAL_KEY`. The API moved the database from schema 2 to schema 4 and kept the existing scan. Scans stored before the upgrade form their own history stream ([finding history](../roadmap.md#upgrading-to-finding-history-and-ownership)), so the four findings of the demo appeared as eight open history entries, four in the old stream and four in the new one. The comparison between the scans before and after the upgrade showed all four as unchanged.
 
 ## Roll back an upgrade
 
@@ -616,11 +604,11 @@ If you upgraded CI runners or other producers, roll them back before the server.
 |---|---|
 | Lost administrator password | `docker compose exec api crab-risk-scan admin set-password admin` sets a new one and revokes that user's sessions |
 | Account locked after five failed sign-ins (HTTP 429) | `docker compose exec api crab-risk-scan admin unlock NAME`. The lock otherwise ends after 15 minutes. |
-| Worker token exposed, or worker claims fail with HTTP 401 | Find and delete the token: `crab_api admin "$API/tokens" \| jq -c '.items[] \| {id, name, prefix, last_used_at}'`, then `crab_api admin -X DELETE "$API/tokens/ID"`. Repeat [step 5](#5-create-the-worker-token-and-start-the-worker) with a new token name after deleting the old `CRAB_WORKER_TOKEN` line from `.env` (`sed -i '/^CRAB_WORKER_TOKEN=/d' .env`). `docker compose up -d worker` recreates the worker, which polls again with the new token. |
+| Worker token exposed, or worker claims fail with HTTP 401 | Find and delete the token: `crab_api admin "$API/tokens" \| jq -c '.items[] \| {id, name, prefix, last_used_at}'`, then `crab_api admin -X DELETE "$API/tokens/ID"`. Delete the old line from `.env` with `sed -i '/^CRAB_WORKER_TOKEN=/d' .env`, then run the first four commands of [step 5](#5-create-the-worker-credentials-and-start-the-worker) with a new token name. `docker compose up -d worker` recreates the worker, which polls again with the new token. |
 | Scans fail Trivy or OSV-Scanner with `database_missing` | [Prepare the databases](#6-prepare-the-vulnerability-databases) again |
 | Damaged or lost database | [Restore](#back-up-and-restore) the latest backup, then check the [tokens](#after-a-restore) |
 | A job stays `running` after its worker died | Its lease expires after `CRAB_LEASE_SECONDS`; the job returns to the queue until it has had `CRAB_JOB_MAX_ATTEMPTS` attempts and then fails. A maintainer can cancel it with `POST /api/v1/jobs/{id}/cancel`. See [workers](../server.md#workers). |
 | The dashboard shows the wrong posture scan | A maintainer chooses another with `PUT /api/v1/projects/{key}/posture` ([dashboards](../api.md#dashboards)) |
-| Credential key lost or changed | Configure a new key, review the credential exceptions again and establish a new baseline. Do not read findings that turn fixed or resolved after the change as remediation ([credential identity](../integrations.md#credential-identity)). |
+| Credential key lost or changed | Put the new key in `.env`, run `docker compose up -d worker` and give CI runners of the same projects the same key. Review the credential exceptions again and establish a new baseline; findings that turn fixed or resolved after the change are not remediation ([credential identity](../integrations.md#credential-identity)). |
 
 [Server reference](../server.md) · [API reference](../api.md) · [WebUI](../webui.md) · [Network policy](../network.md) · [Integrations](../integrations.md) · [CI runner](../ci.md) · [Roadmap and migrations](../roadmap.md)
