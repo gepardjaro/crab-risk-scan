@@ -880,6 +880,72 @@ class ScheduleApiTests(ServerCase):
         self.assertEqual(self.call("DELETE", f"/schedules/{created['id']}").status_code, 404)
 
 
+class EngineOptionTests(ServerCase):
+    def setUp(self):
+        super().setUp()
+        self.created = self.project()
+        self.source = {"type": "path", "path": str(self.repos / "demo")}
+
+    def job(self, engines, status):
+        return self.ok("POST", "/projects/demo/jobs", status=status,
+                       json={"source": self.source, "options": {"engines": engines}})
+
+    def test_job_engines_are_checked_against_the_registry(self):
+        detail = self.job("trivy,nosuch", 422)["detail"]
+        self.assertIn("nosuch", detail)
+        self.assertIn("osv-scanner", detail)
+        self.assertIn("cannot be combined", self.job("auto,trivy", 422)["detail"])
+        self.assertIn("jobs do not accept", self.job("trivy-image", 422)["detail"])
+        self.assertEqual(self.job("trivy,osv", 201)["options"]["engines"], "trivy,osv-scanner")
+        self.assertEqual(self.job("bandit,bandit", 201)["options"]["engines"], "bandit")
+        for value in ("auto", "all", "none"):
+            with self.subTest(value=value):
+                self.assertEqual(self.job(value, 201)["options"]["engines"], value)
+
+    def test_schedule_engines_are_checked(self):
+        self.assertEqual(self.call("POST", "/projects/demo/schedules", json={
+            "cron": "0 3 * * *", "source": self.source, "options": {"engines": "nosuch"}}).status_code, 422)
+        created = self.ok("POST", "/projects/demo/schedules", status=201, json={
+            "cron": "0 3 * * *", "source": self.source, "options": {"engines": "osv"}})
+        self.assertEqual(created["options"]["engines"], "osv-scanner")
+        self.assertEqual(self.call("PATCH", f"/schedules/{created['id']}",
+                                   json={"options": {"engines": "nosuch"}}).status_code, 422)
+
+    def legacy(self, options, source=None):
+        with self.app.state.sessions() as db:
+            schedule = Schedule(project_id=self.created["id"], cron="0 3 * * *", source=source or self.source,
+                                options=options, enabled=True, admin_source=True,
+                                next_run_at=utcnow() - timedelta(minutes=1))
+            db.add(schedule)
+            db.commit()
+            return schedule.id
+
+    def fire(self):
+        with self.app.state.sessions() as db:
+            created = service.enqueue_due(db, self.settings)
+            return [db.get(Job, job_id) for job_id in created]
+
+    def test_legacy_schedule_with_unknown_engine(self):
+        schedule_id = self.legacy({"engines": "nosuch"})
+        self.assertEqual(self.call("PATCH", f"/schedules/{schedule_id}",
+                                   json={"options": {"engines": "nosuch"}}).status_code, 422)
+        job, = self.fire()
+        self.assertEqual(job.status, "failed")
+        self.assertTrue(job.error.startswith("schedule options rejected: options.engines: unknown engine"), job.error)
+        self.assertIn("nosuch", job.error)
+        self.assertIsNone(self.ok("PATCH", f"/schedules/{schedule_id}", json={"enabled": False})["next_run_at"])
+
+    def test_legacy_schedule_alias_and_source_errors(self):
+        self.legacy({"engines": "osv"})
+        job, = self.fire()
+        self.assertEqual(job.status, "queued")
+        self.assertEqual(job.options, {"engines": "osv-scanner"})
+        self.legacy({"engines": "none"}, source={"type": "path", "path": str(self.base / "elsewhere")})
+        job, = self.fire()
+        self.assertEqual(job.status, "failed")
+        self.assertTrue(job.error.startswith("schedule source rejected:"), job.error)
+
+
 class DashboardTests(ServerCase):
     def test_organization_and_project_dashboards(self):
         self.project("demo")

@@ -139,6 +139,8 @@ python -m crab_risk_scan scan <dir> --output <tmp>/report.json [--sbom --output 
        [--network-policy FILE ...]
 ```
 
+The worker checks `--engines` names against the engine registry before running the scan, and passes the normalized list (`osv` becomes `osv-scanner`). A job with an unknown name or with `trivy-image` fails with `invalid engines option: ...` and runs no scan.
+
 With `--engine-manifest` (default `CRAB_ENGINE_MANIFEST`), the worker refuses to start when the [engine manifest](integrations.md#engine-integrity-manifest) cannot be used and passes its absolute path to every scan. Each scan checks the manifest again against the job's source. A refused engine fails its import, so the stored scan is incomplete (exit 2).
 
 The worker never passes `--keep-raw`. Exit 0, 1 or 2 with a report completes the job and stores a scan. Other outcomes fail the job with a log tail of at most 64 KiB.
@@ -156,6 +158,8 @@ The worker never passes `--keep-raw`. Exit 0, 1 or 2 with a report completes the
 ## Schedules
 
 Schedules use five-field cron expressions in UTC: minute, hour, day of month, month and day of week. Fields accept lists, ranges, steps and three-letter names. When both day fields are restricted, either one matches. Each API instance runs the schedule loop. A compare-and-set on `next_run_at` lets exactly one instance enqueue each due run, so several instances never double-enqueue. Runs missed while every instance was down are not backfilled: the next run is computed from the current time.
+
+Each run checks the stored source and options again. Job and schedule options accept only engine names from the registry (`osv` for `osv-scanner`) and answer 422 otherwise. A schedule saved by an earlier release with an unknown engine, or with `trivy-image`, records a failed job with `schedule options rejected: ...` at every run until its engines are fixed. Saving its options returns 422 until the engines field is corrected; enabling or disabling it alone still works. A stored `osv` keeps showing as `osv` until the schedule's options are saved again, while the jobs it creates use `osv-scanner`.
 
 ## Triage and reports
 

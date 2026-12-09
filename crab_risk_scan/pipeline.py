@@ -338,7 +338,8 @@ def add_scan_arguments(parser):
     """Register every `scan` flag. The runner and workers reuse this parser surface."""
     parser.add_argument("directory", type=Path, help="local repository snapshot")
     parser.add_argument("--engines", default="auto", metavar="auto|all|none|NAME[,NAME]",
-                        help="engines to run (default auto: installed engines whose file types are present)")
+                        help="engines to run (default auto: installed engines whose file types are present); "
+                             "osv is accepted for osv-scanner")
     imports = parser.add_argument_group("saved reports")
     for producer in IMPORT_PRODUCERS:
         imports.add_argument("--" + producer, dest="imports", type=Path, action=_import_action(producer),

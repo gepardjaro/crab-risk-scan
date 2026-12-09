@@ -321,11 +321,18 @@ class Worker:
                    "--output", str(output / "report.json")]
         if options.get("sbom"):
             command += ["--sbom", "--output", str(output / "sbom.cdx.json")]
-        engines = options.get("engines")
-        if engines:
-            if not ENGINES.fullmatch(engines):
+        selection = options.get("engines")
+        if selection:
+            if not ENGINES.fullmatch(selection):
                 raise JobError("invalid engines option")
-            command += ["--engines", engines]
+            try:
+                selection = engines.normalize_names(selection)
+            except ValueError as exc:
+                raise JobError(f"invalid engines option: {exc}") from None
+            if "trivy-image" in selection.split(","):
+                raise JobError("invalid engines option: trivy-image needs an image reference, "
+                               "which jobs do not accept")
+            command += ["--engines", selection]
         if options.get("fail_on"):
             if options["fail_on"] not in LEVELS:
                 raise JobError("invalid fail_on option")
