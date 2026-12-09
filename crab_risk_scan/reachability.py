@@ -42,8 +42,6 @@ REASONS = ("no_symbol_metadata", "no_manifest", "manifest_not_found", "no_source
 COVERAGE_STATUSES = ("complete", "partial", "skipped")
 COVERAGE_REASONS = ("file_limit", "size_limit", "syntax_error", "decode_error", "recursion_limit", "walk_error",
                     "no_python_findings", "expected_directory")
-# Coverage reasons that are not tied to one analyzed file make every finding's analysis incomplete.
-GLOBAL_REASONS = frozenset({"file_limit", "walk_error", "expected_directory"})
 MESSAGE = "invalid advisory symbol metadata (use a trusted file outside the checkout)"
 
 # A superset of pipeline.EXCLUDE (a test enforces it); not imported from pipeline, which imports reporting.
@@ -62,16 +60,28 @@ _SURROGATE = re.compile(r"[\ud800-\udfff]")
 MAX_SEGMENTS = 17
 
 # Helper modules whose functions load modules or reach attributes by name.
-HELPER_ROOTS = frozenset({"importlib", "runpy", "sys", "operator", "builtins"})
+HELPER_ROOTS = frozenset({"importlib", "runpy", "sys", "operator", "builtins", "pkgutil", "pydoc"})
 # Built-in names that count only when not bound in the file (or when reached through `builtins.`).
-DYNAMIC_BUILTINS = frozenset({"__import__", "exec", "eval", "compile", "getattr", "vars"})
+DYNAMIC_BUILTINS = frozenset({"__import__", "exec", "eval", "compile", "getattr", "vars", "globals", "locals"})
 # Module loaders -> True when the first argument names the module (a literal is recorded).
 IMPORTERS = {"importlib.import_module": True, "builtins.__import__": True, "importlib.__import__": True,
              "runpy.run_module": True, "runpy.run_path": False, "importlib.util.spec_from_file_location": False,
-             "importlib.util.spec_from_loader": False, "importlib.util.module_from_spec": False}
+             "importlib.util.spec_from_loader": False, "importlib.util.module_from_spec": False,
+             "pkgutil.resolve_name": True, "pydoc.locate": True}
 CODE = frozenset({"builtins.exec", "builtins.eval", "builtins.compile"})
 ATTRIBUTE_FUNCTIONS = frozenset({"builtins.getattr", "builtins.vars"})
-ACCESSORS = frozenset({"operator.attrgetter", "operator.methodcaller"})
+# Accessors by name: operator helpers and the namespaces of the file itself (`globals()['parse']`).
+ACCESSORS = frozenset({"operator.attrgetter", "operator.methodcaller", "builtins.globals", "builtins.locals"})
+# Members that look up an attribute by name (`widgetlib.__dict__.get('parse')`).
+NAME_LOOKUPS = frozenset({"__dict__", "__getattribute__", "__getattr__"})
+# Modules whose loaders or code runners a lookup by name can reach (`getattr(builtins, name)`).
+LOADERS = frozenset({"builtins", "importlib", "importlib.util", "runpy", "pkgutil", "pydoc"})
+# sys.modules members that read or install a module by name; a membership test or key listing does neither.
+MODULE_READERS = frozenset({"sys.modules.get", "sys.modules.setdefault", "sys.modules.pop", "sys.modules.__getitem__",
+                            "sys.modules.__setitem__", "sys.modules.__delitem__"})
+MODULE_NAMES = frozenset({"sys.modules.keys", "sys.modules.__contains__", "sys.modules.__len__"})
+# PEP 695 type parameters (Python 3.12+) bind names like parameters do.
+TYPE_PARAMS = tuple(getattr(ast, name) for name in ("TypeVar", "ParamSpec", "TypeVarTuple") if hasattr(ast, name))
 CALL, BASE, VALUE = "call", "base", "value"
 
 
@@ -208,6 +218,7 @@ class Tree:
         self.local = set()
         self.excluded = 0
         self.reasons = set()
+        self.incomplete = False   # a failure not tied to one analyzed file: every scope is incomplete
 
 
 def _venv(folder):
@@ -224,10 +235,12 @@ def walk(root):
     candidates = []
     if root.is_symlink() or not root.is_dir():
         tree.reasons.add("expected_directory")
+        tree.incomplete = True
         return tree, candidates
 
     def failed(_exc):
         tree.reasons.add("walk_error")
+        tree.incomplete = True
 
     for folder, dirs, files in os.walk(root, onerror=failed):
         base = Path(folder)
@@ -257,16 +270,19 @@ def walk(root):
                 continue
             if len(candidates) >= MAX_FILES:
                 tree.reasons.add("file_limit")
+                tree.incomplete = True
                 return tree, candidates
             relative_path = path.relative_to(root).as_posix()
             if _SURROGATE.search(relative_path):
-                # A name that is not valid UTF-8 cannot be written to the report; count it as not analyzed.
+                # A name that is not valid UTF-8 cannot be written to the report; count it as not analyzed
+                # in the scopes that contain it.
                 tree.failed[relative_path] = "walk_error"
                 tree.reasons.add("walk_error")
                 continue
             candidates.append((relative_path, path))
         if python and relative != ".":
-            tree.local.add(base.name)
+            # Every package directory above the file is importable, PEP 420 namespace packages included.
+            tree.local.update(relative.split("/"))
     return tree, candidates
 
 
@@ -308,8 +324,8 @@ class Facts:
         self.refs = []            # (qualname, position, line, column, ambiguous)
         self.imports = []         # literal module name, or None when not literal
         self.code = False
-        self.attributes = set()   # qualnames reached through getattr, vars or __dict__
-        self.accessor = False     # operator.attrgetter / methodcaller
+        self.attributes = set()   # qualnames reached through getattr, vars, __dict__ or __getattribute__
+        self.accessor = False     # operator.attrgetter / methodcaller, globals(), locals() or vars()
         self.stars = set()        # tracked modules star-imported
         self.ambiguous = set()    # tracked qualnames of names that are also bound another way
         self.exports = {}         # name -> tracked qualnames bound by import (a local module re-exports them)
@@ -349,13 +365,68 @@ def _position(node, parents):
     return VALUE
 
 
-def _literal(call):
-    if call is None or not call.args:
+def _name(node):
+    """A literal absolute module name (`pkg:attr` read as `pkg.attr`), or None when it is not literal.
+
+    A literal naming a helper module (`__import__('importlib')`) leads to a loader, so it is not literal either.
+    """
+    if not (isinstance(node, ast.Constant) and isinstance(node.value, str) and node.value and node.value[0] != "."):
         return None
-    first = call.args[0]
-    if isinstance(first, ast.Constant) and isinstance(first.value, str) and first.value and first.value[0] != ".":
-        return first.value
-    return None
+    name = node.value.replace(":", ".")
+    return None if name.partition(".")[0] in HELPER_ROOTS else name
+
+
+def _literal(call):
+    return _name(call.args[0]) if call is not None and call.args else None
+
+
+def _membership(compare, node):
+    return any(item is node and isinstance(op, (ast.In, ast.NotIn))
+               for op, item in zip(compare.ops, compare.comparators))
+
+
+def _by_name(found, module, key):
+    """A lookup by name on a loader module (`getattr(builtins, name)`, `__builtins__['__import__']`)."""
+    name = key.value if isinstance(key, ast.Constant) and isinstance(key.value, str) else None
+    qualname = f"{module}.{name}" if name else None
+    if name is None or qualname in IMPORTERS:
+        found.imports.append(None)
+    if module == "builtins" and (name is None or qualname in CODE):
+        found.code = True
+
+
+def _modules(found, qualname, top, parent, call):
+    """sys.modules reads or installs a module by name, except in a membership test or a key listing."""
+    if qualname == "sys.modules":
+        if isinstance(parent, ast.Subscript) and parent.value is top:
+            found.imports.append(_name(parent.slice))
+        elif not (isinstance(parent, ast.Compare) and _membership(parent, top)):
+            found.imports.append(None)
+    elif qualname in MODULE_READERS and call is not None:
+        found.imports.append(_literal(call))
+    elif qualname not in MODULE_NAMES:
+        found.imports.append(None)
+
+
+def _dynamic(found, qualname, top, parent, call, lookups):
+    """Record what a resolved reference loads, runs or looks up by name."""
+    if qualname in IMPORTERS:
+        found.imports.append(_literal(call) if IMPORTERS[qualname] else None)
+    elif qualname == "sys.modules" or qualname.startswith("sys.modules."):
+        _modules(found, qualname, top, parent, call)
+    elif qualname in CODE:
+        found.code = True
+    elif qualname in ACCESSORS:
+        found.accessor = True
+    elif qualname == "builtins" and isinstance(parent, ast.Subscript) and parent.value is top:
+        _by_name(found, "builtins", parent.slice)   # __builtins__ is a dict outside __main__
+    elif qualname == "builtins.get" and call is not None:
+        _by_name(found, "builtins", call.args[0] if call.args else None)
+    elif qualname in ATTRIBUTE_FUNCTIONS and call is not None:
+        if call.args:
+            lookups.append((qualname, call))
+        else:
+            found.accessor = True   # vars() is locals()
 
 
 def facts(module, text, roots, local):
@@ -412,8 +483,17 @@ def facts(module, text, roots, local):
                 if is_local:
                     found.wanted.add(alias.name)
                     local_bound.add(name)
+        elif isinstance(node, TYPE_PARAMS):
+            other.add(node.name)
         if annotation is not None:
-            annotations.update(ast.walk(annotation))
+            # Names in an annotation are types, but a call written in one runs when the annotation is evaluated.
+            stack = [(annotation, False)]
+            while stack:
+                item, called = stack.pop()
+                called = called or isinstance(item, ast.Call)
+                if not called:
+                    annotations.add(item)
+                stack.extend((child, called) for child in ast.iter_child_nodes(item))
 
     # Absolute imports of tracked roots; relative imports start with "." and never match a root.
     bindings = {}
@@ -428,9 +508,11 @@ def facts(module, text, roots, local):
                  if name in bindings and (len(targets) > 1 or name in other)}
     for name in DYNAMIC_BUILTINS - imported.keys() - other:
         bindings[name] = ["builtins." + name]
+    if "__builtins__" not in imported and "__builtins__" not in other:
+        bindings["__builtins__"] = ["builtins"]
 
     resolved = {}
-    calls = []
+    lookups = []
     for node in ast.walk(module):
         if not isinstance(node, ast.Name) or not isinstance(node.ctx, ast.Load):
             continue
@@ -454,27 +536,24 @@ def facts(module, text, roots, local):
             qualname = ".".join([*target.split("."), *parts[:MAX_SEGMENTS]][:MAX_SEGMENTS])
             resolved.setdefault(top, []).append(qualname)
             found.refs.append((qualname, position, top.lineno, column, node.id in ambiguous))
-            if qualname in IMPORTERS:
-                found.imports.append(_literal(call) if IMPORTERS[qualname] else None)
-            elif qualname == "sys.modules" and isinstance(parent, ast.Subscript) and parent.value is top:
-                # sys.modules[name] reads or installs a module by name; a membership test does neither.
-                key = parent.slice
-                literal = isinstance(key, ast.Constant) and isinstance(key.value, str) and key.value
-                found.imports.append(key.value if literal else None)
-            elif qualname in CODE:
-                found.code = True
-            elif qualname in ACCESSORS:
-                found.accessor = True
-            elif qualname in ATTRIBUTE_FUNCTIONS and call is not None:
-                calls.append(call)
-            if parts and parts[-1] == "__dict__":
-                found.attributes.add(qualname.rpartition(".")[0])
-    for call in calls:
-        if call.args:
-            first = call.args[0]
-            # getattr(widgetlib.Parser(), name) reaches members of an instance of the resolved class.
-            target = first.func if isinstance(first, ast.Call) else first
-            found.attributes.update(resolved.get(target, ()))
+            _dynamic(found, qualname, top, parent, call, lookups)
+            # widgetlib.__dict__['parse'], widgetlib.Parser.__dict__.get('feed'), widgetlib.__getattribute__('parse')
+            index = next((i for i, part in enumerate(parts[:MAX_SEGMENTS]) if part in NAME_LOOKUPS), None)
+            if index is not None:
+                owner = ".".join([*target.split("."), *parts[:index]][:MAX_SEGMENTS])
+                found.attributes.add(owner)
+                if owner in LOADERS:
+                    _by_name(found, owner, None)
+    for qualname, call in lookups:
+        first = call.args[0]
+        # getattr(widgetlib.Parser(), name) reaches members of an instance of the resolved class.
+        target = first.func if isinstance(first, ast.Call) else first
+        owners = resolved.get(target, ())
+        found.attributes.update(owners)
+        key = call.args[1] if qualname == "builtins.getattr" and len(call.args) > 1 else None
+        for owner in owners:
+            if owner in LOADERS:
+                _by_name(found, owner, key)
     return found
 
 
@@ -492,7 +571,7 @@ def decide(tree, scope, symbols):
         return [], {"no_manifest"}, 0
     if scope not in tree.folders:
         reasons.add("manifest_not_found")
-    if tree.reasons & GLOBAL_REASONS:
+    if tree.incomplete:
         reasons.add("analysis_incomplete")
     files = [(path, item) for path, item in sorted(tree.facts.items()) if _in_scope(path, scope)]
     failed = [path for path in tree.failed if _in_scope(path, scope)]
@@ -513,7 +592,7 @@ def decide(tree, scope, symbols):
         return qualname in near or under(qualname)
 
     calls = set()
-    exporters, wanted, local_star = set(), set(), False
+    wanted, local_star = set(), False
     for path, item in files:
         for qualname, position, line, column, ambiguous in item.refs:
             if ambiguous:
@@ -538,11 +617,14 @@ def decide(tree, scope, symbols):
             reasons.add("star_import")
         if any(related(q) for q in item.ambiguous):
             reasons.add("ambiguous_binding")
-        exporters.update(name for name, qs in item.exports.items() if any(related(q) for q in qs))
         wanted |= item.wanted
         local_star = local_star or item.local_star
-    if exporters and (exporters & wanted or local_star):
-        reasons.add("reexport")
+    if wanted or local_star:
+        # A local module that re-exports an affected name can sit outside the scope (a shared root module).
+        exporters = {name for item in tree.facts.values() for name, qs in item.exports.items()
+                     if any(related(q) for q in qs)}
+        if exporters & wanted or (exporters and local_star):
+            reasons.add("reexport")
     if tree.local & roots:
         reasons.add("shadowed_module")
     return sorted(calls), reasons, len(files)

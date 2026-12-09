@@ -156,6 +156,19 @@ class DirectCallTests(Case):
         found = self.evidence({"main.py": code}, ["widgetlib.Parser"])
         self.assertEqual((found["status"], found["reasons"]), ("not_observed", []))
 
+    def test_calls_inside_annotations_are_calls(self):
+        # Parameter, return and variable annotations are evaluated: a call written in one runs.
+        for code in ("import widgetlib\ndef f(x: widgetlib.parse('int')):\n    pass\n",
+                     "import widgetlib\ndef f() -> widgetlib.parse('int'):\n    pass\n",
+                     "import widgetlib\nx: widgetlib.parse('int') = 1\n"):
+            with self.subTest(code=code):
+                found = self.evidence({"main.py": code})
+                self.assertEqual((found["status"], found["call_count"]), ("observed", 1))
+        # An affected symbol handed to a call in an annotation (Annotated[str, Depends(parse)]) is passed, not called.
+        found = self.evidence({"main.py": "import widgetlib\ndef f(x: Annotated[str, Depends(widgetlib.parse)]):\n"
+                                          "    pass\n"})
+        self.assertEqual((found["status"], found["reasons"]), ("unknown", ["indirect_reference"]))
+
     def test_importing_without_a_call_is_not_observed(self):
         found = self.evidence({"main.py": "import widgetlib\nfrom widgetlib import parse\n"})
         self.assertEqual(found["status"], "not_observed")
@@ -180,6 +193,17 @@ class DynamicDispatchTests(Case):
              ["widgetlib.Parser.feed"]),
             ("vars", "import widgetlib\nvars(widgetlib)['parse'](1)\n", "dynamic_attribute", None),
             ("__dict__", "import widgetlib\nwidgetlib.__dict__['parse'](1)\n", "dynamic_attribute", None),
+            ("__dict__.get", "import widgetlib\nwidgetlib.__dict__.get('parse')(1)\n", "dynamic_attribute", None),
+            ("class __dict__.get", "import widgetlib\nwidgetlib.Parser.__dict__.get('feed')(p)\n",
+             "dynamic_attribute", ["widgetlib.Parser.feed"]),
+            ("__getattribute__", "import widgetlib\nwidgetlib.__getattribute__('parse')(1)\n", "dynamic_attribute",
+             None),
+            ("globals", "from widgetlib import parse\nglobals()['parse']('x')\n", "dynamic_attribute", None),
+            ("locals", "from widgetlib import parse\nlocals()['parse']('x')\n", "dynamic_attribute", None),
+            ("vars without argument", "from widgetlib import parse\nvars()['parse']('x')\n", "dynamic_attribute",
+             None),
+            ("globals of the module", "import widgetlib\nglobals()['widgetlib'].parse('x')\n", "dynamic_attribute",
+             None),
             ("attrgetter", "import operator\nimport widgetlib\noperator.attrgetter(name)\n", "dynamic_attribute", None),
             ("assignment", "import widgetlib\nf = widgetlib.parse\n", "indirect_reference", None),
             ("argument", "import widgetlib\nlist(map(widgetlib.parse, items))\n", "indirect_reference", None),
@@ -209,6 +233,18 @@ class DynamicDispatchTests(Case):
             "spec from file": "import importlib.util\nimportlib.util.spec_from_file_location('m', p)\n",
             "runpy": "import runpy\nrunpy.run_path(p)\n",
             "literal submodule": "import importlib\nimportlib.import_module('widgetlib.sub')\n",
+            "sys.modules.get": "import sys\nsys.modules.get('widgetlib').parse(1)\n",
+            "sys.modules.setdefault": "import sys\nsys.modules.setdefault('widgetlib', m)\n",
+            "sys.modules value": "import sys\nfor m in sys.modules.values():\n    m.parse(1)\n",
+            "from sys import modules": "from sys import modules\nmodules.pop('widgetlib').parse(1)\n",
+            "pkgutil.resolve_name": "import pkgutil\npkgutil.resolve_name('widgetlib:parse')(1)\n",
+            "pydoc.locate": "import pydoc\npydoc.locate('widgetlib.parse')(1)\n",
+            "importer from __import__": "__import__('importlib').import_module(name)\n",
+            "__builtins__ attribute": "__builtins__.__import__('widgetlib').parse(1)\n",
+            "__builtins__ key": "__builtins__['__import__']('widgetlib').parse(1)\n",
+            "__builtins__ get": "__builtins__.get('__import__')('widgetlib').parse(1)\n",
+            "getattr on builtins": "import builtins\ngetattr(builtins, name)('widgetlib')\n",
+            "importlib __dict__": "import importlib\nimportlib.__dict__['import_module']('widgetlib')\n",
         }
         for label, code in cases.items():
             with self.subTest(label=label):
@@ -220,9 +256,19 @@ class DynamicDispatchTests(Case):
         # A local function named exec is not the built-in.
         found = self.evidence({"main.py": "def exec(s):\n    return s\nexec('x')\n"})
         self.assertEqual((found["status"], found["reasons"]), ("not_observed", []))
-        # A membership test reads no module.
-        found = self.evidence({"main.py": "import sys\nif 'widgetlib' in sys.modules:\n    pass\n"})
-        self.assertEqual((found["status"], found["reasons"]), ("not_observed", []))
+        # A membership test or a key listing reads no module; neither do unrelated lookups on helper modules.
+        for code in ("import sys\nif 'widgetlib' in sys.modules:\n    pass\n",
+                     "import sys\nif 'widgetlib' not in sys.modules:\n    pass\n",
+                     "import sys\nnames = sorted(sys.modules.keys())\n",
+                     "import sys\nfrozen = getattr(sys, 'frozen', False)\n",
+                     "import builtins\nshow = getattr(builtins, 'print')\n",
+                     "show = __builtins__['print']\n",
+                     "import pkgutil\npkgutil.resolve_name('json:dumps')\n",
+                     # globals() in a file that imports nothing from the package.
+                     "import json\nx = globals()\n"):
+            with self.subTest(code=code):
+                found = self.evidence({"main.py": code})
+                self.assertEqual((found["status"], found["reasons"]), ("not_observed", []))
 
     def test_ambiguous_bindings(self):
         cases = {
@@ -232,6 +278,10 @@ class DynamicDispatchTests(Case):
             "other import": "from widgetlib import parse\nfrom otherlib import parse\nparse(1)\n",
             "loop target": "import widgetlib\nfor widgetlib in items:\n    widgetlib.parse()\n",
         }
+        if sys.version_info >= (3, 12):
+            # PEP 695 type parameters bind names like parameters do.
+            cases["type parameter"] = "from widgetlib import parse\ndef g[parse](x):\n    return parse(x)\n"
+            cases["class type parameter"] = "from widgetlib import parse\nclass C[parse]:\n    y = parse(1)\n"
         for label, code in cases.items():
             with self.subTest(label=label):
                 self.assert_unknown(code, "ambiguous_binding")
@@ -243,6 +293,13 @@ class DynamicDispatchTests(Case):
                          "pkg/app.py": "from .compat import parse\nparse(1)\n"},
             "namespace package": {"ns/compat.py": "import widgetlib as wl\n",
                                   "app.py": "import ns.compat\nns.compat.wl.parse(1)\n"},
+            # PEP 420 namespace packages whose top directory holds no .py file.
+            "nested namespace package": {"ns/sub/compat.py": "from widgetlib import parse\n",
+                                         "app.py": "from ns.sub.compat import parse\nparse(1)\n"},
+            "nested namespace module alias": {"ns/sub/compat.py": "import widgetlib as wl\n",
+                                              "app.py": "import ns.sub.compat as c\nc.wl.parse(1)\n"},
+            "company namespace": {"company/product/compat.py": "from widgetlib import parse\n",
+                                  "company/product/app.py": "from company.product.compat import parse\nparse(1)\n"},
             "star": {"compat.py": "from widgetlib import parse\n", "app.py": "from compat import *\nparse(1)\n"},
         }
         for label, files in cases.items():
@@ -250,6 +307,16 @@ class DynamicDispatchTests(Case):
                 found = self.evidence(files)
                 self.assertEqual(found["status"], "unknown")
                 self.assertIn("reexport", found["reasons"])
+
+    def test_reexport_from_a_module_outside_the_scope(self):
+        osv = save(self.folder, "osv-svc.json", {"results": [lockfile("svc/requirements.txt")]})
+        found = self.evidence({"compat.py": "from widgetlib import parse\n", "svc/requirements.txt": "",
+                               "svc/app.py": "from compat import parse\nparse(1)\n"}, osv=osv)
+        self.assertEqual((found["status"], found["reasons"], found["scope"]), ("unknown", ["reexport"], "svc"))
+        # The exporter alone, with no local import in scope, changes nothing.
+        found = self.evidence({"compat.py": "from widgetlib import parse\n", "svc/requirements.txt": "",
+                               "svc/app.py": "import json\n"}, osv=osv)
+        self.assertEqual((found["status"], found["reasons"]), ("not_observed", []))
 
     def test_shadowed_module(self):
         for files in ({"widgetlib.py": "def parse(x):\n    return x\n", "app.py": "import widgetlib\n"},
@@ -556,6 +623,22 @@ class DeterminismTests(Case):
         self.assertEqual((found["status"], found["reasons"]), ("unknown", ["analysis_incomplete"]))
         self.assertEqual(report["reachability"]["coverage"]["reasons"], ["walk_error"])
         json.dumps(report, ensure_ascii=False).encode("utf-8")
+
+    def test_undecodable_file_name_outside_the_scope_does_not_matter(self):
+        self.fresh()
+        self.write("svc/requirements.txt", "")
+        self.write("svc/main.py", "import widgetlib\nwidgetlib.safe()\n")
+        (self.repo / "other").mkdir()
+        try:
+            with open(os.path.join(os.fsencode(self.repo), b"other", b"caf\xe9.py"), "wb") as stream:
+                stream.write(b"import widgetlib\nwidgetlib.parse(1)\n")
+        except (OSError, ValueError):
+            self.skipTest("the file system refuses names that are not valid UTF-8")
+        osv = save(self.folder, "osv-svc.json", {"results": [lockfile("svc/requirements.txt")]})
+        report = self.collect(osv=osv)
+        found = report["findings"][0]["reachability"]
+        self.assertEqual((found["status"], found["reasons"], found["scope"]), ("not_observed", [], "svc"))
+        self.assertEqual(report["reachability"]["coverage"]["reasons"], ["walk_error"])
 
     def test_symbol_list_is_bounded(self):
         entries = [entry([f"widgetlib.f{i}_{j}" for j in range(64)], advisory=f"GHSA-{i}", aliases=(CVE,))
