@@ -17,6 +17,9 @@ _PATTERNS = {
         rb"(?i)(?<![A-Za-z0-9_])[A-Za-z0-9_]{0,40}(?:password|passwd|secret|token|api[_-]?key)"
         rb"['\"]?\s{0,8}[:=]\s{0,8}['\"]?[A-Za-z0-9_./+!@#$%&*=-]{8,128}"),
 }
+# Value-shaped detectors that are precise enough to mask source excerpts (Report Analysis).
+# credential-assignment also matches ordinary code such as `password=form.password.data`.
+TOKEN_PATTERNS = {name: _PATTERNS[name] for name in ("private-key", "github-token", "aws-access-key")}
 _SAFE_SEGMENTS = frozenset({"app", "etc", "usr", "lib", "local", "opt", "var", "home", "root",
                             "config", "bin", "sbin", "tmp", "run", "data", "secrets", ".env",
                             "credentials", "credentials.json", "config.json", "settings.json",
