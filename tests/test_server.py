@@ -964,7 +964,7 @@ class UploadAuthorizationTests(ServerCase):
         def errors():
             yield ValidationError("invalid", validator="type")
             self.fail("validation continued after the first error")
-        with mock.patch.object(service, "_validator") as validator:
+        with mock.patch.object(service, "report_validator") as validator:
             validator.return_value.iter_errors.return_value = errors()
             with self.assertRaises(service.ApiError):
                 service.validate_report({})

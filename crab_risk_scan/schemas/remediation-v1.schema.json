@@ -48,8 +48,9 @@
     },
     "finding": {
       "type": "object", "additionalProperties": false,
-      "required": ["fingerprint", "group_id", "producer", "rule", "aliases", "original_severity", "severity", "path", "suppressed", "inputs"],
+      "required": ["fingerprint", "group_id", "producer", "rule", "aliases", "original_severity", "severity", "path", "suppressed", "inputs", "package"],
       "properties": {
+        "package": {"$ref": "report-v3.schema.json#/$defs/package"},
         "fingerprint": {"$ref": "report-v3.schema.json#/$defs/fingerprint"},
         "group_id": {"anyOf": [{"$ref": "report-v3.schema.json#/$defs/fingerprint"}, {"type": "null"}]},
         "producer": {"$ref": "report-v3.schema.json#/$defs/identifier"}, "rule": {"$ref": "report-v3.schema.json#/$defs/identifier"},

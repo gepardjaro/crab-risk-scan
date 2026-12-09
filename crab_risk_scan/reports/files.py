@@ -238,16 +238,20 @@ def _destination(parent, name, target):
     existing = parent.lstat(name)
     if existing is not None and (_reparse(existing) or not stat.S_ISREG(existing.st_mode)):
         raise UnsafeOutputError(f"{_shown(target)}: exists and is not a regular file")
+    return existing
 
 
-def atomic_write(path, data, *, untrusted=()):
+def atomic_write(path, data, *, untrusted=(), preserve=()):
     """Replace path with data through a private temporary file. Returns the normalized path written.
 
     A failure before the rename leaves any previous file untouched and removes the temporary file.
+    Existing destinations identifying one of the local input files in `preserve` are refused.
     """
     target = normalize(path)
     with checked_parent(target, untrusted=untrusted) as parent:
-        _destination(parent, target.name, target)
+        existing = _destination(parent, target.name, target)
+        if existing is not None and any(os.path.samestat(existing, os.lstat(src)) for src in preserve):
+            raise UnsafeOutputError("output must not replace an input file")
         temp = f".crab-{secrets.token_hex(8)}.tmp"
         fd = parent.create(temp)
         try:

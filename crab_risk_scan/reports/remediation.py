@@ -3,9 +3,11 @@ from collections import defaultdict
 from itertools import groupby
 
 from ..adapters import semver_key
-from ..evidence import array, load_json, relative_path
+from ..evidence import load_json, relative_path
+from ..reporting import OSV_FIX_EVIDENCE_SUFFIX
 from .markdown import esc, table
-from .remediation_graph import DependencyGraph, evidence
+from .remediation_graph import DependencyGraph, evidence, package_scope
+from .summary import coverage_complete
 
 
 REASONS = {
@@ -39,7 +41,7 @@ def _identities(hits):
     return by_id.values()
 
 
-def _changes(hits, group_ids):
+def _changes(hits, group_ids, osv_fix_evidence):
     reported = {h["fixed_version"] for h in hits if h.get("fixed_version")}
     buckets = defaultdict(list)
     for identity in _identities(hits):
@@ -52,17 +54,21 @@ def _changes(hits, group_ids):
                 versions.add(fixed)
                 if hit["producer"] == "trivy":
                     reasons.add("trivy_release_line_unknown")
+                elif hit["producer"] != "osv" or not osv_fix_evidence:
+                    # A legacy fixed_version can sort above installed yet belong to a different
+                    # branch or be just the first of several conflicting duplicate observations.
+                    reasons.add("unconfirmed_upgrade")
                 else:
                     old, new = semver_key(hit["package"]["version"]), semver_key(fixed)
-                    if hit["producer"] != "osv" or new is None or old is None or new <= old:
+                    if new is None or old is None or new <= old:
                         reasons.add("unconfirmed_upgrade")
-            if len(hit.get("inputs", ())) > 1:
+            if len(hit.get("inputs", ())) > 1 and not (hit["producer"] == "osv" and osv_fix_evidence):
                 reasons.add("merged_inputs")
             if hit.get("risk_type") == "malicious":
                 reasons.add("malicious_package")
             ids.update([hit["rule"], *hit.get("aliases", ())])
             row = {k: hit[k] for k in ("fingerprint", "producer", "rule", "severity", "original_severity",
-                                       "suppressed", "path", "fixed_version", "new") if k in hit}
+                                       "suppressed", "path", "fixed_version", "new", "package") if k in hit}
             row.update(group_id=group_ids.get(hit["fingerprint"]), aliases=sorted(hit.get("aliases", ())),
                        inputs=sorted(hit.get("inputs", ())))
             findings.append(row)
@@ -80,13 +86,15 @@ def _changes(hits, group_ids):
 
 def worklist(report, inventories):
     scopes = defaultdict(list)
+    known_manifests = set()
+    osv_fix_evidence = report["tool"]["version"].endswith(OSV_FIX_EVIDENCE_SUFFIX)
     for hit in report["findings"]:
+        if hit.get("manifest"):
+            known_manifests.add(hit["manifest"])
         if (hit.get("category") != "sca" or hit.get("kind") != "vulnerability" or not hit.get("manifest")
                 or not hit.get("package") or hit.get("image_digest") or hit.get("risk_type") == "license"):
             continue
-        pkg = hit["package"]
-        key = (hit["manifest"], pkg["ecosystem"].lower(), pkg["name"], pkg["version"], pkg["purl"] or "")
-        scopes[key].append(hit)
+        scopes[(hit["manifest"], package_scope(hit["package"]))].append(hit)
     group_ids = {}
     for group in report["groups"]:
         for fp in group["observations"]:
@@ -96,6 +104,8 @@ def worklist(report, inventories):
     for manifest, path in inventories:
         if relative_path(manifest) != manifest or manifest in supplied:
             raise ValueError("expected one inventory per canonical manifest path")
+        if manifest not in known_manifests:
+            raise ValueError("inventory manifest is not recorded in the report")
         supplied[manifest] = path
 
     packages = []
@@ -103,13 +113,14 @@ def worklist(report, inventories):
     for manifest in sorted(by_manifest.keys() | supplied.keys()):
         graph = DependencyGraph(load_json(supplied[manifest])) if manifest in supplied else None
         for key in by_manifest.get(manifest, ()):
-            _, ecosystem, name, version, purl = key
-            pkg = {"name": name, "version": version, "ecosystem": ecosystem, "purl": purl or None}
+            hits = scopes[key]
+            pkg = min((h["package"] for h in hits), key=lambda p: (
+                p["ecosystem"], p["name"], p["version"], p["purl"] or ""))
             packages.append({"manifest": manifest, "package": pkg,
                              "dependency_paths": graph.paths(pkg) if graph else evidence("not_supplied"),
-                             "parent_upgrade": "not_verified", "changes": _changes(scopes[key], group_ids)})
+                             "parent_upgrade": "not_verified", "changes": _changes(hits, group_ids, osv_fix_evidence)})
     return {"remediation_version": 1, "target": report["target"], "revision": report["revision"],
-            "policy": report["policy"], "incomplete": bool(array(report["errors"])), "packages": packages}
+            "policy": report["policy"], "incomplete": not coverage_complete(report), "packages": packages}
 
 
 def markdown(doc):

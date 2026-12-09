@@ -120,7 +120,7 @@ The region is line 1. A `logicalLocations` entry names the package and its purl,
 
 ## Dependency remediation worklist
 
-Render a saved report offline, without running a scanner or resolving a package:
+Render a saved report offline, without running a scanner or resolving a package. Stage the `remediation` extra before going offline (`python -m pip install '.[remediation]'` from this checkout). The scanner image includes it.
 
 ```sh
 crab-risk-scan remediation report.json --output work.json
@@ -128,18 +128,18 @@ crab-risk-scan remediation report.json --format markdown \
   --inventory services/api/package-lock.json api.cdx.json --output work.md
 ```
 
-`--format json` (default) writes the [remediation v1 document](../crab_risk_scan/schemas/remediation-v1.schema.json); `markdown` writes a readable worklist. Without `--output` the worklist goes to stdout. Exit `0` means the export succeeded, **not** that the policy passed; exit `2` means an input or output failed. Neither format replaces the schema-3 scan contract. JSON copies its policy result, flags an incomplete scan and links each observation to its original fingerprint, correlation group and input numbers.
+`--format json` (default) writes the [remediation v1 document](../crab_risk_scan/schemas/remediation-v1.schema.json); `markdown` writes a readable worklist. Both validate the input against the bundled report schema before exporting. Use stdout or choose `--output` distinct from the report and every input inventory. Exit `0` means the export succeeded, **not** that the policy passed; exit `2` means an input or output failed. The worklist preserves the stored policy separately from coverage: a skipped applicable engine can make coverage incomplete even when the policy passed and no scan error was recorded.
 
-Start with a manifest and an installed package. The worklist separates ecosystems, package names, installed versions and recorded PURLs. Within one scope it correlates advisory IDs and their aliases, then groups identities with the same reported fixed release and review reasons. Each observation keeps its own severity, producer severity and suppression. License policy findings, container images and findings without a package or manifest are outside this worklist.
+Start with a manifest and an installed package. Equivalent versioned package URLs share one work item, even if producers spell the package or ecosystem differently. Qualifiers, subpaths and installed versions can distinguish packages. Within each scope CRAB correlates advisory IDs and aliases, then groups identities with the same reported fix and review reasons. Each observation keeps its reported package, fingerprint, correlation group, input numbers, severity and suppression. License policy findings, container images and findings without a package or manifest are outside this worklist.
 
 | Worklist result | What to do |
 |---|---|
-| Known fixed package version | The listed advisories agree on the exact package release. For OSV this uses the saved fix, checked to be newer than the installed SemVer. Review and test that change; it is not proof of compatibility or of a fix for other advisories in the package. |
+| Known fixed package version | The listed advisories agree on an exact package release. New OSV scans mark `tool.version` with `+osvfix.1` when using the range-aware adapter and duplicate-fix checks. The exporter requires this provenance and a newer SemVer. Older reports remain readable, but a larger version alone cannot establish that the fix applies to the installed release line. Re-import the original OSV evidence to reassess it. |
 | Manual review | Inspect the findings and source inputs. A fix may be missing, producers or advisories may report different releases, or the stored value may not establish an upgrade. CRAB does not assume the highest version fixes every advisory or split conflicting aliases into separate recommendations. |
 | Trivy release line unknown | Schema 3 retains only the first entry in Trivy's comma-separated `FixedVersion`. Even a single stored value cannot establish which branch applies and can be a downgrade ([#149](https://github.com/jarhu/crab-risk-scan/issues/149)). Check the original producer report; the worklist never promotes this value to an upgrade. |
 | Parent upgrade not verified | A path shows how the **installed** dependency is reached. It says nothing about which future parent release, if any, resolves the advisory. Neither a fixed leaf version nor an installed parent edge verifies a parent upgrade. |
 
-`--inventory MANIFEST BOM.json` is repeatable, once per exact report manifest. Supply a local CycloneDX inventory for **that manifest and revision**; CRAB cannot authenticate the pairing. Paths start at `metadata.component.bom-ref` and follow `dependencies[].dependsOn` through declared components. Each step names the BOM reference, component and version when recorded. A unique matching versioned package identity is required; qualifiers and subpaths are not discarded. An ambiguous join, missing root, unmatched component or disconnected graph yields no path. The direct/indirect flag in a saved scan is **not** a path.
+`--inventory MANIFEST BOM.json` is repeatable, once per exact manifest in the report. An unknown manifest is an error. Supply a local CycloneDX inventory for **that manifest and revision**; CRAB cannot authenticate the pairing. Component declarations may be nested below top-level components or the metadata component. Only explicit `dependencies[].dependsOn` edges establish a path from `metadata.component.bom-ref`; containment does not. An ambiguous join, missing root, unmatched component or disconnected graph yields no path. The direct/indirect flag in a saved scan is **not** a path.
 
 Cycles are skipped. The exporter keeps up to eight simple paths of at most 32 components per package. A graph may contain at most 8,192 components and 32,768 edges and occupy at most 16 MiB. Traversal stops after 65,536 edge visits or 8,192 emitted path nodes per inventory; `truncated` means more paths may exist. Duplicate component or graph-node references and oversized inputs fail the export rather than merging graphs. Preserve the supplied BOM alongside the source report for inspection.
 

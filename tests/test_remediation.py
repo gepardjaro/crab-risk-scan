@@ -183,3 +183,49 @@ class RemediationTests(unittest.TestCase):
         self.assertEqual(result.returncode, 2)
         self.assertNotIn("SYNTHETIC_CANARY", result.stderr)
         self.assertEqual(output.read_bytes(), b"previous export")
+
+    def test_invalid_saved_policy_is_never_exported(self):
+        report = self.scan()
+        policy = report["policy"]
+        missing = dict(policy)
+        del missing["passed"]
+        destination = self.folder / "work"
+        destination.write_bytes(b"previous export")
+        for invalid in (dict(policy, unexpected="SYNTHETIC_CANARY"), missing,
+                        dict(policy, violations=[{"gate": "severity", "count": "SYNTHETIC_CANARY"}])):
+            save(self.folder, self.saved.name, dict(report, policy=invalid))
+            for fmt in ("json", "markdown"):
+                with self.subTest(invalid=invalid, fmt=fmt):
+                    run = cli("remediation", self.saved, "--format", fmt, "--output", destination)
+                    self.assertEqual(run.returncode, 2)
+                    self.assertEqual(run.stdout, "")
+                    self.assertNotIn("SYNTHETIC_CANARY", run.stderr)
+                    self.assertEqual(destination.read_bytes(), b"previous export")
+
+    def test_skipped_dependency_engine_is_not_complete_coverage(self):
+        report = self.scan()
+        report["imports"].append({"input": 1, "producer": "osv", "origin": "engine", "targets": None,
+                                  "status": "skipped", "reason": "not_installed", "rule_pack": None,
+                                  "producer_version": None})
+        save(self.folder, self.saved.name, report)
+        doc = self.work()
+        self.assertTrue(doc["incomplete"])
+        self.assertTrue(doc["policy"]["passed"])
+        self.assertIn("Stored policy: **passed**. Scan incomplete: yes.", self.render("--format", "markdown"))
+
+    def test_outputs_cannot_replace_the_report_or_inventory(self):
+        self.scan("--osv", save(self.folder, "osv.json", osv_doc(MANIFEST, [advisory("A")])))
+        bom = save(self.folder, "bom.json", graph(["a"]))
+        alias = self.folder / "report-alias.json"
+        alias.hardlink_to(self.saved)
+        flags = ("--inventory", MANIFEST, bom)
+        for destination in (self.saved, bom, alias):
+            with self.subTest(destination=destination):
+                original = destination.read_bytes()
+                run = cli("remediation", self.saved, *flags, "--output", destination)
+                self.assertEqual(run.returncode, 2)
+                self.assertEqual(destination.read_bytes(), original)
+        separate = self.folder / "work.json"
+        separate.write_text("old export", encoding="utf-8")
+        self.render(*flags, "--output", separate)
+        self.assertEqual(json.loads(separate.read_bytes())["packages"][0]["manifest"], MANIFEST)

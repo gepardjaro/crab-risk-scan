@@ -1,5 +1,6 @@
 """Read paths only from a manifest-scoped, caller-supplied CycloneDX component graph."""
 from collections import defaultdict
+from urllib.parse import unquote_to_bytes
 
 from ..evidence import array, mapping, package_url, purl_key, text
 
@@ -20,7 +21,35 @@ def _key(purl, version):
     normalized = purl_key(base, version)
     if not normalized or (version and not normalized.endswith("@" + version)):
         return None
-    return normalized, qualifiers, suffix
+    pairs = []
+    seen = set()
+    if qualifiers:
+        for field in qualifiers.split("&"):
+            name, sep, value = field.partition("=")
+            name = name.lower()
+            if not name or not sep or not value or name in seen:
+                return None
+            seen.add(name)
+            pairs.append((name, unquote_to_bytes(value)))
+    return normalized, tuple(sorted(pairs)), tuple(map(unquote_to_bytes, suffix.split("/")))
+
+
+def _recorded_key(package):
+    key = _key(package["purl"], package["version"])
+    if key:
+        expected = package_url(package["ecosystem"], package["name"], package["version"])
+        if expected is None or key[0] == purl_key(expected):
+            return key
+    return None
+
+
+def package_scope(package):
+    key = _recorded_key(package)
+    if key:
+        return ("purl", package["version"], key)
+    # Never invent a PURL for an opaque observation or let conflicting fields join a valid PURL.
+    return ("opaque", package["ecosystem"], package["name"], package["version"],
+            package["purl"] is not None, package["purl"] or "")
 
 
 def evidence(status, paths=()):
@@ -31,11 +60,12 @@ class DependencyGraph:
     def __init__(self, doc):
         if doc["bomFormat"] != "CycloneDX" or not isinstance(doc["specVersion"], str):
             raise ValueError("expected CycloneDX")
-        root = mapping(doc.get("metadata", {})).get("component", {})
+        root = mapping(mapping(doc.get("metadata", {})).get("component", {}))
         self.root = text(root["bom-ref"]) if "bom-ref" in root else None
         self.components = {}
         self.matches = defaultdict(list)
         pending = list(array(doc.get("components", [])))
+        pending.extend(array(root.get("components", [])))
         count = 0
         while pending:
             item = mapping(pending.pop())
@@ -88,10 +118,7 @@ class DependencyGraph:
     def paths(self, package):
         if self.root is None:
             return evidence("no_root")
-        key = _key(package["purl"], package["version"])
-        expected = package_url(package["ecosystem"], package["name"], package["version"])
-        if expected and (not key or key[0] != purl_key(expected)):
-            return evidence("unmatched_component")
+        key = _recorded_key(package)
         refs = self.matches.get(key, ())
         if len(refs) > 1:
             return evidence("ambiguous_component")

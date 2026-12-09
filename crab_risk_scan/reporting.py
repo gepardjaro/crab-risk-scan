@@ -13,6 +13,9 @@ from .policy import evaluate
 from .triage import link_inventory
 
 INVENTORY_LIMIT = 32 * 1024 * 1024
+# Report-local build metadata, not a deployment or OSV-Scanner version. It identifies
+# range-aware OSV fixes checked for agreement across *all* copies of each fingerprint.
+OSV_FIX_EVIDENCE_SUFFIX = "+osvfix.1"
 # CWE for each built-in rule.
 BUILTIN_CWE = {"CRAB-PY-001": ["CWE-295"], "CRAB-CTR-001": ["CWE-250"], "CRAB-HTML-001": ["CWE-319"],
                "CRAB-SQL-001": ["CWE-732"], "CRAB-IMG-001": ["CWE-250"],
@@ -154,6 +157,7 @@ def collect(local, *, root, inputs=(), run_manifest=None, revision=None, branch=
         except INVALID as exc:
             errors.append({"reason": error_reason("invalid_run_manifest", exc)})
     imports = []
+    report_version = __version__
     for index, (name, path, meta) in enumerate(inputs, 1):
         meta = dict(meta or {})
         version, rule_pack = (identifier(meta.get(k)) for k in ("version", "rule_pack"))
@@ -200,6 +204,8 @@ def collect(local, *, root, inputs=(), run_manifest=None, revision=None, branch=
                 hit.setdefault("producer_version", version)
                 hit.update(rule_pack=rule_pack, inputs=[index])
             findings.extend(assign_fingerprints(batch.findings, root, sources))
+            if name == "osv":
+                report_version = __version__ + OSV_FIX_EVIDENCE_SUFFIX
             if name == "checkov":
                 _checkov_coverage(entry, meta, batch)
         except INVALID as exc:
@@ -215,6 +221,9 @@ def collect(local, *, root, inputs=(), run_manifest=None, revision=None, branch=
         kept = unique.setdefault(hit["fingerprint"], hit)
         if kept is not hit and "inputs" in hit:
             kept.setdefault("inputs", []).extend(hit["inputs"])
+            # Absence counts as disagreement too; once dropped, a later fix cannot restore it.
+            if kept["producer"] == "osv" and kept.get("fixed_version") != hit.get("fixed_version"):
+                kept.pop("fixed_version", None)
             if "image_layer" in kept or "image_layer" in hit:
                 kept["image_layer"] = merge_evidence(kept.get("image_layer"), hit.get("image_layer"))
             if "data_flow" not in kept and "data_flow" in hit:
@@ -226,7 +235,7 @@ def collect(local, *, root, inputs=(), run_manifest=None, revision=None, branch=
         if "inputs" in hit:
             hit["inputs"] = sorted(set(hit["inputs"]))
     target = root.resolve().name[:256] or "target"
-    report = {"schema_version": 3, "tool": {"name": "crab-risk-scan", "version": __version__},
+    report = {"schema_version": 3, "tool": {"name": "crab-risk-scan", "version": report_version},
               "target": target, "revision": revision, "branch": branch, "repository": repository,
               "files_scanned": local["files_scanned"], "imports": imports, "findings": observations,
               "groups": [], "errors": errors}

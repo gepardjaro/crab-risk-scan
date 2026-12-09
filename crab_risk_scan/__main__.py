@@ -76,11 +76,20 @@ def run_report(args):
 
 def run_remediation(args):
     from .reports import remediation
+    try:
+        from .validation import report_validator
+    except ModuleNotFoundError as exc:
+        if exc.name != "jsonschema":
+            raise
+        return fail("remediation", "install the remediation extra: crab-risk-scan[remediation]")
 
     try:
         if network_path(str(args.report)) or any(network_path(path) for _, path in args.inventory):
             return fail("remediation", "expected local report and inventory files")
-        work = remediation.worklist(load_report(args.report), args.inventory)
+        report = load_report(args.report)
+        if not report_validator().is_valid(report):
+            return fail("remediation", "invalid schema-3 report")
+        work = remediation.worklist(report, args.inventory)
         content = remediation.markdown(work) if args.format == "markdown" else json.dumps(work, indent=2) + "\n"
         data = content.encode("utf-8")
     except INVALID:
@@ -89,7 +98,7 @@ def run_remediation(args):
         if args.output is None:
             sys.stdout.buffer.write(data)
         else:
-            atomic_write(args.output, data)
+            atomic_write(args.output, data, preserve=(args.report, *(path for _, path in args.inventory)))
     except (OSError, ValueError) as exc:
         return fail("remediation", f"cannot write output: {exc}")
     return 0

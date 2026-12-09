@@ -10,7 +10,6 @@ import os
 import re
 import zlib
 from datetime import date, datetime, time, timedelta
-from functools import lru_cache
 from pathlib import Path
 from urllib.parse import unquote_to_bytes, urlsplit
 
@@ -18,6 +17,7 @@ from sqlalchemy import and_, delete, func, not_, or_, select, update
 
 from ..evidence import CREDENTIAL_RULES, exception_eligible
 from ..ownership import summarize as summarize_ownership
+from ..validation import report_validator
 from .cron import CronExpression
 from .db import Finding, Job, LoginFailure, Project, ProjectException, Scan, Schedule, Worker, utcnow
 from .safety import blocked_address, contained, host_allowed, resolve_contained, unc_or_device, within
@@ -44,7 +44,6 @@ SCANNED_AT = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z
 UPLOAD_ID = re.compile(r"[A-Za-z0-9._-]{1,64}")
 BAD_ESCAPE = re.compile(r"%(?![0-9A-Fa-f]{2})")
 OWNERSHIP_STATES = ("matched", "shared", "unmatched", "no_path")
-SCHEMA_PATH = Path(__file__).resolve().parent.parent / "schemas" / "report-v3.schema.json"
 
 
 class ApiError(Exception):
@@ -83,14 +82,6 @@ def chunks(values):
 
 # Upload validation ----------------------------------------------------------------------------
 
-@lru_cache(maxsize=1)
-def _validator():
-    from jsonschema import Draft202012Validator
-    schema = json.loads(SCHEMA_PATH.read_text(encoding="utf-8"))
-    Draft202012Validator.check_schema(schema)
-    return Draft202012Validator(schema)
-
-
 def check_document_size(name, document, limit):
     if document_size(document) > limit:
         raise ApiError(413, f"{name} exceeds the {limit // (1024 * 1024)} MiB limit")
@@ -101,7 +92,7 @@ def validate_report(report):
     keyword, never instance values, because reports may contain sensitive data."""
     if not isinstance(report, dict):
         raise ApiError(422, "report must be a JSON object")
-    error = next(_validator().iter_errors(report), None)
+    error = next(report_validator().iter_errors(report), None)
     if error is not None:
         location = "/" + "/".join(str(part) for part in error.absolute_path)
         raise ApiError(422, f"report does not match schema 3 at {location} ({error.validator})")
