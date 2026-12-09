@@ -284,7 +284,10 @@ class Worker:
             raise JobError("source path must not be a UNC or device path")
         if not os.path.isabs(path):
             raise JobError("source path must be absolute")
-        resolved = resolve_contained(path, self.scan_roots)
+        try:
+            resolved = resolve_contained(path, self.scan_roots)
+        except (OSError, ValueError):
+            raise JobError("source path is not accessible on this worker") from None
         if resolved is None:
             raise JobError("source path is outside this worker's scan roots")
         real = Path(resolved)
@@ -292,7 +295,13 @@ class Worker:
         # again here would let a retargeted project directory authorize its sibling.
         if project_root is not None and not within(real, project_root):
             raise JobError("source path is outside the project's scan_path")
-        if not real.is_dir():
+        try:
+            directory = real.is_dir()
+        except (OSError, ValueError):
+            # A name too long or a directory the worker cannot search is the job's problem, not a
+            # worker error: it must not count towards the worker's exit after repeated errors.
+            raise JobError("source path is not accessible on this worker") from None
+        if not directory:
             raise JobError("source path is not a directory on this worker")
         return real
 
@@ -525,6 +534,10 @@ class Worker:
                     if exc.status != 413:
                         raise
                     error = JobError("report exceeds the server upload limit", log)
+                except OSError:
+                    raise
+                except Exception as exc:  # noqa: BLE001 - e.g. a report too deeply nested to send
+                    error = JobError(f"could not send the report: {type(exc).__name__}", log)
                 else:
                     scan_id = response.get("scan_id") if isinstance(response, dict) else None
                     self.say(f"job {job_id} completed as scan {scan_id if type(scan_id) is int else 'unknown'}")
@@ -534,6 +547,8 @@ class Worker:
             self.say(f"job {job_id} failed: {str(error)[:200]}")
         except (ServerError, OSError) as exc:
             self.say(f"could not report the result of job {job_id}: {exc}")
+        except Exception as exc:  # noqa: BLE001 - the lease returns the job to the queue
+            self.say(f"could not report the result of job {job_id}: {type(exc).__name__}")
         return outcome
 
 

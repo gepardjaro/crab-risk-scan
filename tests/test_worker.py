@@ -695,6 +695,40 @@ class ServerResponseTests(unittest.TestCase):
                 self.assertEqual(outcome, "succeeded")
                 self.assertIn("completed as scan unknown", output)
 
+    def test_report_that_cannot_be_sent_fails_the_job(self):
+        deep = {"a": []}
+        inner = deep["a"]
+        for _ in range(100000):
+            inner.append([])
+            inner = inner[0]
+        client = Client(self.server.url, "crab_x", timeout=10)
+        stream = io.StringIO()
+        worker = Worker(client, "unit", stream=stream)
+        sent = []
+        original = client.request
+
+        def request(method, path, body=None):
+            sent.append(path)
+            if path.endswith("/fail"):
+                return 200, {"id": 7, "status": "failed"}
+            return original(method, path, body)
+
+        claim = {"job": {"id": 7}, "lease_seconds": 300}
+        with mock.patch.object(client, "request", side_effect=request), \
+                mock.patch.object(worker, "execute", return_value=(deep, None, "log")):
+            self.assertEqual(worker.process(claim), "failed")
+        self.assertEqual(sent, ["/jobs/7/complete", "/jobs/7/fail"])
+        self.assertIn("could not send the report: RecursionError", stream.getvalue())
+
+    def test_inaccessible_source_path_is_a_job_error(self):
+        root = Path(os.path.realpath(self.temp.name))
+        worker = Worker(RecordingClient({}), "unit", scan_roots=[root], stream=io.StringIO())
+        with self.assertRaisesRegex(JobError, "not accessible"):
+            worker.resolve_path(str(root / ("a" * 300)))
+        with mock.patch.object(worker_module, "resolve_contained", side_effect=PermissionError(13, "x", CANARY)), \
+                self.assertRaisesRegex(JobError, "^source path is not accessible on this worker$"):
+            worker.resolve_path(str(root / "demo"))
+
     def test_send_retries_invalid_responses_but_not_client_errors(self):
         client = RecordingClient({"complete": [worker_module.InvalidResponse(200), (200, {"scan_id": 3})]})
         worker = Worker(client, "unit", stream=io.StringIO())
@@ -755,8 +789,11 @@ class ServerResponseTests(unittest.TestCase):
         claim = mock.Mock(return_value={"job": {"id": 7}})
         process = mock.Mock(side_effect=["error", "error", "succeeded", "failed", "error", "error", "error",
                                          "succeeded"])
+        # Replace the module that run() sees, not threading.Event itself, which threads use internally.
+        fake = SimpleNamespace(Event=Recording, current_thread=threading.current_thread,
+                               main_thread=threading.main_thread)
         with mock.patch.object(Worker, "claim", claim), mock.patch.object(Worker, "process", process), \
-                mock.patch.object(worker_module.threading, "Event", Recording):
+                mock.patch.object(worker_module, "threading", fake):
             code, stderr = isolated_run(self, run_args(self.server.url, once=False, poll_interval=1))
         self.assertEqual(code, 1)
         self.assertEqual(process.call_count, 7)
