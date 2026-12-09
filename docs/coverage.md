@@ -82,7 +82,7 @@ Read `complete` as the producer’s run status, not proof that every dependency 
 
 Inventory components keep their name, version, package URL, licenses (`licenses[].license.id` or `name`, and `licenses[].expression`) and a `direct` flag. `direct` is true for components listed in the `dependsOn` entry of `metadata.component.bom-ref`, false for other components in the graph, and null when the document has no `dependencies` graph. Package URLs join findings to components through a canonical key: lowercase type, lowercase names for case-insensitive types, PyPI name normalization, and no qualifiers or subpath. Reports keep the original package URL.
 
-`direct: false` is not proof of a transitive path: a graph without an edge from the root can leave every component marked non-direct ([#129](https://github.com/jarhu/crab-risk-scan/issues/129)). Manifest-to-package paths and Python advisory reachability are separate work ([#42](https://github.com/jarhu/crab-risk-scan/issues/42), [#43](https://github.com/jarhu/crab-risk-scan/issues/43)).
+`direct: false` is not proof of a transitive path: a graph without an edge from the root can leave every component marked non-direct ([#129](https://github.com/jarhu/crab-risk-scan/issues/129)). Manifest-to-package paths come from a caller-supplied CycloneDX dependency graph per manifest, with `scan --dependency-graph` or `remediation --inventory` ([dependency paths in scan reports](reporting.md#dependency-paths-in-scan-reports), [#42](https://github.com/jarhu/crab-risk-scan/issues/42)). Python advisory reachability is separate work ([#43](https://github.com/jarhu/crab-risk-scan/issues/43)).
 
 ## Generic SARIF import
 
