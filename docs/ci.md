@@ -2,6 +2,8 @@
 
 `crab-risk-scan ci` runs the same scan as `scan`, writes a fixed artifact folder and reports the result through the CI platform. It exits with the policy result. The runner works offline. Connected mode adds an upload to a CRAB server.
 
+For a tested walkthrough from a first local scan to a finding in a pull request, follow the [code-owner guide](guides/code-owners.md).
+
 ```sh
 crab-risk-scan ci . --policy .crab/policy.json --exceptions .crab/exceptions.json --sbom
 ```
