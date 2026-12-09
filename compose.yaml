@@ -61,7 +61,8 @@ services:
     restart: unless-stopped
     # The worker is PID 1 otherwise: processes orphaned by a killed scan would stay zombies.
     init: true
-    command: ["worker", "--server", "http://api:8080", "--scan-root", "/scan"]
+    # The token crosses only the internal workers network in plain http, hence --allow-insecure-server.
+    command: ["worker", "--server", "http://api:8080", "--allow-insecure-server", "--scan-root", "/scan"]
     environment:
       CRAB_WORKER_TOKEN: ${CRAB_WORKER_TOKEN:-}
       # Key for credential finding identities. Empty: secrets findings cannot be excepted or matched across scans.

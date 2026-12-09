@@ -477,9 +477,21 @@ def default_name():
     return (NAME.sub("-", socket.gethostname()).strip("-.") or "worker")[:64]
 
 
+def plaintext_server(url):
+    """True when the worker would send its token to `url` in clear text: plain http to a host that
+    is not localhost, 127.0.0.1 or ::1. Worker tokens are instance-wide, so unlike `ci` the worker
+    treats other *.localhost names as remote: the system resolver may send them to DNS."""
+    return netpolicy.plaintext_remote(url, localhost_names=False)
+
+
 def add_arguments(parser):
     parser.add_argument("--server", required=True, metavar="URL", help="CRAB server base URL")
-    parser.add_argument("--token", help="worker-scope API token (default: CRAB_WORKER_TOKEN)")
+    parser.add_argument("--token", metavar="TOKEN",
+                        help="worker-scope API token (default: the CRAB_WORKER_TOKEN environment variable, "
+                             "which keeps the token out of process listings)")
+    parser.add_argument("--allow-insecure-server", action="store_true",
+                        help="send the worker token over plain http to a non-loopback server; only for a "
+                             "trusted private network such as the Compose worker network")
     parser.add_argument("--name", help="worker name shown in the queue (default: host name)")
     parser.add_argument("--once", action="store_true", help="process at most one job, then exit")
     parser.add_argument("--poll-interval", type=float, default=10.0, metavar="SECONDS",
@@ -519,6 +531,15 @@ def run(args):
     if not http_url(args.server):
         print("worker: --server must be an http or https URL", file=sys.stderr)
         return 2
+    server_url = urlsplit(args.server)
+    if server_url.username is not None or server_url.password is not None:
+        print("worker: --server expects an http(s) URL without credentials", file=sys.stderr)
+        return 2
+    plaintext = plaintext_server(args.server)
+    if plaintext and not args.allow_insecure_server:
+        print("worker: --server must use https unless it is a loopback address: the token would be sent "
+              "unencrypted (pass --allow-insecure-server for a trusted private network)", file=sys.stderr)
+        return 2
     name = args.name or default_name()
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}", name):
         print("worker: --name must be 1-64 letters, digits, '.', '_' or '-'", file=sys.stderr)
@@ -537,6 +558,9 @@ def run(args):
     except ValueError as exc:
         print(f"worker: {exc}", file=sys.stderr)
         return 2
+    if plaintext:
+        print("worker: warning: --allow-insecure-server is set; the worker token travels unencrypted over plain "
+              "http", file=sys.stderr)
     worker = Worker(Client(args.server, token, policy=policy), name, allow_git=args.allow_git, scan_roots=roots,
                     git_hosts=git_hosts, timeout=max(1, args.timeout), policy=policy,
                     policy_files=[path.absolute() for path in args.network_policy], engine_manifest=manifest)

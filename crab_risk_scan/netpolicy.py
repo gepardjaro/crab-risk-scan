@@ -51,6 +51,26 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
+def loopback_host(host, *, localhost_names=True):
+    """True for a host that names the local machine: localhost, 127.0.0.1, ::1 and, with
+    `localhost_names`, any *.localhost name.
+
+    The default is the `ci --server` rule, kept for compatibility. Bare `localhost` normally
+    resolves from the hosts file, but many resolvers send other *.localhost names to DNS, so
+    `worker` passes localhost_names=False for its instance-wide token. Neither rule applies under
+    a network policy, which accepts plain http only for numeric loopback addresses."""
+    return host in ("localhost", "127.0.0.1", "::1") or (localhost_names and host.endswith(".localhost"))
+
+
+def plaintext_remote(url, *, localhost_names=True):
+    """True when `url` is plain http to a host that is not loopback: a bearer token sent there
+    would cross a network unencrypted. Independent of any network policy."""
+    if not url:
+        return False
+    parts = urllib.parse.urlsplit(url)
+    return parts.scheme == "http" and not loopback_host(parts.hostname or "", localhost_names=localhost_names)
+
+
 def origin(url, *, entry=False):
     """Return (`scheme://host:port`, URL rebuilt on that host) or raise ValueError.
 

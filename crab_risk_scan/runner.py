@@ -469,10 +469,6 @@ def compact_markdown(report, exit_code):
     return "\n".join(lines)
 
 
-def _loopback(host):
-    return host in ("localhost", "127.0.0.1", "::1") or host.endswith(".localhost")
-
-
 def upload(server, project, token, report, sbom=None, *, platform=None, timeout=UPLOAD_TIMEOUT,
            policy=netpolicy.NO_POLICY, scanned_at=None, upload_id=None, scan_root=None):
     """POST the report (and SBOM) to a CRAB server. Returns a JSON-safe result; never raises.
@@ -728,10 +724,7 @@ def finish(result, *, directory, output_dir, platform, extra_formats=(), extra_o
 
 
 def base_is_insecure(base):
-    if not base:
-        return False
-    parts = urllib.parse.urlsplit(base)
-    return parts.scheme == "http" and not _loopback(parts.hostname or "")
+    return netpolicy.plaintext_remote(base)
 
 
 def _output_name(path, output_dir):

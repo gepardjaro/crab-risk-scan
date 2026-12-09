@@ -38,6 +38,85 @@ def framework_report():
     return report
 
 
+EXECUTIVE_KEYS = {"variant", "meta", "metaRows", "policy", "posture", "metrics", "frameworkHeaders", "frameworks",
+                  "recommendations", "findings", "top", "executiveTop", "labels"}
+TECHNICAL_KEYS = {"variant", "meta", "metaRows", "policy", "posture", "frameworkHeaders", "frameworks",
+                  "recommendations", "counts", "coverage", "coverage_complete", "comparison",
+                  "exceptions", "errors", "inventory", "findings", "top", "priorityLimit", "labels"}
+TECHNICAL_FINDING_KEYS = {"severity", "severityRank", "riskRank", "category", "categoryLabel", "kind", "kindLabel",
+                          "rule", "title", "location", "message", "details", "signals", "status", "suppressed",
+                          "fingerprint", "help", "search"}
+
+
+def crab_data(page):
+    return json.loads(re.search(r'id="crab-data">(.*?)</script>', page, re.S).group(1))
+
+
+def js_span(script, start):
+    """The start and end offsets of the brace block that opens at or after ``start``."""
+    begin = script.index("{", start)
+    depth = 0
+    for index in range(begin, len(script)):
+        depth += {"{": 1, "}": -1}.get(script[index], 0)
+        if depth == 0:
+            return begin, index + 1
+    raise AssertionError("unbalanced script")
+
+
+ARRAY_MEMBERS = ("length", "slice", "forEach", "map", "filter")
+
+
+def script_reads(variant):
+    """Map each top-level ``data`` key the page script reads for ``variant`` to the nested keys it reads.
+
+    The trace starts from every top-level statement of the script, that is the script without its named
+    function bodies and without the variant branch not taken, and follows calls into named functions.
+    """
+    script = reports.html.SCRIPT
+    functions, spans = {}, []
+    for match in re.finditer(r"function (\w+)\(", script):
+        begin, end = js_span(script, match.end())
+        functions[match.group(1)] = script[begin:end]
+        spans.append((match.start(), end))
+    pieces, cursor = [], 0
+    for begin, end in sorted(spans):
+        if begin >= cursor:
+            pieces.append(script[cursor:begin])
+            cursor = end
+    pieces.append(script[cursor:])
+    top = "".join(pieces)
+    branch_begin, branch_end = js_span(top, top.index('if (data.variant === "executive")'))
+    other = re.match(r"\s*else\s*(?=\{)", top[branch_end:])
+    assert other, "the variant branch has no else block"
+    else_begin, else_end = js_span(top, branch_end + other.end())
+    if variant == "executive":
+        top = top[:else_begin] + top[else_end:]
+    else:
+        top = top[:branch_begin] + top[branch_end:]
+    pending, bodies, seen = [top], [top], set()
+    while pending:
+        for name in re.findall(r"\b(\w+)\(", pending.pop()):
+            if name in functions and name not in seen:
+                seen.add(name)
+                bodies.append(functions[name])
+                pending.append(functions[name])
+    reads = {}
+    for body in bodies:
+        for key, nested in re.findall(r"\bdata\.(\w+)(?:\.(\w+))?", body):
+            reads.setdefault(key, set())
+            if nested and nested not in ARRAY_MEMBERS:
+                reads[key].add(nested)
+        aliases = dict(re.findall(r"var (\w+) = data\.(\w+)(?:;|\[)", body))
+        for key, alias in re.findall(r"data\.(\w+)\.forEach\(function \((\w+)\)", body):
+            aliases[alias] = key
+        for alias, key in aliases.items():
+            for nested in re.findall(rf"\b{alias}\.(\w+)", body):
+                if nested not in ARRAY_MEMBERS:
+                    reads.setdefault(key, set()).add(nested)
+    reads["labels"] |= set(re.findall(r"\bL\.(\w+)", "".join(bodies)))
+    return reads
+
+
 class RenderAllFormatsTests(unittest.TestCase):
     def test_every_format_renders_the_fixture_deterministically(self):
         report = load()
@@ -310,9 +389,125 @@ class HtmlTests(unittest.TestCase):
 
     def test_executive_variant(self):
         page = reports.render(load(), "html", template="executive").decode("utf-8")
-        data = json.loads(re.search(r'id="crab-data">(.*?)</script>', page, re.S).group(1))
+        data = crab_data(page)
         self.assertEqual(data["variant"], "executive")
         self.assertEqual(data["posture"]["rating"], "critical")
+        self.assertEqual(set(data), EXECUTIVE_KEYS)
+        self.assertTrue(data["findings"])
+        for finding in data["findings"]:
+            self.assertEqual(set(finding), {"severity", "title", "categoryLabel", "signals"})
+        self.assertEqual(set(data["policy"]),
+                         {"status", "headline", "minimum_severity", "actionable", "suppressed", "violations"})
+        self.assertEqual(set(data["meta"]), {"target", "tool", "tool_version"})
+
+    def test_executive_payload_covers_what_the_script_reads(self):
+        reads = script_reads("executive")
+        data = crab_data(reports.render(load(), "html", template="executive").decode("utf-8"))
+        self.assertTrue({"findings", "top", "policy", "metrics", "labels"} <= set(reads))
+        self.assertEqual(set(reads), set(data))
+        for key, nested in reads.items():
+            with self.subTest(key=key):
+                if key == "findings":
+                    for finding in data["findings"]:
+                        self.assertEqual(set(finding), nested)
+                elif isinstance(data[key], dict):
+                    self.assertEqual(set(data[key]), nested)
+                elif isinstance(data[key], list) and nested:
+                    for item in data[key]:
+                        self.assertEqual(set(item), nested)
+
+    def test_technical_payload_covers_what_the_script_reads(self):
+        reads = script_reads("technical")
+        data = crab_data(reports.render(load(), "html").decode("utf-8"))
+        self.assertEqual(data["variant"], "technical")
+        self.assertEqual(set(data), TECHNICAL_KEYS)
+        self.assertEqual(data["priorityLimit"], reports.html.PRIORITY_LIMIT)
+        self.assertIsNotNone(data["inventory"])
+        self.assertTrue({"findings", "top", "priorityLimit", "counts", "coverage", "comparison", "exceptions",
+                         "errors", "inventory", "labels"} <= set(reads))
+        self.assertEqual(set(reads), set(data))
+        for key, nested in reads.items():
+            with self.subTest(key=key):
+                value = data[key]
+                items = value if isinstance(value, list) else [value]
+                for item in items:
+                    if isinstance(item, dict):
+                        self.assertLessEqual(nested, set(item))
+
+    def test_technical_finding_views_exceptions_and_order(self):
+        # script_reads() does not follow callback or helper parameters, so pin these fields directly.
+        report = load()
+        data = crab_data(reports.render(report, "html").decode("utf-8"))
+        self.assertEqual(len(data["findings"]), len(report["findings"]))
+        for view in data["findings"]:
+            self.assertEqual(set(view), TECHNICAL_FINDING_KEYS)
+        index = {finding["fingerprint"]: position for position, finding in enumerate(report["findings"])}
+        expected = [index[finding["fingerprint"]] for finding in summary.top_risks(report)]
+        self.assertNotEqual(expected, sorted(expected))
+        self.assertEqual(data["top"], expected)
+        self.assertEqual([data["findings"][i]["riskRank"] for i in data["top"]], list(range(len(expected))))
+        self.assertTrue(data["exceptions"])
+        for row in data["exceptions"]:
+            label = summary.EXCEPTION_LABELS.get(row["status"], row["status"])
+            self.assertEqual(row["statusLabel"], label + ("" if row["suppressed"] else " (not applied)"))
+
+    def test_executive_html_embeds_no_finding_locations(self):
+        report = load()
+        for index, finding in enumerate(report["findings"]):
+            finding["path"] = f"synthetic-secret-path-{index}.env"
+            finding["fingerprint"] = f"synthfp{index:02d}" + "e" * 56
+            finding["message"] = f"synthetic-guidance-{index}"
+        report["errors"] = [{"reason": "synthetic-error", "producer": "crab", "path": "synthetic-error-path.txt"}]
+        report["comparison"]["fixed"][0].update(path="synthetic-fixed-path.py", fingerprint="synthfixed" + "f" * 54)
+        report["policy"]["stale_exceptions"] = ["synthstale" + "a" * 54]
+        report["policy"]["expired_exceptions"] = [{"fingerprint": "synthexpired" + "b" * 52, "expires": "2026-01-01"}]
+        self.assertTrue(any(f.get("suppressed") for f in report["findings"]))
+        executive = reports.render(report, "html", template="executive").decode("utf-8")
+        technical = reports.render(report, "html").decode("utf-8")
+        markers = ["synthetic-secret-path", "synthfp", "synthetic-guidance", "synthetic-error",
+                   "synthfixed", "synthetic-fixed-path", "synthstale", "synthexpired"]
+        for marker in markers:
+            with self.subTest(marker=marker):
+                self.assertNotIn(marker, executive)
+                self.assertIn(marker, technical)
+        for index, finding in enumerate(report["findings"]):
+            self.assertIn(f"synthetic-secret-path-{index}.env", technical)
+            self.assertIn(finding["fingerprint"], technical)
+
+    def test_executive_top_risks_are_limited_and_ordered(self):
+        report = load()
+        template = by_rule(report, "B323")
+        for index in range(reports.html.EXECUTIVE_TOP):
+            extra = copy.deepcopy(template)
+            extra.update(rule=f"SYN{index:03d}", severity="high", fingerprint=f"{index:064x}",
+                         path=f"src/synthetic_{index}.py")
+            report["findings"].append(extra)
+        data = crab_data(reports.render(report, "html", template="executive").decode("utf-8"))
+        self.assertEqual(len(data["findings"]), reports.html.EXECUTIVE_TOP)
+        self.assertEqual(data["top"], list(range(reports.html.EXECUTIVE_TOP)))
+        expected = [summary.title(f) for f in summary.top_risks(report)[:reports.html.EXECUTIVE_TOP]]
+        self.assertEqual([f["title"] for f in data["findings"]], expected)
+        self.assertIn("gosec/G204", expected)
+        markdown = reports.render(report, "markdown", template="executive").decode("utf-8")
+        section = markdown[markdown.index("## Top risks"):]
+        positions = [section.index(title) for title in expected]
+        self.assertEqual(positions, sorted(positions))
+
+    def test_executive_size_does_not_grow_with_findings(self):
+        report = load()
+        bigger = copy.deepcopy(report)
+        template = by_rule(bigger, "SC2086")
+        for index in range(500):
+            extra = copy.deepcopy(template)
+            extra.update(rule=f"SYN{index:03d}", severity="low", suppressed=False, exception=None,
+                         fingerprint=f"{index + 1:064x}", path=f"scripts/synthetic_{index}.sh")
+            bigger["findings"].append(extra)
+        small_exec = reports.render(report, "html", template="executive", generated_at=GENERATED_AT)
+        big_exec = reports.render(bigger, "html", template="executive", generated_at=GENERATED_AT)
+        self.assertLess(abs(len(big_exec) - len(small_exec)), 200)
+        small_tech = reports.render(report, "html", generated_at=GENERATED_AT)
+        big_tech = reports.render(bigger, "html", generated_at=GENERATED_AT)
+        self.assertGreater(len(big_tech), len(small_tech) + 500 * 100)
 
 
 class CsvTests(unittest.TestCase):
