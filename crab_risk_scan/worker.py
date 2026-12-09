@@ -3,7 +3,9 @@
 Standard library only, so the stock scanner image can run workers without server dependencies.
 """
 import contextlib
+import http.client
 import ipaddress
+import math
 import json
 import os
 import re
@@ -26,6 +28,13 @@ from .server.safety import blocked_address, host_allowed, resolve_contained, unc
 
 LOG_LIMIT = 64 * 1024
 ERROR_LIMIT = 2000
+# Largest server response body the worker reads; worker endpoints answer with a few hundred bytes.
+RESPONSE_LIMIT = 1024 * 1024
+# Longest lease the worker honours. A longer lease from the server counts as this long, which keeps the
+# heartbeat's waits far below threading.TIMEOUT_MAX.
+LEASE_LIMIT = 7 * 24 * 3600
+# Consecutive jobs failed by an error of the worker itself (not of the job) before the worker exits 1.
+MAX_WORKER_ERRORS = 3
 GIT_TIMEOUT = 600
 # Seconds a cancelled or timed-out scan gets to stop its engine and remove its workspaces.
 STOP_GRACE = 15
@@ -60,9 +69,17 @@ GIT_FAILURES = (
 
 class ServerError(Exception):
     def __init__(self, status, detail):
-        super().__init__(f"HTTP {status}: {detail}")
+        super().__init__(f"HTTP {status}: {detail}" if status else detail)
         self.status = status
         self.detail = detail
+
+
+class InvalidResponse(ServerError):
+    """A response the worker cannot use: a body that is not a JSON object (a proxy page, a captive
+    portal) or a malformed HTTP response (status 0). The message is fixed and never quotes the body."""
+
+    def __init__(self, status, detail="response is not a JSON object"):
+        super().__init__(status, detail)
 
 
 class JobError(Exception):
@@ -120,15 +137,43 @@ class Client:
             "Accept": "application/json", "User-Agent": f"crab-risk-scan-worker/{__version__}"})
         try:
             with self.policy.open(request, "server", timeout=self.timeout) as response:
-                payload = response.read()
-                return response.status, (json.loads(payload) if payload else None)
+                status = response.status
+                payload = response.read(RESPONSE_LIMIT + 1)
         except urllib.error.HTTPError as exc:
             detail = ""
             try:
                 detail = json.loads(exc.read(65536) or b"{}").get("detail", "")
-            except (ValueError, AttributeError):
+            except (ValueError, AttributeError, RecursionError, OSError, http.client.HTTPException):
                 pass
             raise ServerError(exc.code, str(detail).replace(self.token, "[redacted]")[:500]) from None
+        except http.client.HTTPException:
+            # A bad status line, truncated body or similar: never quote it, it may echo the request.
+            raise InvalidResponse(0, "malformed HTTP response") from None
+        if not payload:
+            # Only 204 (an empty queue) has no body; any other empty answer is not a JSON object.
+            if status == 204:
+                return status, None
+            raise InvalidResponse(status)
+        if len(payload) > RESPONSE_LIMIT:
+            raise InvalidResponse(status)
+        try:
+            parsed = json.loads(payload)
+        except (ValueError, RecursionError):
+            raise InvalidResponse(status) from None
+        if not isinstance(parsed, dict):
+            raise InvalidResponse(status)
+        return status, parsed
+
+
+def lease_value(value):
+    """A lease duration from the server as a positive finite float of at most LEASE_LIMIT, or None."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    try:
+        value = float(value)
+    except OverflowError:  # an integer too large for a float: cap it like a huge float
+        return float(LEASE_LIMIT) if value > 0 else None
+    return min(value, LEASE_LIMIT) if math.isfinite(value) and value > 0 else None
 
 
 def heartbeat_interval(lease_seconds):
@@ -137,7 +182,13 @@ def heartbeat_interval(lease_seconds):
 
 
 class Heartbeat(threading.Thread):
-    """Extends the job lease until stopped; flags cancellation or a lost lease."""
+    """Extends the job lease until stopped; flags cancellation or a lost lease.
+
+    A failed heartbeat is logged and retried. A heartbeat succeeds only when the server answers with
+    a lease duration or a cancellation flag. When no heartbeat has succeeded for a whole lease, the
+    server refuses the lease (it requeues the job, or fails it on the final attempt), so the lease
+    counts as lost without waiting for the 409 that the server would answer once it is reachable
+    again. Logging never ends the thread, even when the log stream fails."""
 
     def __init__(self, client, job_id, worker, lease_seconds, stream, attempt=None):
         super().__init__(name=f"crab-heartbeat-{job_id}", daemon=True)
@@ -147,7 +198,9 @@ class Heartbeat(threading.Thread):
         if attempt is not None:
             self.claim_identity["attempt"] = attempt
         self.worker = worker
-        self.interval = heartbeat_interval(lease_seconds)
+        self.set_lease(lease_seconds)
+        # Started after the claim response arrived, so it never runs ahead of the server's lease.
+        self.renewed = time.monotonic()
         self.stream = stream
         self.cancelled = threading.Event()
         self.lost = False
@@ -157,38 +210,73 @@ class Heartbeat(threading.Thread):
     def check(self):
         """Send one heartbeat and return its outcome without touching shared state, so it is safe
         to call while the thread may still run: ("cancelled", None), ("lost", None),
-        ("ok", lease_seconds) or ("error", message)."""
+        ("ok", lease_seconds or None) or ("error", message). A heartbeat succeeds only when the
+        server answers with a lease duration or a cancellation flag."""
         try:
-            _, body = self.client.request("POST", f"/jobs/{self.job_id}/heartbeat", self.claim_identity)
+            status, body = self.client.request("POST", f"/jobs/{self.job_id}/heartbeat", self.claim_identity)
         except ServerError as exc:
             if exc.status in (401, 403, 404, 409):
                 return "lost", None
             return "error", str(exc)
         except OSError as exc:
             return "error", type(exc).__name__
-        except ValueError as exc:  # a 200 whose body is not JSON, such as a proxy's HTML page
+        except (ValueError, RecursionError) as exc:  # Client raises InvalidResponse; kept for other clients
             return "error", f"unreadable answer ({type(exc).__name__})"
-        try:
-            if body.get("cancelled"):
-                return "cancelled", None
-            return "ok", float(body.get("lease_seconds") or 30)
-        except (AttributeError, TypeError, ValueError) as exc:
-            return "error", f"unreadable answer ({type(exc).__name__})"
+        if not isinstance(body, dict):
+            return "error", str(InvalidResponse(status))
+        if body.get("cancelled"):
+            return "cancelled", None
+        lease = lease_value(body.get("lease_seconds"))
+        if lease is None and not isinstance(body.get("cancelled"), bool):
+            # Some other JSON object, such as a gateway's error: the lease was not extended.
+            return "error", str(InvalidResponse(status, "response is not a heartbeat answer"))
+        return "ok", lease
 
     def run(self):
         while not self._halt.wait(self.interval):
-            outcome, value = self.check()
-            if outcome == "lost":
-                self.lost = True
-                self.cancelled.set()
+            try:
+                if not self.beat():
+                    return
+            except Exception as exc:  # noqa: BLE001 - the thread must never die silently
+                self.failed(type(exc).__name__)
+            if time.monotonic() - self.renewed >= self.lease:
+                self.lose()
+                self.log(f"no heartbeat for job {self.job_id} succeeded within its lease; stopping")
                 return
-            if outcome == "cancelled":
-                self.cancelled.set()
-                return
-            if outcome == "error":
-                print(f"worker: heartbeat for job {self.job_id} failed: {value}", file=self.stream)
-                continue
-            self.interval = heartbeat_interval(value)
+
+    def beat(self):
+        """Send one heartbeat and apply its outcome. Returns False when the job must stop."""
+        outcome, value = self.check()
+        if outcome == "lost":
+            self.lose()
+            return False
+        if outcome == "cancelled":
+            self.cancelled.set()
+            return False
+        if outcome == "error":
+            self.failed(value)
+            return True
+        self.renewed = time.monotonic()
+        if value is not None:
+            self.set_lease(value)
+        return True
+
+    def set_lease(self, seconds):
+        self.lease = min(seconds, LEASE_LIMIT)
+        self.interval = heartbeat_interval(self.lease)
+
+    def log(self, message):
+        try:
+            print(f"worker: {message}", file=self.stream, flush=True)
+        except (OSError, ValueError):
+            pass
+
+    def failed(self, reason):
+        self.log(f"heartbeat for job {self.job_id} failed: {reason}")
+
+    def lose(self):
+        self.lost = True
+        self.cancelled.set()
 
     def stop(self):
         self._halt.set()
@@ -216,7 +304,14 @@ class Worker:
     def claim(self):
         status, body = self.client.request("POST", "/workers/claim",
                                            {"worker": self.name, "capabilities": {"git": self.allow_git}})
-        return None if status == 204 else body
+        if status == 204:
+            return None
+        job = body.get("job") if isinstance(body, dict) else None
+        if not isinstance(job, dict) or type(job.get("id")) is not int:
+            raise InvalidResponse(status)
+        if body.get("lease_seconds") is not None and lease_value(body["lease_seconds"]) is None:
+            raise InvalidResponse(status)
+        return body
 
     # Sources ----------------------------------------------------------------------------------
 
@@ -231,7 +326,10 @@ class Worker:
             raise JobError("source path must not be a UNC or device path")
         if not os.path.isabs(path):
             raise JobError("source path must be absolute")
-        resolved = resolve_contained(path, self.scan_roots)
+        try:
+            resolved = resolve_contained(path, self.scan_roots)
+        except (OSError, ValueError):
+            raise JobError("source path is not accessible on this worker") from None
         if resolved is None:
             raise JobError("source path is outside this worker's scan roots")
         real = Path(resolved)
@@ -239,7 +337,13 @@ class Worker:
         # again here would let a retargeted project directory authorize its sibling.
         if project_root is not None and not within(real, project_root):
             raise JobError("source path is outside the project's scan_path")
-        if not real.is_dir():
+        try:
+            directory = real.is_dir()
+        except (OSError, ValueError):
+            # A name too long or a directory the worker cannot search is the job's problem, not a
+            # worker error: it must not count towards the worker's exit after repeated errors.
+            raise JobError("source path is not accessible on this worker") from None
+        if not directory:
             raise JobError("source path is not a directory on this worker")
         return real
 
@@ -310,8 +414,12 @@ class Worker:
                 raise JobError(f"git {name} failed: timed out") from None
             if result.returncode != 0:
                 raise JobError(f"git {name} failed: {git_failure(result.stderr, result.returncode)}")
-        revision = subprocess.run([git, "-C", str(directory), *safe, "rev-parse", "HEAD"], env=env,
-                                  capture_output=True, text=True, timeout=60, stdin=subprocess.DEVNULL).stdout.strip()
+        try:
+            revision = subprocess.run([git, "-C", str(directory), *safe, "rev-parse", "HEAD"], env=env,
+                                      capture_output=True, text=True, errors="replace", timeout=60,
+                                      stdin=subprocess.DEVNULL).stdout.strip()
+        except subprocess.TimeoutExpired:
+            raise JobError("git rev-parse failed: timed out") from None
         return revision if COMMIT.fullmatch(revision) else None
 
     # Scan -------------------------------------------------------------------------------------
@@ -383,6 +491,8 @@ class Worker:
 
     def execute(self, job, workdir, heartbeat):
         source, options = job.get("source") or {}, job.get("options") or {}
+        if not isinstance(source, dict) or not isinstance(options, dict):
+            raise JobError("job source or options are not objects")
         revision = branch = None
         repository = job.get("repository_url")
         if source.get("type") == "project_path":
@@ -417,14 +527,20 @@ class Worker:
             raise JobError("scan produced an unreadable report", log) from None
         return report, sbom, log
 
-    def send(self, path, body, attempts=3):
+    def send(self, path, body, attempts=3, check=None):
+        """POST with retries. `check` validates a 2xx answer; an answer it rejects is retried."""
         for attempt in range(attempts):
             try:
-                return self.client.request("POST", path, body)
+                status, response = self.client.request("POST", path, body)
+                if check is not None and not check(response):
+                    raise InvalidResponse(status, "response is not the expected answer")
+                return status, response
             except ServerError as exc:
                 # A retry may reach a server that stored the first attempt and now refuses the job.
                 exc.retried = attempt > 0
-                if exc.status < 500 or attempt == attempts - 1:
+                # An invalid response is retried like a 5xx: /complete replays a stored result, and a
+                # /fail that went through answers the retry with 409.
+                if (exc.status < 500 and not isinstance(exc, InvalidResponse)) or attempt == attempts - 1:
                     raise
             except OSError:
                 if attempt == attempts - 1:
@@ -432,25 +548,31 @@ class Worker:
             time.sleep(2 ** attempt)
 
     def process(self, claim):
-        """Run one claimed job. Returns "succeeded", "failed" or "cancelled"."""
+        """Run one claimed job (validated by claim()). Returns "succeeded", "failed", "cancelled" or
+        "error": the job failed because of the worker itself, such as an unwritable scratch directory."""
         job = claim["job"]
         job_id = job["id"]
         self.say(f"claimed job {job_id} for project {job.get('project')}")
-        heartbeat = Heartbeat(self.client, job_id, self.name, float(claim.get("lease_seconds") or 300), self.stream,
-                              attempt=job.get("attempts") if claim.get("lease_protocol") == 2 else None)
+        heartbeat = Heartbeat(self.client, job_id, self.name, lease_value(claim.get("lease_seconds")) or 300.0,
+                              self.stream, attempt=job.get("attempts") if claim.get("lease_protocol") == 2 else None)
         heartbeat.start()
-        result = error = None
-        # An engine that outlived its scan may still write here: report leftovers instead of crashing.
-        workspace = tempfile.TemporaryDirectory(prefix="crab-job-", ignore_cleanup_errors=True)
+        result = error = workspace = None
+        outcome = "failed"
         try:
+            # An engine that outlived its scan may still write here: report leftovers instead of crashing.
+            workspace = tempfile.TemporaryDirectory(prefix="crab-job-", ignore_cleanup_errors=True)
             with workspace as tmp:
                 try:
                     result = self.execute(job, Path(tmp), heartbeat)
                 except JobError as exc:
                     error = exc
+        except Exception as exc:  # noqa: BLE001 - report the job instead of leaving it to its lease
+            # Only the type: messages of OS errors and the like carry paths.
+            error = JobError(f"worker error: {type(exc).__name__}")
+            outcome = "error"
         finally:
             heartbeat.stop()
-        if os.path.lexists(workspace.name):
+        if workspace is not None and os.path.lexists(workspace.name):
             self.say(f"could not remove the workspace of job {job_id}: {workspace.name}")
         if heartbeat.cancelled.is_set():
             self.say(f"job {job_id} {cancel_reason(heartbeat)}; stopped")
@@ -462,11 +584,16 @@ class Worker:
                 if sbom is not None:
                     body["sbom"] = sbom
                 try:
-                    _, response = self.send(f"/jobs/{job_id}/complete", body)
+                    # Retrying is safe: a duplicate completion answers with the stored scan ID.
+                    _, response = self.send(f"/jobs/{job_id}/complete", body, check=scan_answer)
                 except ServerError as exc:
                     if exc.status != 413:
                         raise
                     error = JobError("report exceeds the server upload limit", log)
+                except OSError:
+                    raise
+                except Exception as exc:  # noqa: BLE001 - e.g. a report too deeply nested to send
+                    error = JobError(f"could not send the report: {type(exc).__name__}", log)
                 else:
                     self.say(f"job {job_id} completed as scan {response['scan_id']}")
                     return "succeeded"
@@ -482,10 +609,17 @@ class Worker:
                 reason = None
             if reason is None:
                 self.say(f"could not report the result of job {job_id}: {exc}")
-                return "failed"
+                return outcome
             self.say(f"job {job_id} {reason}; result discarded")
             return "cancelled"
-        return "failed"
+        except Exception as exc:  # noqa: BLE001 - the lease returns the job to the queue
+            self.say(f"could not report the result of job {job_id}: {type(exc).__name__}")
+        return outcome
+
+
+def scan_answer(response):
+    """True for the answer of /complete: a JSON object with an integer scan ID."""
+    return isinstance(response, dict) and type(response.get("scan_id")) is int
 
 
 def cancel_reason(heartbeat):
@@ -496,7 +630,10 @@ def cancel_reason(heartbeat):
     if heartbeat.cancelled.is_set():
         lost = heartbeat.lost
     else:
-        outcome, _ = heartbeat.check()
+        try:
+            outcome, _ = heartbeat.check()
+        except Exception:  # noqa: BLE001 - the probe only refines a message
+            return None
         if outcome not in ("cancelled", "lost"):
             return None
         lost = outcome == "lost"
@@ -628,8 +765,13 @@ def run(args):
             worker.say("stopping after the current job")
             stopping.set()
         signal.signal(signal.SIGTERM, stop)
-    worker.say(f"polling {args.server} (git {'enabled' if args.allow_git else 'disabled'})")
+    # Only the origin: a path or query can carry a secret such as a reverse-proxy access key.
+    origin = server_url._replace(path="", query="", fragment="").geturl()
+    worker.say(f"polling {origin} (git {'enabled' if args.allow_git else 'disabled'})")
     backoff = args.poll_interval
+    # A broken worker host (full disk, unwritable scratch) would fail every job at once: slow down,
+    # then exit so a supervisor can restart or replace the worker.
+    errors, error_backoff = 0, args.poll_interval
     while not stopping.is_set():
         try:
             claim = worker.claim()
@@ -646,7 +788,20 @@ def run(args):
                 return 0
             stopping.wait(args.poll_interval)
             continue
-        outcome = worker.process(claim)
+        try:
+            outcome = worker.process(claim)
+        except Exception as exc:  # noqa: BLE001 - a lost job comes back to the queue when its lease expires
+            worker.say(f"job processing failed: {type(exc).__name__}")
+            outcome = "error"
         if args.once:
             return 0 if outcome == "succeeded" else 1
+        if outcome != "error":
+            errors, error_backoff = 0, args.poll_interval
+            continue
+        errors += 1
+        if errors >= MAX_WORKER_ERRORS:
+            worker.say(f"stopping after {errors} consecutive worker errors")
+            return 1
+        stopping.wait(min(error_backoff, 300))
+        error_backoff = min(error_backoff * 2, 300)
     return 0
