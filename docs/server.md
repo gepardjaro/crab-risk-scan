@@ -2,6 +2,8 @@
 
 `crab-risk-scan serve` runs the REST API, the WebUI and the schedule loop in one process. Workers run `crab-risk-scan worker` on the scanner image and call the same CLI as local scans. The server stores reports, SBOMs, findings, exceptions, jobs and schedules in SQLite or PostgreSQL. The [API reference](api.md) lists every endpoint.
 
+For a tested walkthrough from a fresh checkout to a verified scan, with backups, upgrades and recovery, follow the [deployment and operations guide](guides/system-owners.md). This page is the reference for the settings, roles and mechanisms it uses.
+
 ## Install and run
 
 The server needs the `server` extra. PostgreSQL needs the `postgres` extra and DOCX downloads need the `docx` extra.
