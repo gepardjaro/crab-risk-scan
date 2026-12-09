@@ -21,6 +21,8 @@ From a clean checkout on a Linux Docker host with Buildx, Compose v2 and Python 
 
 The [Offline deployment workflow](https://github.com/jarhu/crab-risk-scan/actions/workflows/offline-deployment.yml) records the commit, CI attempt URL, build inputs, Docker versions, digests, database hashes, offline report and per-backend results. Release checks also verify installed package versions and dependency compatibility. To repeat against registry artifacts, add `--check-dependencies --scanner-image REPO@sha256:DIGEST --server-image REPO@sha256:DIGEST`. This mode pulls the native platform from each release index and never builds, retags or removes the supplied images. Only a passing run for the exact release artifacts counts; rolling advisory counts can change between builds.
 
+The [Git fixture](../tests/deployment/git_fixture.py) checks a real checkout and the validated address in the Git/curl trace. The [PostgreSQL check](../tests/deployment/compose_checks.py) verifies the per-client login budget under concurrent requests and a single scan after concurrent worker completions. These extend the original mock/SQLite tests, not to arbitrary Git versions, production concurrency or external infrastructure.
+
 ## Docker Compose
 
 `compose.yaml` at the repository root defines the deployment.
@@ -60,6 +62,8 @@ For PostgreSQL, set `POSTGRES_PASSWORD` and `CRAB_DATABASE_URL=postgresql+psycop
 | Data directory | `--data-dir` | `CRAB_DATA_DIR` | Platform user data directory, `crab-risk-scan` |
 | Allowed scan roots for path jobs | | `CRAB_SCAN_ROOTS` (`os.pathsep`-separated absolute paths) | none: path jobs are rejected |
 | Allowed git hosts | | `CRAB_GIT_HOSTS` (comma-separated `host` or `host:port`) | none: git sources are rejected |
+| Worker vulnerability database cache | | `CRAB_CACHE_DIR` | Scanner’s user cache, `/opt/crab/cache` in the image |
+| Worker credential matching | | `CRAB_CREDENTIAL_KEY` | unset: no stable credential exceptions |
 | First administrator | | `CRAB_ADMIN_USERNAME`, `CRAB_ADMIN_PASSWORD` | `admin`, generated password |
 | Session lifetime in hours | | `CRAB_SESSION_HOURS` | 12 |
 | Job lease in seconds | | `CRAB_LEASE_SECONDS` | 300 |
@@ -127,6 +131,8 @@ crab-risk-scan worker --server https://crab.example.com \
 
 The worker reads its token from the `CRAB_WORKER_TOKEN` environment variable, which keeps it out of process listings; `--token` exists but exposes the token on the command line.
 
+Set `CRAB_CACHE_DIR` in the worker process to the trusted, prepared Trivy and OSV database cache outside all checkouts. There is no `worker --cache-dir` flag. For credential triage, the worker’s scan subprocess also needs the same project-specific `CRAB_CREDENTIAL_KEY` as other trusted scan producers. Neither setting on the API process changes a separate worker container’s environment. Worker tokens and process environments are instance-wide; there is no per-project worker key selector. If workers serve multiple projects, use project-scoped CI scans for keyed triage rather than sharing a key between projects.
+
 `--server` must use https unless it is a loopback address (`localhost`, `127.0.0.1` or `::1`) and must not contain credentials; otherwise the worker exits 2 at startup without contacting the server. Other `*.localhost` names count as remote because the system resolver may send them to DNS, while bare `localhost` normally resolves from the hosts file. `ci --server` keeps its older rule and still accepts `*.localhost` names over plain http. `--allow-insecure-server` lifts the https rule for a trusted private network and prints a warning, but it does not bypass a network policy. The rule looks only at `--server`: without a network policy the worker honours `HTTP_PROXY`, so a loopback URL can still reach the server through a plain-http proxy. Clear the proxy variables or set `NO_PROXY` for the server host, or use a network policy, which disables proxies.
 
 Under a [network policy](network.md), the server origin needs the `server` purpose and git sources need `git`. A refused server stops the worker at startup with exit 2, and a refused git source fails the job before name resolution. The worker passes its `--network-policy` files to each scan. The Compose worker reaches the API at `http://api:8080` on the internal `workers` network and passes `--allow-insecure-server` for it. A policy still refuses that URL: plain http is allowed only for numeric loopback addresses. Under a policy, give the worker an HTTPS endpoint.
@@ -141,7 +147,7 @@ python -m crab_risk_scan scan <dir> --output <tmp>/report.json [--sbom --output 
 
 With `--engine-manifest` (default `CRAB_ENGINE_MANIFEST`), the worker refuses to start when the [engine manifest](integrations.md#engine-integrity-manifest) cannot be used and passes its absolute path to every scan. Each scan checks the manifest again against the job's source. A refused engine fails its import, so the stored scan is incomplete (exit 2).
 
-The worker never passes `--keep-raw`. Exit 0, 1 or 2 with a report completes the job and stores a scan. Other outcomes fail the job with a log tail of at most 64 KiB.
+The worker never passes `--keep-raw`. Exit 0, 1 or 2 with a report completes the job and stores a scan. A `succeeded` job means a report was stored, not that the gate passed or all engines ran. Open the linked scan and inspect its errors and imports. Other outcomes fail the job with a log tail of at most 64 KiB.
 
 | Mechanism | Behaviour |
 |---|---|
@@ -150,7 +156,7 @@ The worker never passes `--keep-raw`. Exit 0, 1 or 2 with a report completes the
 | Lost worker | Expired leases return the job to the queue until `CRAB_JOB_MAX_ATTEMPTS`, then the job fails |
 | Cancellation and timeout | Cancelling a running job makes the next heartbeat stop the scan subprocess. The worker sends SIGTERM, so the scan stops its engine and removes its workspaces, and kills the scan after 15 seconds or when the wait is interrupted. On Windows it kills the scan's process tree, engines included, at once. The scan's `TMPDIR`, `TMP` and `TEMP` point inside the job's temporary directory, so the worker removes what a killed scan left behind. When the scan is killed after the grace period or dies, its engine guard kills the engine within milliseconds; the worker logs a job directory it could not remove. On Windows a scan that dies on its own still leaves its engine running. |
 | Path sources | Must stay inside `CRAB_SCAN_ROOTS` on the server and inside `--scan-root` (or `CRAB_SCAN_ROOTS`) on the worker. Jobs created by non-admins, and schedule sources last set by a non-admin, must also stay inside the project's `scan_path`, which only admins set; without one they are rejected. A schedule edit that re-sends the stored source keeps its owner ([schedules API](api.md#schedules)). UNC and device paths are rejected. A path must first lie lexically inside a root, as configured or as resolved (temporary folders are reached through aliases such as macOS `/var` and Windows 8.3 short names); only then is it resolved, and the result must stay inside the resolved root, which catches symlink escapes. |
-| Git sources | http or https URLs without credentials whose host is listed in `CRAB_GIT_HOSTS`. Only workers started with `--allow-git` receive them. `--git-host` (default `CRAB_GIT_HOSTS`) restricts hosts on the worker when set. The worker resolves the host, refuses loopback, link-local, unspecified, multicast and reserved addresses, and pins git to the checked address. Git runs with a minimal environment, no credential helpers, redirects, LFS filters, submodules, hooks or symlinks, and only the http and https protocols. Job logs contain a failure category, never git's output. |
+| Git sources | http or https URLs without credentials whose host is listed in `CRAB_GIT_HOSTS`. Only workers started with `--allow-git` receive them. `--git-host` (default `CRAB_GIT_HOSTS`) restricts hosts on the worker when set. The worker resolves the host, refuses loopback, link-local, unspecified, multicast and reserved addresses, and pins git to the checked address with `http.curloptResolve` (Git 2.37 or newer). Restrict worker egress as well as `CRAB_GIT_HOSTS`. Git runs with a minimal environment, no credential helpers, redirects, LFS filters, submodules, hooks or symlinks, and only the http and https protocols. Job logs contain a failure category, never git's output. |
 | Stop | SIGTERM finishes the current job, then exits |
 
 ## Schedules
@@ -158,6 +164,8 @@ The worker never passes `--keep-raw`. Exit 0, 1 or 2 with a report completes the
 Schedules use five-field cron expressions in UTC: minute, hour, day of month, month and day of week. Fields accept lists, ranges, steps and three-letter names. When both day fields are restricted, either one matches. Each API instance runs the schedule loop. A compare-and-set on `next_run_at` lets exactly one instance enqueue each due run, so several instances never double-enqueue. Runs missed while every instance was down are not backfilled: the next run is computed from the current time.
 
 ## Triage and reports
+
+Credential exceptions apply only to findings with [keyed source evidence](integrations.md#credential-identity). Saving an exception for a tracking-only credential does not suppress it, even if a summary count suggests otherwise ([#104](https://github.com/jarhu/crab-risk-scan/issues/104), [#161](https://github.com/jarhu/crab-risk-scan/issues/161)). If a project key is lost or rotated, review both occurrences: comparison and history can mislabel a still-present credential as fixed/resolved ([#195](https://github.com/jarhu/crab-risk-scan/issues/195)).
 
 Exceptions are stored per project and per fingerprint. A project exception overrides the exception embedded in an uploaded report for the same fingerprint. Embedded exceptions without a project counterpart still apply. Expired exceptions (on or after `expires`) never suppress. Summary counts, findings, dashboards and report downloads use the current exceptions. The stored `policy` section and scan status record the gate result at scan time. Re-gate in CI with the exported exceptions file:
 
@@ -188,7 +196,7 @@ In Compose, the SQLite file is `/var/lib/crab/crab.db` in the `crab-data` volume
 |---|---|
 | Passwords | scrypt (N=2^15, r=8, p=1) with a random salt, compared in constant time; 10 to 1024 characters |
 | Sessions | Random bearer tokens, stored as SHA-256 digests, expiring after `CRAB_SESSION_HOURS`. Password changes and deactivation revoke them. |
-| Sign-in throttling | Each attempt is counted before the password check, atomically, so concurrent requests cannot exceed the limit. Five failures within 15 minutes lock the account name for 15 minutes; `CRAB_LOGIN_MAX_FAILURES_PER_CLIENT` failures lock the client address (429 with Retry-After). Behind a reverse proxy, pass `--forwarded-allow-ips` with the proxy address, otherwise every client shares the proxy's bucket. The schedule loop prunes expired records. |
+| Sign-in throttling | Each attempt is counted before the password check, atomically, so concurrent requests cannot exceed the limit. Five failures within 15 minutes lock the account name for 15 minutes; `CRAB_LOGIN_MAX_FAILURES_PER_CLIENT` failures lock the client address (429 with Retry-After). Behind a reverse proxy, pass `--forwarded-allow-ips` with the proxy address, otherwise every client shares the proxy's bucket. This account-wide lockout can be triggered deliberately ([#111](https://github.com/jarhu/crab-risk-scan/issues/111)). Rate-limit sign-in at the reverse proxy and use `crab-risk-scan admin unlock NAME` to recover. The schedule loop prunes expired records. |
 | Password hashing | At most `CRAB_PASSWORD_HASH_CONCURRENCY` scrypt computations run at once. A request that waits more than 5 seconds receives 503 with Retry-After. |
 | Request bodies | Authorization happens before an upload body is read. At most two large bodies are buffered and parsed at once, off the event loop. `NaN` and `Infinity` are rejected. |
 | Uploads | Schema-3 validation with jsonschema. Errors name the JSON path and failing keyword, never the value. |

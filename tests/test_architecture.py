@@ -93,7 +93,7 @@ class ArchitectureTests(unittest.TestCase):
         self.assertEqual(doc["imports"][0]["status"], "partial")
 
     def test_inserted_line_keeps_fingerprint_and_exception(self):
-        # Regression: docs/gap-analysis.md section 2, an inserted line dropped the suppression.
+        # An unrelated insertion must not invalidate an exception.
         source = "import ssl\nctx = ssl._create_unverified_context()\n"
         (self.root / "client.py").write_text(source)
         (self.root / "Dockerfile").write_text("FROM scratch\nUSER root\n")
@@ -123,7 +123,7 @@ class ArchitectureTests(unittest.TestCase):
         self.assertEqual(len(changed["policy"]["stale_exceptions"]), 2)
 
     def test_gitleaks_cloud_credential_fails_high_threshold(self):
-        # Regression: docs/gap-analysis.md section 2, aws-access-token had severity unknown and exit 0.
+        # An aws-access-token finding previously had severity unknown and exited 0.
         (self.root / "app.env").write_text("KEY=SYNTHETIC_CANARY\n")
         leaks = self.save("leaks.json", [{"RuleID": "aws-access-token", "File": "app.env", "StartLine": 1,
                                           "EndLine": 1, "StartColumn": 5, "EndColumn": 20,

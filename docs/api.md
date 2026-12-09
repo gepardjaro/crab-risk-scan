@@ -104,6 +104,8 @@ History follows each fingerprint through a stream: the scans of one project with
 
 HistoryEntry: `{fingerprint, stream: {id, target, repository, branch, scan_root}, status, identity: "stable"|"tracking", first_seen: {scan_id, at}, last_seen, absent_since, resolved, reopened, events: [{event, scan_id, at}], events_truncated, rule, producer, severity, category, path, review}`. Events are `detected`, `missing`, `present`, `resolved` and `reopened`; the last 200 are kept. `review` is the current project exception, or null. `pending` is true while scans stored before the upgrade, or by an older server during a rolling upgrade, still wait for processing. Each history request processes a bounded batch for its project, and the schedule loop processes the rest.
 
+For credentials, a missing or changed project key in a later scan can break comparison even with identical source. The old keyed occurrence can appear `resolved` and a new occurrence `open`; see [credential identity](integrations.md#credential-identity) and [#195](https://github.com/jarhu/crab-risk-scan/issues/195) before treating a status change as remediation.
+
 ## Exceptions
 
 | Method and path | Body | Response | Permission |
