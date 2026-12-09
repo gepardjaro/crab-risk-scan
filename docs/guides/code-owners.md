@@ -1,25 +1,26 @@
 # Scan your repository and fix findings in pull requests
 
-This guide is for code owners: the maintainers who decide what merges into a repository and fix what CRAB finds in it. It starts with a first scan of the shipped [demo fixture](../../examples/demo) on your own computer, shows how to read and fix a finding and how to prove the fix with a comparable rescan, and then adds CRAB to GitHub Actions so that every pull request is checked. The [README](../../README.md) describes the command line, the [CI runner reference](../ci.md) every runner flag, template input and artifact, the [integrations reference](../integrations.md) engines, databases, policies and exceptions, the [coverage reference](../coverage.md) what a clean result covers, and the [rule catalog](../detection-rules.md) every rule ID.
+This guide is for code owners: the maintainers who decide what merges into a repository and fix what CRAB finds in it. It starts with a first scan of the shipped [demo fixture](../../examples/demo) on your own computer, shows how to read and fix a finding and how to prove the fix with a comparable rescan, and then adds CRAB to GitHub Actions so that every pull request is checked. The references remain the source for detail: the [README](../../README.md) for the command line, the [CI runner reference](../ci.md) for every runner flag, template input and artifact, the [integrations reference](../integrations.md) for engines, databases, policies and exceptions, the [coverage reference](../coverage.md) for what a clean result covers, and the [rule catalog](../detection-rules.md) for every rule ID.
 
-> **Verified revision.** The local commands in steps 1 to 7 and 9 to 11 were run on 9 December 2026 against commit [`57b777ccfca9bd1b1bf4eeae83d80160315105c6`](https://github.com/jarhu/crab-risk-scan/commit/57b777ccfca9bd1b1bf4eeae83d80160315105c6) (CRAB 0.3.2 plus unreleased changes), from a fresh clone on Ubuntu 24.04 (`linux/amd64`) with bash 5.2, git 2.43.0 and jq 1.7, once with Python 3.13.18 and once with Python 3.11.18. `HOME` pointed to an empty directory and there was no global git configuration. The engines were the pinned Opengrep 2.0.0, Bandit 1.9.4, Gitleaks 8.28.0, Checkov 3.2.495+crab.1, Trivy 0.76.2 and OSV-Scanner 2.7.1; the database download ran in the Python 3.13 run only.
+> **Verified revision.** This guide was checked on 9 December 2026 against commit [`57b777ccfca9bd1b1bf4eeae83d80160315105c6`](https://github.com/jarhu/crab-risk-scan/commit/57b777ccfca9bd1b1bf4eeae83d80160315105c6) (CRAB 0.3.2 plus unreleased changes).
 >
-> The expected CI results in steps 8 and 9 come from local simulations, not from GitHub. The installed `crab-risk-scan ci .` ran in the practice repository with the action's scan arguments, the GitHub Actions variables `GITHUB_ACTIONS`, `GITHUB_SERVER_URL`, `GITHUB_REPOSITORY=OWNER/app`, `GITHUB_WORKSPACE`, `GITHUB_OUTPUT` and `GITHUB_STEP_SUMMARY`, and no network access, after the action's `db update` command (the pull request runs reused that cache, as a restored cache would), and with the same engines as the local steps. In addition, the scan and enforce scripts of the [action](../../integrations/github-actions/action.yml) ran unchanged with this guide's inputs: first with a stub `docker` command that called the installed CLI, then with real Docker on a locally built **stand-in** image, which is `python:3.13-slim` with CRAB from the commit above and the pinned engines, but without git and PowerShell. The stand-in runs exercised the read-only workspace mount, `--network none`, the dropped capabilities and a run under a non-root uid (1001), and gave the exit statuses described in step 8.
+> - **Ran:** the commands in steps 1 to 11, except the `git push` commands, from a fresh clone on Ubuntu 24.04 (`linux/amd64`) with bash 5.2, git 2.43.0, jq 1.7, an empty `HOME` and no global git configuration. They ran once with Python 3.13.18 and once with Python 3.11.18; the database download in step 6 ran in the Python 3.13 run only. Neither was Ubuntu 24.04's own Python 3.12: 3.13.18 was a build under `/usr/local` that includes the venv module, and 3.11.18 a package from outside the Ubuntu archive (`+noble1`) with `python3.11-venv` installed. Ubuntu's default `python3` and a system without the venv package were not tested. The engines were the pinned Opengrep 2.0.0, Bandit 1.9.4, Gitleaks 8.28.0, Checkov 3.2.495+crab.1, Trivy 0.76.2 and OSV-Scanner 2.7.1.
+> - **Simulated:** the CI results in steps 8 and 9 come from local simulations, not from GitHub. The installed `crab-risk-scan ci .` ran in the practice repository with the action's scan arguments and the same engines, without network access, after the action's `db update` command run with the installed CLI on the host network. Of the GitHub Actions variables it had only `GITHUB_ACTIONS`, `GITHUB_SERVER_URL`, `GITHUB_REPOSITORY=OWNER/app`, `GITHUB_WORKSPACE`, `GITHUB_OUTPUT` and `GITHUB_STEP_SUMMARY`. The scan and enforce scripts of the [action](../../integrations/github-actions/action.yml) also ran unchanged: with a stub `docker` that called the installed CLI, whose `db update` downloaded the Trivy database on the host network, and with real Docker on a **stand-in** image (`python:3.13-slim` with CRAB from this commit and the pinned engines, but without git and PowerShell), covering the read-only workspace mount, `--network none`, the dropped capabilities and uid 1001. Each exit status listed in step 8 occurred. The first run passed with `update-db: "true"` only with an already filled cache, because the download inside the stand-in container failed in the sandbox's network.
+> - **Not exercised:** the `git push` commands; the real scanner image, because `docker build` of [`scanner.Dockerfile`](../../deployments/docker/scanner.Dockerfile) stopped at its first `apt-get` when `deb.debian.org` could not be resolved (the workflow's `git fetch` and `git checkout` ran), and with it git, PowerShell and PSScriptAnalyzer in CI and a database download inside the action's container; any run on GitHub, including `actions/checkout`, the cache, the SARIF upload and its permissions, code-scanning alerts, annotations, the job summary and the artifact upload; the CODEOWNERS and ruleset settings in step 10; private repositories and pull requests from forks.
 >
-> The real scanner image was not built. The workflow's `git fetch` and `git checkout` of the CRAB commit ran, but `docker build` of [`scanner.Dockerfile`](../../deployments/docker/scanner.Dockerfile) stopped at its first `apt-get` step because the sandbox could not resolve `deb.debian.org`.
->
-> Not exercised: the `git push` commands; the real scanner image and what the stand-in lacks (git, PowerShell and PSScriptAnalyzer); a database download by the action's container, whose `db update` succeeded only with an already filled cache because the download failed in the sandbox's network; any run of the workflow or the action on GitHub, including `actions/checkout` and saving and restoring the cache with `actions/cache`; the SARIF upload and its permissions, and the display and closing of code-scanning alerts; the display of annotations and the job summary; the artifact upload; private repositories and pull requests from forks. Other revisions can behave differently: read the [migration notes](../roadmap.md) of the revision you use.
+> Other revisions can behave differently: read the [migration notes](../roadmap.md) of the revision you use.
 
 ## Before you start
 
 | You need | For | Notes |
 |---|---|---|
-| Linux with bash, git, jq and Python 3.11 or newer; macOS was not tested | Steps 1 to 7 and 9 to 11 | No CRAB extras are needed. The commands write only below the working directory you create in step 1. |
-| Network access to GitHub and PyPI | Installing CRAB and the engines, and the database download in step 6 | A scan itself needs no network access |
-| About 4 GB of free disk space | The Trivy and OSV-Scanner databases in step 6 | Only for the database part of step 6 |
-| A GitHub account that can create a repository, with Actions enabled | Steps 7 to 10 | Code scanning must be available for the repository. On private and internal repositories it needs GitHub Code Security. |
+| Linux with bash, git, jq and Python 3.11 or newer with its venv module; macOS was not tested | Steps 1 to 11 | No CRAB extras are needed. On Debian and Ubuntu the venv module is a separate package: `sudo apt install python3-venv` for the distribution's own `python3`, or the matching `python3.X-venv` package for another version (for example `python3.13-venv`). Apart from pip's download cache in `~/.cache/pip`, which step 1 and the `engines install` commands fill (about 70 MB in the verification runs), the commands keep their files below the working directory you create in step 1. CRAB also uses temporary folders in the system temporary directory during a run and removes them afterwards. |
+| Network access to GitHub and PyPI, including GitHub's release-asset hosts (`objects.githubusercontent.com`, `release-assets.githubusercontent.com`) and `files.pythonhosted.org` | Installing CRAB (step 1) and the engines (step 6) | A scan itself needs no network access. The [network policy](../network.md#enforcement) lists the origins of CRAB's engine downloads. |
+| Network access to `osv-vulnerabilities.storage.googleapis.com` and to the registries Trivy downloads its databases from | The database download in step 6 | CRAB does not override Trivy's registries, and Trivy connects to them itself. For the pinned Trivy 0.76.2, `trivy image --help` names `mirror.gcr.io` by default, with `ghcr.io` as fallback. See [offline databases](../integrations.md#offline-databases). |
+| About 4.5 GB of free disk space | Steps 1 and 6 | About 0.7 GB for the CRAB checkout and venv, pip's download cache and the six engines, which step 6 installs even without the databases, plus about 3.4 GB for the Trivy and OSV-Scanner databases in step 6. Peak use during the download was not measured. |
+| A GitHub account that can create a repository, with Actions enabled, and git able to push to it | Steps 7 to 9 | Code scanning must be available for the repository. On private and internal repositories it needs GitHub Code Security. Step 10's CODEOWNERS and ruleset advice also applies on GitHub. |
 
-Install CRAB in a directory that you trust and run the installed `crab-risk-scan` command from outside the repository you scan. Do not run `python -m crab_risk_scan` from inside a checkout: Python would then import modules from the scanned files. The scanner image used in CI does this for you.
+Install CRAB in a directory that you trust and run the installed `crab-risk-scan` command from outside the repository you scan. Do not run `python -m crab_risk_scan` from inside a checkout: Python would then import modules from the scanned files. In CI the action in step 8 takes care of how CRAB runs: it starts the `crab-risk-scan` command installed in the scanner image and mounts your checkout read-only. What you still decide there is which CRAB the image contains: step 8 builds it from the commit you reviewed.
 
 ## Scan on your computer
 
@@ -30,7 +31,7 @@ mkdir crab-guide && cd crab-guide
 git clone -q https://github.com/jarhu/crab-risk-scan.git crab
 git -C crab checkout -q --detach 57b777ccfca9bd1b1bf4eeae83d80160315105c6
 python3 -m venv venv
-venv/bin/python -m pip install -q ./crab
+venv/bin/python -m pip install -q --disable-pip-version-check ./crab
 venv/bin/crab-risk-scan engines
 ```
 
@@ -99,7 +100,7 @@ Both are of kind `review`: code that a person should examine. The default policy
 |---|---|---|
 | 0 | The policy passed. With `ci --no-fail`, also when it failed. | The CRAB step passes |
 | 1 | The policy failed | The CRAB step fails with exit status 1 |
-| 2 | The scan is incomplete: an engine failed or is missing under `--engines all`, a required database is missing, a report or output path was refused, or a usage error. For `ci` also when the artifacts could not be written, or a required upload failed. Status 2 takes precedence over 1, and `--no-fail` never hides it. | The CRAB step fails with exit status 2. It also reports every other non-zero status of the scanner container as incomplete. |
+| 2 | The scan is incomplete: an engine failed or is missing under `--engines all`, a required database is missing, a report or output path was refused, or an option, environment variable or configuration file was invalid. For `ci` also when the artifacts could not be written, or a required upload failed. Status 2 takes precedence over 1, and `--no-fail` never hides it. | The CRAB step fails with exit status 2. It also reports every other non-zero status of the scanner container as incomplete. |
 
 See [exit status](../ci.md#exit-status) for the runner and [commands](../../README.md#commands) for every command.
 
@@ -124,11 +125,11 @@ medium,CRAB-PY-001,client.py,4,1fa5a64d0eca8a0447b10388e384d006823f4c3cf7d7ac189
 
 | Field | How to read it |
 |---|---|
-| `path`, `line` | Relative to the scanned folder, here `app`. SARIF uses the same base in `artifactLocation.uri`, and the CSV and Markdown reports show the same location. |
-| `byte_offset`, `end_byte_offset` | The exact span of the flagged call in the file, here `ssl._create_unverified_context()` |
-| `producer`, `rule_pack`, `rule` | Who reported it. `crab` with `pinch-v1` is a built-in check; engine findings name the engine, such as `bandit`. Look the rule up in the [rule catalog](../detection-rules.md#crab-native-source-checks), which also says what the rule cannot establish: `CRAB-PY-001` matches the call by name and does not prove that the context is used for a connection. |
+| `path`, `line` | Relative to the scanned folder, here `app`. SARIF (Static Analysis Results Interchange Format, the report format GitHub code scanning reads) uses the same base in `artifactLocation.uri`, and the CSV and Markdown reports show the same location. |
+| `byte_offset`, `end_byte_offset` | The span of the flagged code in UTF-8 bytes, counted from the start of the reported line (`end_byte_offset` from the start of `end_line` when the code spans lines). Here bytes 10 to 42 of line 4 are `ssl._create_unverified_context()`. |
+| `producer`, `rule_pack`, `rule` | Who reported it, and with which rules. `rule_pack` names the rule set behind the finding: `crab` with `pinch-v1` is a built-in check; engine findings name the engine, such as `bandit`, and its rule pack. For Trivy the rule pack is the advisory database date, such as `trivy-db@2026-12-09` (step 6). Look the rule up in the [rule catalog](../detection-rules.md#crab-native-source-checks), which also says what the rule cannot establish: `CRAB-PY-001` matches the call by name and does not prove that the context is used for a connection. |
 | `kind` | `review` asks a person to look at the code; `vulnerability` comes from advisories and engine rules |
-| `category`, `cwe` | The area (`sast`, `secrets`, `iac`, `sca`, `container`) and the weakness |
+| `category`, `cwe` | The area (`sast`, `secrets`, `iac`, `sca`, `container`) and the weakness as a CWE (Common Weakness Enumeration) ID |
 | `fingerprint` | The finding's identity across scans. It survives unrelated line changes. SARIF carries it as `partialFingerprints["crab/v2"]`; exceptions and comparisons use it. |
 
 Two more report sections help with larger repositories. `groups` joins findings that describe the same code, for example a built-in finding and an engine finding on one call (step 6 shows one). `--codeowners auto` adds the owners of each finding from your CODEOWNERS file ([ownership](../reporting.md#ownership)).
@@ -158,14 +159,22 @@ jq -c '.comparison | {new, unchanged, fixed: [.fixed[].rule], unverified: [.unve
 
 `CRAB-PY-001` is listed as `fixed`: the finding is gone, and CRAB has the evidence to say so. The scan still exits 1 because `CRAB-CTR-001` is `unchanged`.
 
-A rescan is **comparable** when all of these hold:
+A rescan is **comparable** when both scans agree on the following points. CRAB compares these itself. When one of them differs, CRAB cannot confirm a fix: a missing finding is listed as `unverified` instead of `fixed`.
 
-- the same CRAB commit or scanner image digest, not only the same version string;
-- the same engines with the same versions, and the same vulnerability databases;
-- the same `--repository` URL and the same folder name;
-- no scan errors. An error from an engine blocks the verification of that engine's findings.
+- the `--repository` URL and the folder name;
+- the CRAB version string recorded in the report. It gains `+osvfix.1` when OSV results were imported, so running OSV in only one of the two scans makes the built-in findings `unverified` too;
+- for each engine, the same engine having run and completed, with the same version and the same rule pack. For Trivy the rule pack includes the database date, to the day;
+- no scan error from that engine, and for the built-in checks, no parser that was missing or only partly used.
 
-When one of these differs, a missing finding is listed as `unverified` instead of `fixed`, and nothing proves that it was corrected. Leave out `--repository` to see it:
+Keep these equal yourself, because CRAB cannot detect a difference:
+
+- the CRAB commit or scanner image digest. Every commit since v0.3.2 reports 0.3.2, and the rule packs that ship with CRAB do not change their name;
+- the OSV database contents, because the rule pack is only `osv-offline` or `osv-online`;
+- a Trivy database updated on the same day.
+
+A rescan with a different CRAB commit or OSV database can still list a finding as `fixed` that was not corrected.
+
+A missing or different repository URL, or a different folder name, has a wider effect: no finding counts as unchanged, so the remaining findings count as new and every finding of the baseline is unverified. Leave out `--repository` to see it:
 
 ```bash
 venv/bin/crab-risk-scan scan app --engines none --new-since results/first/report.json --output-dir results/no-repository
@@ -176,7 +185,7 @@ jq -c '.comparison | {new, unchanged, fixed: [.fixed[].rule], unverified: [.unve
 {"new":1,"unchanged":0,"fixed":[],"unverified":["CRAB-CTR-001","CRAB-PY-001"]}
 ```
 
-Without a matching repository URL nothing is compared: the remaining finding counts as new, and every finding of the baseline is unverified. [Trusted baselines](../ci.md#trusted-baselines) has the full rule.
+[Trusted baselines](../ci.md#trusted-baselines) has the full rule.
 
 Now fix the Dockerfile. The image is built `FROM scratch` and has no shell or tools for a health check to call, so the Dockerfile states that explicitly and runs as an unprivileged user:
 
@@ -253,7 +262,7 @@ osv-scanner       pinned 2.7.1     found -         not_installed     -
 syft              pinned 1.32.0    found -         not_installed     -
 ```
 
-Paths in this guide's output are shortened to `…/crab-guide`. `engines install` verifies every download by its SHA-256 digest from the [engine lock](../../crab_risk_scan/engines.lock.json).
+Paths in this guide's output are shortened to `…/crab-guide`. Later scans that use these engines need `CRAB_ENGINE_DIR` in the current shell; in a new terminal, set it again. `engines install` checks every download by SHA-256. Release assets (binaries, archives and the PSScriptAnalyzer package) are checked against the digests in the [engine lock](../../crab_risk_scan/engines.lock.json). The pip engines, Bandit and Checkov, install only wheels listed in their hash-locked requirement files in [`crab_risk_scan/engines/`](../../crab_risk_scan/engines), with `pip --require-hashes` ([installing engines](../integrations.md#installing-engines)).
 
 Scan the original fixture with the engines, under the same folder name, then rescan your fixed tree against it:
 
@@ -319,7 +328,7 @@ trivy	failed	database_missing
 osv	failed	database_missing
 ```
 
-Download the databases into the same cache, which needs network access, and scan again:
+Download the databases into the same cache, which needs network access, and scan again. `db update` prints nothing until both databases are in place, which can take a while on a slow connection; in the run behind this guide, the update and the scan after it finished in under a minute and a half:
 
 ```bash
 venv/bin/crab-risk-scan db update --cache-dir crab-cache deps/app
@@ -364,9 +373,9 @@ Dockerfile
 client.py
 ```
 
-Use your own name and email address, and leave out the two `git config` lines if your git identity is already set; without an identity, `git commit` stops with `Author identity unknown` and exit status 128. The policy `{"version": 1}` keeps the default: every open finding fails. The [policy schema](../../crab_risk_scan/schemas/policy-v1.schema.json) lists the other settings.
+Your commit hash differs: it depends on the author, the email address and the time of the commit. Use your own name and email address, and leave out the two `git config` lines if your git identity is already set; without an identity, `git commit` stops with `Author identity unknown` and exit status 128. The policy `{"version": 1}` keeps the default: every open finding fails. The [policy schema](../../crab_risk_scan/schemas/policy-v1.schema.json) lists the other settings.
 
-Create an empty repository named `app` on GitHub under `OWNER`, then push:
+Create an empty repository named `app` on GitHub under `OWNER`, then push, with your account or organization in place of `OWNER` in the remote URL. `git push` needs a way to authenticate to GitHub, for example an SSH remote with your key, or HTTPS after an interactive `gh auth login` that answers yes to "Authenticate Git with your GitHub credentials?":
 
 ```bash
 git -C app remote add origin https://github.com/OWNER/app.git
@@ -429,16 +438,29 @@ git -C app commit -q -m "Scan with CRAB"
 git -C app push
 ```
 
+This push adds a workflow file, which needs more than the permission to push code when you push over HTTPS. If it is rejected although the push in step 7 worked, see [Troubleshooting](#troubleshooting).
+
 | Step | What it does |
 |---|---|
 | `actions/checkout` | Checks out your repository into the workspace. `persist-credentials: false` keeps the job's token out of `.git/config`, where the scanned files and the engines could read it. |
 | Build the scanner image | Fetches the reviewed CRAB commit into `$RUNNER_TEMP`, outside the workspace, and builds [`scanner.Dockerfile`](../../deployments/docker/scanner.Dockerfile) as `crab-risk-scan:local`. Do not use `actions/checkout` for this: its `path` lies inside the workspace, and the scan of `.` would then include CRAB's own source. `INSTALL_PWSH=true` adds PowerShell, as in the published image, so PSScriptAnalyzer can run ([scanner image](../ci.md#scanner-image)). |
-| `actions/cache` | Restores the newest database cache into `$RUNNER_TEMP/crab-cache` and saves a new one after the job. Because the key contains the run ID, every run saves a new entry, and an entry can hold several gigabytes (the database cache was 3.4 GB in the simulation); check the cache usage and limit of your repository. |
-| CRAB action | `image` and `image-tag` select the image you built. `path` defaults to `.`, the repository root. `policy` and `exceptions` are relative to the workspace, not to `path`. `engines` defaults to `auto`, and the image contains every engine. `cache-dir: crab-cache` resolves against `$RUNNER_TEMP`, so it is the cached folder; an empty `cache-dir` resolves to the same folder. `update-db` runs `db update` with network access before the scan; the scan itself runs with `--network none`. If the update fails, the CRAB step stops before the scan, without a SARIF upload, an artifact or outputs. |
+| `actions/cache` | Restores the newest database cache into `$RUNNER_TEMP/crab-cache`. It saves a new entry only when the whole job succeeds: the pinned action's [`action.yml`](https://github.com/actions/cache/blob/55cc8345863c7cc4c66a329aec7e433d2d1c52a9/action.yml) runs its save step under `post-if: success()`. Runs that fail save nothing, including a policy failure (exit 1), an incomplete scan (exit 2), a failed image build and a failed `db update`. Later runs restore the last entry saved by a passing run; until a run passes, every run starts with an empty cache, and if your `main` branch still has open findings, its job fails and never saves one. Because the key contains the run ID, each successful run saves a new entry, and an entry can hold several gigabytes (the database cache was 3.4 GB in the simulation); check the cache usage and limit of your repository. This comes from the action's definition; the cache was not exercised for this guide. |
+| CRAB action | Runs the scan in the image you built; see the inputs below. |
+
+The CRAB action's inputs:
+
+- `image` and `image-tag` select the image you built.
+- `path` defaults to `.`, the repository root.
+- `policy` and `exceptions` are relative to the workspace, not to `path`.
+- `engines` defaults to `auto`, and the image contains every engine.
+- `cache-dir: crab-cache` resolves against `$RUNNER_TEMP`, so it is the cached folder. An empty `cache-dir` resolves to the same folder.
+- `update-db` runs `db update` with network access before the scan, while the scan itself runs with `--network none`. If the update fails, the CRAB step stops before the scan, with no SARIF upload, no artifact and no outputs.
+
+To keep the databases also from runs on `main` that fail the policy, replace `actions/cache` with `actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9` before the CRAB step (with the same `path`, `key` and `restore-keys`) and `actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9` after it (with the same `path` and `key`). Give the CRAB step `id: crab` and the save step `if: ${{ !cancelled() && github.event_name == 'push' && (steps.crab.outputs.exit-code == '0' || steps.crab.outputs.exit-code == '1') }}`. The condition skips a failed `db update` and an incomplete scan, and saves only from `push` runs, because a cache saved by a `pull_request` run is scoped to the pull request's merge ref and `main` cannot restore it ([dependency caching](https://github.com/github/docs/blob/main/content/actions/reference/workflows-and-actions/dependency-caching.md)). This variant was not run for this guide.
 
 The permissions let `actions/checkout` read the repository and the action upload SARIF to code scanning. `actions: read` matters only in private repositories: [GitHub's SARIF upload documentation](https://github.com/github/docs/blob/main/content/code-security/how-tos/find-and-fix-code-vulnerabilities/integrate-with-existing-tools/upload-sarif-file.md) adds it to its example workflows with the comment kept above, and the `upload-sarif` action that CRAB's action pins reads the workflow run through the Actions API during the upload. Neither the upload nor a private repository was tested for this guide.
 
-Pin all three: the CRAB commit in `CRAB_SHA` and in the `uses:` line, and the actions by commit. Without `image` and `image-tag`, the action pulls `ghcr.io/jarhu/crab-risk-scan:0.3.2` (see [below](#use-a-published-image-instead)). Every input is listed in [GitHub Actions](../ci.md#github-actions).
+Keep everything pinned: `CRAB_SHA` and the `uses:` line must name the same CRAB commit, so the image accepts the commands the action runs, and `actions/checkout` and `actions/cache` are pinned by commit hash. Without `image` and `image-tag`, the action pulls `ghcr.io/jarhu/crab-risk-scan:0.3.2` (see [below](#use-a-published-image-instead)). Every input is listed in [GitHub Actions](../ci.md#github-actions).
 
 **Expected first run.** The push to `main` starts the workflow. A local simulation of this job, `crab-risk-scan ci .` with the GitHub Actions environment variables on the same tree and the same engines, printed this (without the `Artifacts:` line):
 
@@ -461,6 +483,8 @@ Framework (input 4): checkov/kubernetes skipped (not_reported)
 Exit status: 0
 ```
 
+On GitHub the action also passes `GITHUB_SHA`, `GITHUB_REF*` and `GITHUB_HEAD_REF`, which the simulation did not set. The first line then also names the commit and the branch, for example `CRAB 0.3.2 scan of app at <commit> (main)`, and `report.json` and the SARIF also record them.
+
 The job is expected to pass, with no findings. Coverage still reads incomplete, and this is expected for this layout: the `.crab/*.json` files and the workflow's YAML make Checkov select its `arm`, `cloudformation` and `kubernetes` frameworks, and Checkov returns nothing for them (`not_reported`). `github_actions` and `dockerfile` completed with no findings. Checkov therefore does not count as complete in the `Coverage:` line, although its status is `complete`; the `Framework` lines say why. Read every `skipped`, `partial` or `failed` row in the same way: decide whether files of that type are really absent, and investigate any row you cannot explain.
 
 | Where | What you find |
@@ -471,7 +495,7 @@ The job is expected to pass, with no findings. Coverage still reads incomplete, 
 | Artifact `crab-results` | The whole results folder, including `report.json` and the run record `crab-run.json` |
 | Action outputs | Only `exit-code`, `passed`, `actionable`, `results-dir`, `json`, `sarif`, `markdown` and `scan-url`. Give the step an `id` to use them in later steps. Finding and severity counts are not outputs: read them in the job summary, or in `report.json` and `crab-run.json`. |
 
-Before that scan, the action's `db update` downloaded the Trivy database although this repository has no dependency manifest, and the cache then held 3.4 GB. The same simulation shows why the workflow updates the databases. With a `requirements.txt` in the repository and an empty cache, the scan exited 2, with `trivy failed (database_missing)` and `osv failed (database_missing)` in the `Coverage:` line; after the action's `db update` command it completed and exited 1 with dependency findings, and the cache held 3.4 GB. With a restored cache that Trivy still considers current, `db update` skipped the Trivy download; OSV-Scanner's databases are downloaded again on every update for each ecosystem found, so a repository with manifests needs network access for `update-db` on every run.
+`update-db` downloads the Trivy database whenever the cache is empty or Trivy considers it out of date, even in a repository without dependency manifests. A restored cache exists only after an earlier successful job, or after a separate save step as described above. With a manifest such as `requirements.txt` and no database, the scan exits 2 with `trivy failed (database_missing)` and `osv failed (database_missing)` in the `Coverage:` line, so keep `update-db: "true"`. A restored cache that Trivy still considers current skips the Trivy download, but the OSV databases are downloaded again on every update for each package ecosystem (such as PyPI) found, so a repository with manifests needs network access for `update-db` on every run.
 
 How the job ends:
 
@@ -502,18 +526,21 @@ git -C app commit -q -m "Add a legacy client"
 git -C app push -u origin add-legacy-client
 ```
 
-Open a pull request from `add-legacy-client` to `main`. In the local simulation of the job for this branch, the scanner printed these annotations and exited 1 (other lines as for `main` omitted):
+Open a pull request from `add-legacy-client` to `main`. In the local simulation of the job for this branch, the scanner printed these lines and exited 1 (the Coverage, Native and Framework lines, the same as for `main`, and the `Artifacts:` line are omitted):
 
 ```text
 ::warning file=legacy.py,line=3,endLine=3,title=CRAB medium%3A bandit/B323::Review bandit rule B323 at the reported location. Fingerprint 5a05ac061892dd4eb5830a74f6df7d77c974179efa8e70201c86ebf9794f6866.
 ::warning file=legacy.py,line=3,endLine=3,title=CRAB medium%3A crab/CRAB-PY-001::Review use of an unverified TLS context. Prefer ssl.create_default_context(). Fingerprint c685b652e47031aaa261ca1ed6dfa6715c5b8ed9b8768101d3d5f64fe85d76d5.
+CRAB 0.3.2 scan of app
 Policy: failed (2 actionable, 0 suppressed); violations: severity 2
+Unsuppressed findings: critical 0, high 0, medium 2, low 0, info 0, unknown 0
 Exit status: 1
 ```
 
-On GitHub, the CRAB step is then expected to fail, with the two medium findings shown as warning annotations on `legacy.py` line 3 and as code-scanning alerts. Open an annotation or alert, then read the evidence as in [step 4](#4-locate-the-code-and-read-the-evidence). To work with the full record, download the `crab-results` artifact, or reproduce the scan on your computer with the same repository URL, folder name, engines and CRAB commit:
+On GitHub the first line also names the commit that GitHub checked out and the branch `add-legacy-client`. The CRAB step is then expected to fail, with the two medium findings shown as warning annotations on `legacy.py` line 3 and as code-scanning alerts. Open an annotation or alert, then read the evidence as in [step 4](#4-locate-the-code-and-read-the-evidence). To work with the full record, download the `crab-results` artifact, or reproduce the scan on your computer with the same repository URL, folder name, engines and CRAB commit. Run these commands and the fix rescan below from the `crab-guide` folder. The first line sets `CRAB_ENGINE_DIR` again as in step 6, in case you use a new terminal since then. Without it, `auto` skips the engines: the scan still exits 1, but `legacy.py` then shows only `CRAB-PY-001`, and `B323` is missing from the comparison.
 
 ```bash
+export CRAB_ENGINE_DIR="$PWD/engines/bin"
 venv/bin/crab-risk-scan scan app --repository https://github.com/OWNER/app --policy app/.crab/policy.json --exceptions app/.crab/exceptions.json --output-dir results/pr
 echo $?
 jq -r '.findings[] | [.producer, .rule, "\(.path):\(.line)", .fingerprint] | @tsv' results/pr/report.json
@@ -525,7 +552,7 @@ bandit	B323	legacy.py:3	5a05ac061892dd4eb5830a74f6df7d77c974179efa8e70201c86ebf9
 crab	CRAB-PY-001	legacy.py:3	c685b652e47031aaa261ca1ed6dfa6715c5b8ed9b8768101d3d5f64fe85d76d5
 ```
 
-The image in CI also contains ShellCheck, PSScriptAnalyzer, Trivy, OSV-Scanner and Syft. They do not apply to this repository, so the local result matches. For your own repositories, install the engines that apply, or run the scanner image locally ([scanner image](../ci.md#scanner-image)).
+The image in CI also contains ShellCheck, PSScriptAnalyzer and Syft. ShellCheck and PSScriptAnalyzer find no shell or PowerShell files here, Trivy and OSV-Scanner, which you installed in step 6, find no dependency manifest, and Syft runs only when the workflow sets `sbom: true`, which this one does not. So the local result matches the CI result. For your own repositories, install the engines that apply, or run the scanner image locally ([scanner image](../ci.md#scanner-image)).
 
 Fix the file, confirm the fix against the pull request's report, and push:
 
@@ -603,7 +630,7 @@ The baseline decides what the gate ignores, so it must come from code that was a
 - Produce it with the same repository URL and folder name, the same CRAB commit or image digest, and the same engines and databases. After you change the CRAB commit, take a new baseline from `main`.
 - Credential findings match a baseline only when both scans had the same `CRAB_CREDENTIAL_KEY` ([credential identity](../integrations.md#credential-identity)).
 
-In GitHub Actions, two more points apply. The action mounts only the workspace into the scanner, so a baseline file that a step downloads into the workspace is scanned along with your code. And a pull request runs the workflow file and the `.crab/` files from its own branch, so its author can change the policy, the exceptions and the scanner commit. Protect `.github/workflows/` and `.crab/` with a CODEOWNERS entry that requires review by your security team, and require the CRAB check in a branch ruleset. This guide does not wire a baseline download into the workflow, because no such workflow was run for this revision.
+In GitHub Actions, two more points apply. The action requires the `new-since` baseline, like the policy and exceptions files, to be inside the workspace ([GitHub Actions](../ci.md#github-actions)), so a baseline file that a step downloads into the workspace is scanned along with your code. And a pull request runs the workflow file and the `.crab/` files from its own branch, so its author can change the policy, the exceptions and the scanner commit. A CODEOWNERS entry on its own only requests reviewers. To require the review, add CODEOWNERS entries that name your security team for `/.github/workflows/`, `/.crab/` and the CODEOWNERS file itself (for example `/.github/CODEOWNERS`). Give that team write access, because GitHub ignores code owners without it ([about code owners](https://github.com/github/docs/blob/main/content/repositories/managing-your-repositorys-settings-and-features/customizing-your-repository/about-code-owners.md)). Then, in a branch ruleset for `main`, require a pull request before merging, require review from Code Owners, dismiss stale approvals when new commits are pushed (or require approval of the most recent push), and require the status check `crab` (the job id in the workflow above). These repository settings were not tested for this guide. This guide does not wire a baseline download into the workflow, because no such workflow was run for this revision.
 
 ### 11. Decide between fixing and asking security for an exception
 
@@ -611,7 +638,7 @@ Fix the code whenever you can. An exception is a reviewed decision about one fin
 
 | Situation | Action | Exception `status` |
 |---|---|---|
-| The finding is real and you can change the code | Fix it and confirm with a comparable rescan | none |
+| The finding is real and you can change the code | Fix it and confirm with a comparable rescan | No exception |
 | The evidence is wrong: the flagged code does not do what the rule says | Ask security to confirm | `false_positive` |
 | The risk is real and understood, but cannot be fixed yet | Ask security to accept it for a limited time, with a ticket | `accepted`, with `expires` and `ticket` |
 | A vulnerable dependency cannot be exploited in your product | Ask security to record why | `not_affected`, with a `justification` |
@@ -655,9 +682,9 @@ echo $?
 1
 ```
 
-`gate` re-evaluates a saved report without scanning. The exception suppresses one finding; the other still fails the policy. After the `expires` date the exception no longer suppresses the finding, and the report lists it under `expired_exceptions`. The file follows the [exceptions schema](../../crab_risk_scan/schemas/exceptions-v2.schema.json). In your repository it is `.crab/exceptions.json`, protected by CODEOWNERS as described in step 10. Reports list exceptions that have expired or no longer match any finding, so review them when they appear. Credential findings accept an exception only when the scan has the project's `CRAB_CREDENTIAL_KEY` ([credential identity](../integrations.md#credential-identity)). See [policy, exceptions and gates](../integrations.md#policy-exceptions-and-gates). A guide for the security team's side of this review is planned in [#50](https://github.com/jarhu/crab-risk-scan/issues/50).
+`gate` re-evaluates a saved report without scanning. The exception suppresses one finding; the other still fails the policy. From the `expires` date on (the scanner's local date), the exception no longer suppresses the finding, and the report lists it under `expired_exceptions`. The file follows the [exceptions schema](../../crab_risk_scan/schemas/exceptions-v2.schema.json). In your repository it is `.crab/exceptions.json`, protected by code-owner review as described in step 10. Reports list exceptions that have expired or no longer match any finding, so review them when they appear. Credential findings accept an exception only when the scan has the project's `CRAB_CREDENTIAL_KEY` ([credential identity](../integrations.md#credential-identity)). See [policy, exceptions and gates](../integrations.md#policy-exceptions-and-gates). A guide for the security team's side of this review is planned in [#50](https://github.com/jarhu/crab-risk-scan/issues/50).
 
-Do not make a check pass by other means. `--fail-on`, `no-fail`, a rule in the policy's disabled rules, or an edited baseline all hide findings from the gate without a review of the finding.
+Do not make a check pass by other means: raising the threshold with `--fail-on`, the action's `fail-on` or the policy's `fail_on`; `--no-fail` (`no-fail: "true"` in the action); `include_review: false`; `rules.disabled` or a `rules.severity` override in the policy; or an edited baseline. Each hides findings from the gate without a review of the finding.
 
 ## Troubleshooting
 
@@ -665,9 +692,10 @@ Do not make a check pass by other means. `--fail-on`, `no-fail`, a rule in the p
 |---|---|
 | Exit 2 with `producer_failed` lines for engines | `--engines all` or a named engine that is not installed. Install it, or use `auto` and read the coverage table. |
 | Exit 2 with `producer_failed` for `trivy` or `osv`, and `database_missing` as the import's reason in the report or the CI summary | A manifest or lockfile is present and the databases are missing. Locally, run `db update` with the same `--cache-dir`. In CI, keep `update-db: "true"` and the cache, or provide a trusted cache. |
-| Engines show `not_installed` although you installed them | `CRAB_ENGINE_DIR` is relative or does not point at the `bin` folder. Set it to the absolute `.../engines/bin`, then check with `crab-risk-scan engines`. |
+| Engines show `not_installed` although you installed them, or a local rescan lacks engine findings such as `B323` | `CRAB_ENGINE_DIR` is not set in this shell (for example a new terminal), is relative, or does not point at the `bin` folder. Set it to the absolute `.../engines/bin`, then check with `crab-risk-scan engines`. |
 | An engine fails with `cache_inside_target` | The database cache is inside the scanned folder. Move it outside. |
 | `--output-dir` or `output-dir` refused | The results folder passes through a link inside the checkout, or in CI is not new and empty. Use a folder outside the checkout ([output files and directories](../reporting.md#output-files-and-directories)). |
+| The push in step 7 works, but the push in step 8 is rejected because of the `workflow` scope | Over HTTPS, a classic or OAuth token may add or change files in `.github/workflows/` only with the `workflow` scope ([GitHub's scope documentation](https://github.com/github/docs/blob/main/content/apps/oauth-apps/building-oauth-apps/scopes-for-oauth-apps.md)), and a fine-grained token only with write access to the Workflows permission. Run `gh auth refresh -h github.com -s workflow` when gh is your git credential helper, use a token with that scope or permission, push over SSH, or create the same file with the same content in GitHub's web interface and then run `git -C app pull --no-rebase`. This advice comes from GitHub's documentation and gh's help; no push or pull was tested for this guide. |
 | The job stops at the image build step | The build needs network access to Docker Hub, Debian, PyPI and GitHub. Read the build step's log. |
 | `CRAB scan incomplete (exit 125)` after `pull access denied` or `not found` | `image` and `image-tag` name an image that does not exist or cannot be pulled, for example the default `0.3.2` while it is unpublished. Set them to an image that exists. With `update-db: "true"` the same error stops the step at the database update, and the message says `exit 2`. |
 | `CRAB scan incomplete (exit 2)` after a `db update` line such as `trivy: failed <path>`, with no scan output | The database update failed, usually for lack of network or registry access, and the step stopped before the scan. Allow that access, or set `update-db: "false"` and restore a cache that you trust. |
@@ -675,6 +703,6 @@ Do not make a check pass by other means. `--fail-on`, `no-fail`, a rule in the p
 | The SARIF upload fails with "Resource not accessible by integration" | The job lacks `security-events: write`, or `actions: read` in a private repository. On a pull request from a fork GitHub makes the token read-only by default; GitHub's documentation says code scanning still accepts results from `pull_request` runs. Neither case was tested for this guide. |
 | Every run says "Coverage is incomplete" | Read the coverage table. Checkov `not_reported` rows for `arm`, `cloudformation` and `kubernetes` come from the `.crab/*.json` files and workflow YAML, as in step 8. Investigate every other row. |
 | Every finding is new | The baseline has a different repository URL or folder name. Produce both reports with the same `--repository` and folder, or with `ci` in the same repository. |
-| Fixed findings are listed as `unverified` | The rescan is not comparable: a different CRAB commit or engine set, an engine error, or a finding imported from a saved report. Rescan as described in [step 5](#5-fix-the-finding-and-confirm-it-with-a-comparable-rescan). |
+| Fixed findings are listed as `unverified` | The rescan is not comparable: a different CRAB version string, a different engine set or engine version (including OSV running in only one scan), a different Trivy database date, an engine error, or a finding imported from a saved report. A different CRAB commit with the same version string does not cause this, and its results are not reliable either. Rescan as described in [step 5](#5-fix-the-finding-and-confirm-it-with-a-comparable-rescan). |
 
-[README](../../README.md) · [CI runner](../ci.md) · [Integrations](../integrations.md) · [Coverage](../coverage.md) · [Detection rules](../detection-rules.md) · [Reporting](../reporting.md)
+[README](../../README.md) · [CI runner](../ci.md) · [Integrations](../integrations.md) · [Coverage](../coverage.md) · [Detection rules](../detection-rules.md) · [Reporting](../reporting.md) · [Roadmap and migrations](../roadmap.md)
