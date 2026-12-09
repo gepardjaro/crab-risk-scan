@@ -353,6 +353,30 @@ export class ApiClient {
     return this.download(`/scans/${seg(id)}/sbom`, undefined, `scan-${id}-sbom.cdx.json`);
   }
 
+  async remediationPolicy(key: string): Promise<{ windows: Record<string, number> }> {
+    const body = await this.request<unknown>("GET", `/projects/${seg(key)}/remediation-policy`);
+    if (!body || typeof body !== "object" || !("windows" in body) || !body.windows ||
+        typeof body.windows !== "object" || Array.isArray(body.windows)) {
+      throw new ApiError(200, "The server returned an invalid remediation policy");
+    }
+    return { windows: body.windows as Record<string, number> };
+  }
+  setRemediationPolicy(key: string, windows: Record<string, number>): Promise<{ windows: Record<string, number> }> {
+    return this.request("PUT", `/projects/${seg(key)}/remediation-policy`, { body: { windows } });
+  }
+  async remediation(key: string, owner: string, state: string, page: number): Promise<import("./types").RemediationPage> {
+    const body = await this.request<unknown>("GET", `/projects/${seg(key)}/remediation`, { query: { owner: owner || undefined, state: state || undefined, page } });
+    if (!body || typeof body !== "object" || !("items" in body) || !Array.isArray(body.items) ||
+        !("total" in body) || typeof body.total !== "number" ||
+        !("pending" in body) || typeof body.pending !== "boolean" ||
+        !("unowned" in body) || typeof body.unowned !== "number" ||
+        !("insufficient_history" in body) || typeof body.insufficient_history !== "number") {
+      throw new ApiError(200, "The server returned an invalid remediation response");
+    }
+    return { items: body.items as import("./types").RemediationEntry[], total: body.total,
+      pending: body.pending, unowned: body.unowned, insufficient_history: body.insufficient_history };
+  }
+
   // Finding history
   async projectFindings(key: string, query: ProjectFindingsQuery = {}, page: PageRequest = {}): Promise<ProjectFindingsPage> {
     const body = await this.request<unknown>("GET", `/projects/${seg(key)}/findings`, {

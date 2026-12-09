@@ -307,6 +307,16 @@ export interface FindingHistoryEntry {
   review: ProjectException | null;
 }
 
+export interface RemediationEntry extends FindingHistoryEntry {
+  owners: string[];
+  remediation: { started_at: string | null; due_at: string | null; age_days: number | null; overdue: boolean | null; state: string };
+}
+export interface RemediationPage extends Page<RemediationEntry> {
+  pending: boolean;
+  insufficient_history: number;
+  unowned: number;
+}
+
 export interface ProjectFindingsPage extends Page<FindingHistoryEntry> {
   /** True while scans of the project still wait for history processing. */
   pending: boolean;

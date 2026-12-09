@@ -52,7 +52,10 @@ function projectDashboard(gap: PostureGap | null, posture: ScanSummary = FULL): 
 function renderOverview(user: User, gap: PostureGap | null, canMaintain = false, putResponse?: () => Response) {
   // Once a PUT succeeded, the chosen scan is the posture scan, as the server would answer.
   let chosen = false;
-  const { client, fetchSpy } = fakeClient((_url, init) => {
+  const { client, fetchSpy } = fakeClient((url, init) => {
+    if (url.pathname.endsWith("/remediation")) {
+      return jsonResponse({ items: [], total: 0, pending: false, unowned: 0, insufficient_history: 0 });
+    }
     if (init.method === "PUT") {
       const response = putResponse ? putResponse() : jsonResponse({ key: "demo", name: "Demo" });
       chosen = response.ok;

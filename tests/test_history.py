@@ -445,3 +445,37 @@ class OwnershipTests(HistoryCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class RemediationApiTests(HistoryCase):
+    def test_policy_and_project_isolation(self):
+        path = "/projects/demo/remediation-policy"
+        self.assertEqual(self.ok("GET", path), {"windows": {}})
+        self.ok("PUT", path, json={"windows": {"high": 1, "medium": 1, "low": 1}})
+        self.assertEqual(self.ok("GET", path)["windows"]["high"], 1)
+        self.project("other", "Other")
+        self.assertEqual(self.ok("GET", "/projects/other/remediation-policy"), {"windows": {}})
+        _, alice = self.user("alice")
+        self.ok("GET", path, alice, status=404)
+        self.ok("GET", "/projects/demo/remediation", alice, status=404)
+        self.ok("PUT", path, alice, status=404, json={"windows": {}})
+        self.ok("PUT", path, status=422, json={"windows": {"high": True}})
+
+    def test_owner_filter_and_incomplete_scan(self):
+        self.ok("PUT", "/projects/demo/remediation-policy",
+                json={"windows": {level: 1 for level in ("critical", "high", "medium", "low", "info", "unknown")}})
+        self.send(owned_report(), at=moment(-60))
+        result = self.ok("GET", "/projects/demo/remediation?page_size=500")
+        self.assertGreater(result["total"], 0)
+        owned = next(item for item in result["items"] if item["owners"])
+        from urllib.parse import quote
+        filtered = self.ok("GET", "/projects/demo/remediation?owner=" + quote(owned["owners"][0]))
+        self.assertGreater(filtered["total"], 0)
+        self.assertTrue(all(owned["owners"][0] in item["owners"] for item in filtered["items"]))
+        unowned = self.ok("GET", "/projects/demo/remediation?owner=none")
+        self.assertTrue(all(not item["owners"] for item in unowned["items"]))
+        self.send(report("r2", drop={"B323"}, errors=[{"reason": "timeout", "producer": "bandit"}]), at=moment(1))
+        missing = self.ok("GET", "/projects/demo/remediation?page_size=500")
+        row = next(item for item in missing["items"] if item["fingerprint"] == B323)
+        self.assertEqual(row["status"], "unverified")
+        self.assertTrue(row["remediation"]["overdue"])

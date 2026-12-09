@@ -179,7 +179,9 @@ describe("scan coverage marker", () => {
   it("marks the latest scan on the project overview", async () => {
     const latest = summary(1, { coverage_complete: false });
     const project = { key: "demo", name: "Demo", repository_url: null, default_branch: "main", latest_scan: latest, role: "viewer" } satisfies Project;
-    const { client } = fakeClient(() => jsonResponse({ ...breakdown, project: "demo", latest_scan: latest, recent_scans: [latest] }));
+    const { client } = fakeClient((url) => url.pathname.endsWith("/remediation")
+      ? jsonResponse({ items: [], total: 0, pending: false, unowned: 0, insufficient_history: 0 })
+      : jsonResponse({ ...breakdown, project: "demo", latest_scan: latest, recent_scans: [latest] }));
     render(
       <MemoryRouter initialEntries={["/projects/demo"]}>
         <AuthProvider client={client} initialUser={MEMBER}>

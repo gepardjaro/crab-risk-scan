@@ -1,6 +1,7 @@
 """Projects, members, scan uploads, exceptions, project jobs and schedules."""
 import json
 import re
+from datetime import timezone
 
 from fastapi import APIRouter, Depends, Query, Request, Response
 from fastapi.concurrency import run_in_threadpool
@@ -8,11 +9,11 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import delete, select
 
-from . import history, posture, service
+from . import history, posture, service, remediation_deadlines
 from .api_scans import choices
 from .auth import (Paging, Principal, get_db, get_principal, load_project, project_role, require_admin,
                    require_session, visible_projects)
-from .db import FindingHistory, HistoryStream, Job, Membership, Project, ProjectException, Scan, Schedule, User, utcnow
+from .db import Finding, RemediationPolicy, FindingHistory, HistoryStream, Job, Membership, Project, ProjectException, Scan, Schedule, User, utcnow
 from .service import ApiError, iso
 
 router = APIRouter()
@@ -380,6 +381,88 @@ def get_finding_history(key: str, fingerprint: str, db=Depends(get_db),
 
 def review_item(row):
     return None if row is None else service.exception_item(row)
+
+
+# Remediation ----------------------------------------------------------------------------------
+
+@router.get("/projects/{key}/remediation-policy")
+def get_remediation_policy(key: str, db=Depends(get_db), principal: Principal = Depends(get_principal)):
+    project = load_project(db, principal, key)
+    policy = db.get(RemediationPolicy, project.id)
+    return {"windows": policy.windows if policy else {}}
+
+
+@router.put("/projects/{key}/remediation-policy")
+def put_remediation_policy(key: str, body: dict, db=Depends(get_db),
+                           principal: Principal = Depends(get_principal)):
+    require_session(principal)
+    project = load_project(db, principal, key, "maintainer")
+    try:
+        if set(body) != {"windows"}:
+            raise ValueError("expected windows")
+        windows = remediation_deadlines.validate_windows(body["windows"])
+    except ValueError as exc:
+        raise ApiError(422, str(exc)) from None
+    service.lock_project(db, project.id)
+    policy = db.get(RemediationPolicy, project.id)
+    if policy is None:
+        db.add(RemediationPolicy(project_id=project.id, windows=windows))
+    else:
+        policy.windows = windows
+    db.commit()
+    return {"windows": windows}
+
+
+@router.get("/projects/{key}/remediation")
+def list_remediation(key: str, owner: str | None = Query(None, max_length=256),
+                     state: str | None = Query(None, max_length=32),
+                     paging: Paging = Depends(), db=Depends(get_db),
+                     principal: Principal = Depends(get_principal)):
+    project = load_project(db, principal, key)
+    if state is not None and state not in ("overdue", "within_window", "reviewed",
+                                          "insufficient_history", "not_configured"):
+        raise ApiError(422, "invalid remediation state")
+    pending = history.refresh(db, project.id)
+    policy = db.get(RemediationPolicy, project.id)
+    windows = policy.windows if policy else {}
+    now = utcnow().replace(tzinfo=timezone.utc)
+    # First occurrence mirrors history.present_findings. Ownership comes from the
+    # last observed scan, not the current checkout or an unrelated project.
+    stmt = history_rows(project, FindingHistory.status.in_(("open", "unverified")))
+    items, total, insufficient, unowned = [], 0, 0, 0
+    offset = (paging.page - 1) * paging.size
+    last_id = None
+    # Keyset batches keep the per-request memory bounded even for large projects.
+    stmt = stmt.order_by(None).order_by(FindingHistory.id)
+    while True:
+        batch_stmt = stmt if last_id is None else stmt.where(FindingHistory.id > last_id)
+        rows = db.execute(batch_stmt.limit(200)).all()
+        if not rows:
+            break
+        last_id = rows[-1][0].id
+        reviews = service.project_exceptions(db, project.id, {row.fingerprint for row, _ in rows})
+        scan_ids = {row.last_seen_scan_id for row, _ in rows}
+        fingerprints = {row.fingerprint for row, _ in rows}
+        owners_by_key = {}
+        for sid, fp, names in db.execute(select(Finding.scan_id, Finding.fingerprint, Finding.owners)
+                .where(Finding.project_id == project.id, Finding.scan_id.in_(scan_ids),
+                       Finding.fingerprint.in_(fingerprints)).order_by(Finding.position)):
+            owners_by_key.setdefault((sid, fp), (names or "").splitlines())
+        for row, stream in rows:
+            names = [name for name in owners_by_key.get((row.last_seen_scan_id, row.fingerprint), []) if name]
+            if owner is not None and (bool(names) if owner.lower() == "none" else owner.lower() not in names):
+                continue
+            entry = history.entry(row, stream, review_item(reviews.get(row.fingerprint)))
+            sla = remediation_deadlines.deadline(entry, windows, now, pending=pending)
+            insufficient += sla["state"] == "insufficient_history"
+            unowned += not names
+            if state is not None and sla["state"] != state:
+                continue
+            if offset <= total < offset + paging.size:
+                items.append({**entry, "owners": names, "remediation": sla})
+            total += 1
+    return {"items": items, "total": total, "pending": pending,
+            "insufficient_history": insufficient, "unowned": unowned}
 
 
 # Exceptions -----------------------------------------------------------------------------------
