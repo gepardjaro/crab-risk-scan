@@ -5,6 +5,7 @@ import type { ExceptionInput, Finding, FindingHistoryEntry, FindingOwnership, Hi
 import { useAuth } from "../auth/AuthContext";
 import { findingLocation, formatDate } from "../lib/format";
 import { useAsync } from "../lib/useAsync";
+import { DependencyPathsSection } from "./DependencyPaths";
 import { TriageForm } from "./TriageForm";
 import { Empty, ExternalLink, Loading, SeverityBadge, StatusBadge, useAction, ErrorMessage, confirmAction } from "./ui";
 
@@ -228,6 +229,7 @@ export function FindingDetail({ finding, canTriage, project, streamId = null, on
           <span className="mono small">{finding.fingerprint}</span>
         </Row>
       </dl>
+      {finding.dependency_paths ? <DependencyPathsSection evidence={finding.dependency_paths} /> : null}
       {finding.exception ? (
         <section className="card inset" aria-label="Current exception">
           <h3>Current exception</h3>

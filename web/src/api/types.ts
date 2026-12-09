@@ -203,6 +203,28 @@ export interface FindingException {
   justification?: Justification | null;
 }
 
+export interface DependencyPathNode {
+  ref: string;
+  name: string;
+  version: string | null;
+}
+
+export type DependencyPathStatus =
+  | "available"
+  | "truncated"
+  | "no_root"
+  | "unmatched_component"
+  | "ambiguous_component"
+  | "no_path"
+  | "not_supplied";
+
+/** Installed-component paths from the manifest's root to the package (scan --dependency-graph). */
+export interface DependencyPaths {
+  /** Unknown tokens from newer reports are kept as strings. */
+  status: DependencyPathStatus | string;
+  paths: DependencyPathNode[][];
+}
+
 export interface Finding {
   fingerprint: string;
   producer: string;
@@ -242,6 +264,8 @@ export interface Finding {
   /** False for a credential finding without a credential identity; absent from older servers. */
   exception_eligible?: boolean;
   ownership?: FindingOwnership;
+  /** Absent from reports scanned without --dependency-graph. */
+  dependency_paths?: DependencyPaths;
 }
 
 export interface CompareResult {
