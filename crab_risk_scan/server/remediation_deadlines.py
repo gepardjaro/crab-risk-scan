@@ -32,6 +32,8 @@ def deadline(entry, windows, now, *, pending=False):
     An active review suspends overdue classification but not the underlying age.
     Expiry is inclusive through the specified UTC calendar date.
     """
+    if now.tzinfo is None:
+        raise ValueError("now must include a timezone")
     now = now.astimezone(timezone.utc)
     result = {"started_at": None, "due_at": None, "age_days": None,
               "overdue": None, "state": "insufficient_history"}

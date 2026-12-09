@@ -353,6 +353,16 @@ export class ApiClient {
     return this.download(`/scans/${seg(id)}/sbom`, undefined, `scan-${id}-sbom.cdx.json`);
   }
 
+  remediationPolicy(key: string): Promise<{ windows: Record<string, number> }> {
+    return this.request("GET", `/projects/${seg(key)}/remediation-policy`);
+  }
+  setRemediationPolicy(key: string, windows: Record<string, number>): Promise<{ windows: Record<string, number> }> {
+    return this.request("PUT", `/projects/${seg(key)}/remediation-policy`, { body: { windows } });
+  }
+  remediation(key: string, owner: string, state: string, page: number): Promise<import("./types").RemediationPage> {
+    return this.request("GET", `/projects/${seg(key)}/remediation`, { query: { owner: owner || undefined, state: state || undefined, page } });
+  }
+
   // Finding history
   async projectFindings(key: string, query: ProjectFindingsQuery = {}, page: PageRequest = {}): Promise<ProjectFindingsPage> {
     const body = await this.request<unknown>("GET", `/projects/${seg(key)}/findings`, {
