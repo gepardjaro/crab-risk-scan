@@ -225,6 +225,33 @@ export interface DependencyPaths {
   paths: DependencyPathNode[][];
 }
 
+/** One statically observed first-party call of an affected symbol. */
+export interface ReachabilityCall {
+  symbol: string;
+  path: string;
+  line: number;
+  /** 1-based character column. */
+  column: number;
+}
+
+export type ReachabilityStatus = "observed" | "not_observed" | "unknown";
+
+/** Python advisory reachability evidence (scan --advisory-symbols). */
+export interface Reachability {
+  /** Unknown tokens from newer reports are kept as strings. */
+  status: ReachabilityStatus | string;
+  analysis: string;
+  /** Directory of the finding's manifest; null without a manifest. */
+  scope: string | null;
+  files: number;
+  metadata: { source: string; as_of: string; advisories: string[] } | null;
+  symbols: string[];
+  symbol_count: number;
+  calls: ReachabilityCall[];
+  call_count: number;
+  reasons: string[];
+}
+
 export interface Finding {
   fingerprint: string;
   producer: string;
@@ -266,6 +293,8 @@ export interface Finding {
   ownership?: FindingOwnership;
   /** Absent from reports scanned without --dependency-graph. */
   dependency_paths?: DependencyPaths;
+  /** Absent from reports scanned without --advisory-symbols. */
+  reachability?: Reachability;
 }
 
 export interface CompareResult {

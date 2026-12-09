@@ -867,7 +867,7 @@ def add_cli(subparsers):
 
 def run_ci(args):
     """`crab-risk-scan ci` handler."""
-    from . import pipeline
+    from . import pipeline, reachability
     from .integrity import IntegrityError
 
     for stream in (sys.stdout, sys.stderr):
@@ -897,6 +897,10 @@ def run_ci(args):
             and Path(args.directory).resolve().is_relative_to(Path(platform.workspace).resolve())):
         # Monorepo jobs scan a subdirectory; CODEOWNERS and service paths are relative to the checkout.
         args.ownership_root = Path(platform.workspace)
+    symbols = getattr(args, "advisory_symbols", None)
+    if symbols is not None and platform.workspace and reachability.inside(symbols, platform.workspace):
+        # The whole checkout is untrusted in CI, not only the scanned subdirectory.
+        parser.error(reachability.MESSAGE)
     try:
         options = pipeline.options_from_args(args)
     except IntegrityError as exc:

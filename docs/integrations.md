@@ -199,6 +199,8 @@ Use a connected staging host for both engine installation and `crab-risk-scan db
 
 With DIRECTORY, OSV downloads only the ecosystems whose lockfiles are detected. Without it, the defaults are npm, PyPI, crates.io, Go, Maven, NuGet, RubyGems, Packagist, Pub and Hex. Transfer the entire cache to trusted storage outside the checkout. Select it on the offline host with `--cache-dir DIR` or `CRAB_CACHE_DIR`; an empty mount over a prepared image cache hides its data. An installed applicable engine that lacks its required offline database is `failed` with reason `database_missing`, not skipped even in `auto`.
 
+`db update` does not provide advisory symbol metadata for [Python reachability evidence](reporting.md#dependency-reachability-python); supply that file separately with `--advisory-symbols`.
+
 ## Saved-report imports
 
 Flags are repeatable and keep their command-line order. Imports have origin `report` and status `imported` unless the report exposes a problem. Keep report files outside the scanned directory.
