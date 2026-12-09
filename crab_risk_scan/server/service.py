@@ -83,8 +83,23 @@ def chunks(values):
 
 # Upload validation ----------------------------------------------------------------------------
 
+def unicode_text(value):
+    """True when UTF-8 can encode `value`; JSON escapes such as \\ud800 decode to lone surrogates it cannot."""
+    try:
+        value.encode("utf-8")
+    except UnicodeEncodeError:
+        return False
+    return True
+
+
 def check_document_size(name, document, limit):
-    if document_size(document) > limit:
+    """Reject documents over `limit` bytes or holding lone surrogates. `name` is a server literal, so the
+    message never echoes input; the document is encoded once for both checks."""
+    try:
+        size = document_size(document)
+    except UnicodeEncodeError:
+        raise ApiError(422, f"{name} contains a lone surrogate escape, which is not valid Unicode") from None
+    if size > limit:
         raise ApiError(413, f"{name} exceeds the {limit // (1024 * 1024)} MiB limit")
 
 
@@ -116,6 +131,10 @@ def validate_ci(ci):
     platform, run_url = ci.get("platform"), ci.get("run_url")
     if platform is not None and (not isinstance(platform, str) or len(platform) > 64):
         raise ApiError(422, "ci.platform must be a string of at most 64 characters")
+    if isinstance(platform, str) and not unicode_text(platform):
+        raise ApiError(422, "ci.platform must be valid Unicode")
+    if isinstance(run_url, str) and not unicode_text(run_url):
+        raise ApiError(422, "ci.run_url must be valid Unicode")
     if run_url is not None and not http_url(run_url):
         raise ApiError(422, "ci.run_url must be an http or https URL")
     return {"platform": platform, "run_url": run_url}
@@ -713,7 +732,8 @@ def bounded_log(log):
         return None
     if not isinstance(log, str):
         raise ApiError(422, "log must be a string")
-    return log[-LOG_LIMIT:]
+    # Keep the tail; lone surrogates (from JSON escapes such as \ud800) become "?" so the log can be stored.
+    return log[-LOG_LIMIT:].encode("utf-8", "replace").decode("utf-8")
 
 
 def requeue_expired(db, now=None):
