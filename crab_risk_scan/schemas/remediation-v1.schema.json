@@ -1,0 +1,65 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/jarhu/crab-risk-scan/schemas/remediation-v1.schema.json",
+  "title": "CRAB dependency remediation worklist, version 1",
+  "type": "object", "additionalProperties": false,
+  "required": ["remediation_version", "target", "revision", "policy", "incomplete", "packages"],
+  "properties": {
+    "remediation_version": {"const": 1}, "target": {"type": "string"},
+    "revision": {"$ref": "report-v3.schema.json#/$defs/nullableIdentifier"},
+    "policy": {"$ref": "report-v3.schema.json#/$defs/policy"}, "incomplete": {"type": "boolean"},
+    "packages": {"type": "array", "items": {"$ref": "#/$defs/packageWork"}}
+  },
+  "$defs": {
+    "packageWork": {
+      "type": "object", "additionalProperties": false,
+      "required": ["manifest", "package", "parent_upgrade", "dependency_paths", "changes"],
+      "properties": {
+        "manifest": {"type": "string", "minLength": 1}, "package": {"$ref": "report-v3.schema.json#/$defs/package"},
+        "parent_upgrade": {"const": "not_verified"}, "dependency_paths": {"$ref": "#/$defs/paths"},
+        "changes": {"type": "array", "minItems": 1, "items": {"$ref": "#/$defs/change"}}
+      }
+    },
+    "paths": {
+      "type": "object", "additionalProperties": false, "required": ["status", "paths"],
+      "properties": {
+        "status": {"enum": ["available", "truncated", "no_root", "unmatched_component", "ambiguous_component", "no_path", "not_supplied"]},
+        "paths": {"type": "array", "maxItems": 8, "items": {"type": "array", "minItems": 2, "maxItems": 32,
+          "items": {"type": "object", "additionalProperties": false, "required": ["ref", "name", "version"],
+            "properties": {"ref": {"type": "string"}, "name": {"type": "string"}, "version": {"type": ["string", "null"]}}}}}
+      }
+    },
+    "change": {
+      "type": "object", "additionalProperties": false, "required": ["status", "reported_version", "reasons", "advisories"],
+      "properties": {
+        "status": {"enum": ["known_fixed_package_version", "manual_review"]},
+        "reported_version": {"$ref": "report-v3.schema.json#/$defs/nullableIdentifier"},
+        "reasons": {"type": "array", "uniqueItems": true, "items": {"enum": ["missing_fixed_version", "conflicting_fixed_versions",
+          "trivy_release_line_unknown", "unconfirmed_upgrade", "merged_inputs", "malicious_package"]}},
+        "advisories": {"type": "array", "minItems": 1, "items": {"type": "object", "additionalProperties": false,
+          "required": ["ids", "findings"], "properties": {
+            "ids": {"type": "array", "minItems": 1, "items": {"$ref": "report-v3.schema.json#/$defs/identifier"}},
+            "findings": {"type": "array", "minItems": 1, "items": {"$ref": "#/$defs/finding"}}
+          }}}
+      },
+      "if": {"properties": {"status": {"const": "known_fixed_package_version"}}},
+      "then": {"properties": {"reported_version": {"type": "string"}, "reasons": {"maxItems": 0}}},
+      "else": {"properties": {"reasons": {"minItems": 1}}}
+    },
+    "finding": {
+      "type": "object", "additionalProperties": false,
+      "required": ["fingerprint", "group_id", "producer", "rule", "aliases", "original_severity", "severity", "path", "suppressed", "inputs", "package"],
+      "properties": {
+        "package": {"$ref": "report-v3.schema.json#/$defs/package"},
+        "fingerprint": {"$ref": "report-v3.schema.json#/$defs/fingerprint"},
+        "group_id": {"anyOf": [{"$ref": "report-v3.schema.json#/$defs/fingerprint"}, {"type": "null"}]},
+        "producer": {"$ref": "report-v3.schema.json#/$defs/identifier"}, "rule": {"$ref": "report-v3.schema.json#/$defs/identifier"},
+        "aliases": {"type": "array", "items": {"$ref": "report-v3.schema.json#/$defs/identifier"}},
+        "severity": {"$ref": "report-v3.schema.json#/$defs/level"}, "original_severity": {"$ref": "report-v3.schema.json#/$defs/identifier"},
+        "path": {"type": ["string", "null"]}, "suppressed": {"type": "boolean"}, "new": {"type": "boolean"},
+        "inputs": {"type": "array", "items": {"type": "integer", "minimum": 1}},
+        "fixed_version": {"$ref": "report-v3.schema.json#/$defs/identifier"}
+      }
+    }
+  }
+}

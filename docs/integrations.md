@@ -131,6 +131,8 @@ CRAB validates metadata, stored blob digests where available and decoded layer D
 
 Platforms: `linux-x86_64`, `linux-aarch64`, `darwin-x86_64`, `darwin-arm64`, `windows-x86_64`. Digests come from the GitHub release asset `digest` metadata. The PSScriptAnalyzer nupkg has no GitHub digest. Its SHA-256 was recorded after the file matched the PowerShell Gallery SHA-512 package hash.
 
+Bandit 1.9.4 replaced 1.8.6 because some checks on Python 3.14 silently lost findings in 1.8.6. A zero exit status alone is not evidence that an engine produced the expected findings; keep positive fixtures when updating the lock.
+
 Pip engine requirement files select exact wheel versions and allowed SHA-256 hashes. Hash validation does not check whether the wheels' dependency declarations agree, so release qualification runs `pip check` in each engine environment of the scanner image. To update Bandit, change its `version` and `package` in the lock file, then regenerate its file from a one-line input holding the package pin:
 
 ```sh
@@ -255,6 +257,12 @@ Credential findings (all `secrets` findings and Bandit B105, B106 and B107) matc
 
 `--fail-on LEVEL|none` overrides only the severity threshold, not the independent gates. By default every unsuppressed finding (including `kind: review`) fails. Set `include_review` to `false` to keep review findings visible but exclude them from gates. `crab-risk-scan gate REPORT.json [--policy ...]` re-evaluates a saved report. Exit status is 2 when the report has errors, 1 when the policy fails and 0 otherwise.
 
+### Credential identity
+
+All `secrets` findings and Bandit B105, B106 and B107 need a stable project key **and** readable, exact flagged lines to carry an exception. Generate 32 random bytes per project; store the 64 hexadecimal characters as `CRAB_CREDENTIAL_KEY` in the trusted scanner environment. Keep the key out of repositories, policy files and artifacts. The report carries `credential_identity: hmac-sha256-v1` when CRAB can establish identity, not the key or source line. A missing or malformed key or unreadable source leaves a tracking fingerprint: even a saved exception does not suppress it, and a new-only gate cannot treat it as unchanged.
+
+Use the same key on every scanner producing comparable reports for that project. If the key changes, re-review exceptions and establish a new baseline. With comparable producer coverage, comparing an older keyed scan to a scan without that key can report the old credential as `fixed` (history: `resolved`) and the same credential as `new`. Do not accept that as evidence of removal. See [the comparison limitation](https://github.com/jarhu/crab-risk-scan/issues/195) and [migration instructions](roadmap.md#upgrading-stored-scans-and-exceptions).
+
 When `scan` or `gate` exits 2 because the report has errors, stderr gets `crab-risk-scan scan: incomplete: N errors` (or `gate:`) and one `  LOCATION: REASON` line per error, at most 20, then `  ... and K more`. LOCATION is the file path, `input N (PRODUCER)` or the producer. Control characters become `?` and each field is cut to 256 characters. Stdout is unchanged. `ci` adds the same lines to its summary.
 
 ## Reason identifiers
@@ -285,7 +293,7 @@ A local file that a built-in check cannot parse gives an error, and a `container
 
 ## Pinch parsers
 
-Install `python -m pip install '.[pinch]'` from the trusted scanner checkout. PostgreSQL parsing uses SQLFluff 4.2.0. For Mojo, pass the absolute path to a compiled trusted grammar with `--mojo-grammar`. CI builds commit `99fe918e69f087f910ef3b11eba31eb0d7e54edf` of HerringtonDarkholme/tree-sitter-mojo and uses py-tree-sitter 0.25.2. Keep the library outside the scanned snapshot. Unsupported syntax gives exit 2 for eligible files. A missing parser or grammar is recorded as skipped in `parser_coverage`, and fails the scan only with `--engines all`.
+Install `python -m pip install '.[pinch]'` from the trusted scanner checkout. PostgreSQL parsing uses SQLFluff 4.2.0. For Mojo, pass the absolute path to a compiled trusted grammar with `--mojo-grammar`. CI builds commit `99fe918e69f087f910ef3b11eba31eb0d7e54edf` of HerringtonDarkholme/tree-sitter-mojo and uses py-tree-sitter 0.25.2. Keep the library outside the scanned snapshot. Malformed Mojo produces a scan error. SQL the PostgreSQL dialect cannot fully read yields partial coverage; it produces an error only with `--engines all`. A missing parser or grammar is recorded as skipped in `parser_coverage`, and fails the scan only with `--engines all`.
 
 ```sh
 cc -O2 -fPIC -Isrc -c src/parser.c -o parser.o
@@ -297,7 +305,7 @@ c++ -shared parser.o scanner.o -o mojo.so
 
 | Risk | Detail |
 |---|---|
-| Inline suppressions | ShellCheck `# shellcheck disable=`, Checkov `checkov:skip=` comments and PowerShell `SuppressMessageAttribute` in the target still suppress results. None of these engines has a flag to ignore them. Bandit `# nosec`, Opengrep `nosemgrep` and `gitleaks:allow` are ignored. |
+| Inline suppressions | ShellCheck `# shellcheck disable=`, Checkov `checkov:skip=` comments and PowerShell `SuppressMessageAttribute` in the target still suppress results. The pinned PSScriptAnalyzer supports `-IncludeSuppressed`, but CRAB’s exporter does not request those records ([#127](https://github.com/jarhu/crab-risk-scan/issues/127)). Bandit `# nosec`, Opengrep `nosemgrep` and `gitleaks:allow` are ignored. |
 | Ignore files in the target | The orchestrated Gitleaks run sets `--gitleaks-ignore-path` to its private working directory rather than the checkout. Saved-report coverage depends on how its producer was invoked. |
 | Directory-scoped configuration | Checkov 3.2.495 adds `DIR/.checkov.yaml` to its config search only when `--directory` appears as a separate argument. CRAB passes `--directory=DIR` instead. This relies on Checkov internals. Review this, and any new configuration discovery in other engines, before updating the lock file. |
 | Engine parsers | Engines parse untrusted files. Process isolation limits configuration, environment and time. It does not sandbox file system or network access. Use the container image with `--network none` for strong isolation. |
