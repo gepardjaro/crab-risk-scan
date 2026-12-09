@@ -581,6 +581,32 @@ class FindingTests(ServerCase):
         self.assertEqual([row["fingerprint"] for row in rows], [secret["fingerprint"]])
         self.assertFalse(rows[0]["suppressed"])
 
+    def test_findings_report_exception_eligibility(self):
+        items = {f["rule"]: f for f in self.findings()["items"]}
+        self.assertIs(items["aws-access-token"]["exception_eligible"], True)
+        self.assertIs(items["G204"]["exception_eligible"], True)
+        base_id = self.upload()["id"]
+        report = fixture()
+        secret = next(f for f in report["findings"] if f["category"] == "secrets")
+        secret.pop("credential_identity")
+        secret["fingerprint"] = "c" * 64
+        # A Bandit hard-coded password rule is a credential finding outside the secrets category.
+        password = dict(next(f for f in report["findings"] if f["producer"] == "bandit"),
+                        rule="B105", cwe=["CWE-259"], fingerprint="d" * 64)
+        password.pop("help_uri", None)
+        report["findings"].append(password)
+        head = self.upload(report=report)["id"]
+        rows = self.ok("GET", f"/scans/{head}/findings?category=secrets")["items"]
+        self.assertEqual([(r["fingerprint"], r["exception_eligible"]) for r in rows], [("c" * 64, False)])
+        rows = {r["rule"]: r["exception_eligible"] for r in self.ok("GET", f"/scans/{head}/findings?category=sast")["items"]
+                if r["producer"] == "bandit"}
+        self.assertEqual(rows, {"B323": True, "B105": False})
+        expected = [("c" * 64, False), ("d" * 64, False)]
+        result = self.ok("GET", f"/scans/{head}/compare?base={base_id}")
+        self.assertEqual(sorted((f["fingerprint"], f["exception_eligible"]) for f in result["new"]), expected)
+        result = self.ok("GET", f"/scans/{base_id}/compare?base={head}")
+        self.assertEqual(sorted((f["fingerprint"], f["exception_eligible"]) for f in result["unverified"]), expected)
+
     def test_exceptions_round_trip_and_export(self):
         secret = fingerprint("aws-access-token")
         body = {"status": "accepted", "reason": "Rotated", "expires": "2999-01-01", "ticket": "SEC-1"}

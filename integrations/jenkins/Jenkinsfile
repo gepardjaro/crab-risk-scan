@@ -6,6 +6,11 @@
 //
 // Connected mode: set CRAB_SERVER_URL and CRAB_PROJECT, and store a CRAB API token with the
 // scan:upload scope as a "Secret text" credential named by CRAB_TOKEN_CREDENTIAL.
+//
+// Credential exceptions: store the project's CRAB_CREDENTIAL_KEY (64 hexadecimal characters) as a
+// "Secret text" credential and set CRAB_CREDENTIAL_KEY_CREDENTIAL to its ID. The scan stage binds it in
+// standalone and connected mode. Left empty, scans run without a key and credential findings get no
+// identity, so exceptions never suppress them.
 
 def shellQuote(String value) {
     return "'" + value.replace("'", "'\"'\"'") + "'"
@@ -38,6 +43,8 @@ pipeline {
         CRAB_SERVER_URL = ''
         CRAB_PROJECT = ''
         CRAB_TOKEN_CREDENTIAL = 'crab-token'
+        // Empty means no key. Set to the ID of a Secret text credential holding CRAB_CREDENTIAL_KEY.
+        CRAB_CREDENTIAL_KEY_CREDENTIAL = ''
     }
 
     stages {
@@ -58,12 +65,15 @@ pipeline {
                     // A stale results folder in a persistent workspace would be scanned as plain files.
                     dir(env.CRAB_RESULTS) { deleteDir() }
                     def status = 0
+                    def bindings = []
+                    if (env.CRAB_SERVER_URL) {
+                        bindings += [string(credentialsId: env.CRAB_TOKEN_CREDENTIAL, variable: 'CRAB_TOKEN')]
+                    }
+                    if (env.CRAB_CREDENTIAL_KEY_CREDENTIAL) {
+                        bindings += [string(credentialsId: env.CRAB_CREDENTIAL_KEY_CREDENTIAL, variable: 'CRAB_CREDENTIAL_KEY')]
+                    }
                     docker.image(env.CRAB_IMAGE).inside(crabContainerArgs()) {
-                        if (env.CRAB_SERVER_URL) {
-                            withCredentials([string(credentialsId: env.CRAB_TOKEN_CREDENTIAL, variable: 'CRAB_TOKEN')]) {
-                                status = sh(script: command, returnStatus: true)
-                            }
-                        } else {
+                        withCredentials(bindings) {
                             status = sh(script: command, returnStatus: true)
                         }
                     }

@@ -187,8 +187,8 @@ class ActionShellTests(unittest.TestCase):
             log = tmp_path / "docker.log"
             write_stub(bin_dir, "docker", 'for a in "$@"; do printf "%s\\n" "$a"; done >> "$DOCKER_LOG"\n'
                                           'printf "%s\\n" "--end--" >> "$DOCKER_LOG"\n')
-            inputs = {name: "" for name in re.findall(r"^        (INPUT_\w+|CRAB_TOKEN): ", read(TEMPLATES[1]),
-                                                      re.MULTILINE)}
+            inputs = {name: "" for name in re.findall(r"^        (INPUT_\w+|CRAB_TOKEN|CRAB_CREDENTIAL_KEY): ",
+                                                      read(TEMPLATES[1]), re.MULTILINE)}
             env = {**os.environ, **inputs}
             env.update(PATH=str(bin_dir) + os.pathsep + os.environ["PATH"], DOCKER_LOG=str(log),
                        GITHUB_WORKSPACE=shell_path(workspace), RUNNER_TEMP=shell_path(runner_temp),
@@ -308,6 +308,24 @@ class ActionShellTests(unittest.TestCase):
         result, calls, _, _ = self.run_action({"INPUT_NETWORK_POLICY": "/nonexistent/network-policy.json"})
         self.assertEqual((result.returncode, calls), (2, []))
 
+    def test_credential_key_reaches_only_the_scan_by_name_offline_and_connected(self):
+        key = "11" * 32
+        connected = {"INPUT_SERVER_URL": "https://crab.example.invalid", "INPUT_PROJECT": "demo",
+                     "CRAB_TOKEN": "test"}
+        for mode, extra in (("offline", {}), ("connected", connected)):
+            for value in (key, ""):
+                with self.subTest(mode=mode, key=bool(value)):
+                    result, calls, _, _ = self.run_action({**extra, "INPUT_UPDATE_DB": "true",
+                                                           "CRAB_CREDENTIAL_KEY": value})
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    db, scan = calls
+                    self.assertEqual("--network" in scan, mode == "offline")
+                    pairs = [scan[i + 1] for i, arg in enumerate(scan) if arg == "-e"]
+                    self.assertEqual("CRAB_CREDENTIAL_KEY" in pairs, bool(value))
+                    self.assertNotIn("CRAB_CREDENTIAL_KEY", db)
+                    for text in ("\n".join(db + scan), result.stdout, result.stderr):
+                        self.assertNotIn(key, text)
+
 
 class AzureTemplateTests(unittest.TestCase):
     def test_required_upload_error_fails_with_diagnostics(self):
@@ -364,6 +382,41 @@ class AzureTemplateTests(unittest.TestCase):
             self.assertEqual([p.name for p in victim.iterdir()], ["host.sarif"])
 
 
+    def test_credential_key_reaches_only_the_scan_by_name_offline_and_connected(self):
+        bash = posix_bash()
+        if not bash:
+            self.skipTest("POSIX bash not available")
+        script = block_after(read(TEMPLATES[0]), r"^      script: \|$", 8)
+        self.assertIn("CRAB_CREDENTIAL_KEY: $(${{ parameters.credentialKeyVariable }})", read(TEMPLATES[0]))
+        key = "11" * 32
+        for mode, server in (("offline", ""), ("connected", "https://crab.example.invalid")):
+            for case, value, forwarded in (("set", key, True), ("unset", "", False),
+                                           ("macro", "$(CRAB_CREDENTIAL_KEY)", False)):
+                with self.subTest(mode=mode, key=case), tempfile.TemporaryDirectory() as tmp:
+                    root = Path(tmp)
+                    log = root / "docker.log"
+                    write_stub(root, "docker", 'for a in "$@"; do printf "%s\\n" "$a"; done >> "$DOCKER_LOG"\n'
+                                               'printf "%s\\n" "--end--" >> "$DOCKER_LOG"\n'
+                                               'echo "{}" > "$CRAB_RESULTS/report.json"\n')
+                    env = dict(os.environ, PATH=str(root) + os.pathsep + os.environ["PATH"], CRAB_TOKEN="",
+                               CRAB_RESULTS=shell_path(root / "results"), AGENT_TEMPDIRECTORY=shell_path(root),
+                               BUILD_SOURCESDIRECTORY=shell_path(root), CRAB_CACHE="", CRAB_PATH=".",
+                               CRAB_ENGINES="none", CRAB_ANNOTATIONS="0", CRAB_UPDATE_DB="True", CRAB_POLICY="",
+                               CRAB_EXCEPTIONS="", CRAB_FAIL_ON="", CRAB_SBOM="False", CRAB_SERVER_URL=server,
+                               CRAB_REQUIRE_UPLOAD="False", CRAB_PROJECT="demo", CRAB_IMAGE="scanner",
+                               DOCKER_LOG=str(log), CRAB_CREDENTIAL_KEY=value)
+                    run = subprocess.run([bash, "-c", script], cwd=root, env=env, capture_output=True, text=True,
+                                         timeout=60)
+                    self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+                    db, scan = [call.splitlines() for call in log.read_text().split("--end--\n")[:-1]]
+                    self.assertEqual("--network" in scan, mode == "offline")
+                    pairs = [scan[i + 1] for i, arg in enumerate(scan) if arg == "-e"]
+                    self.assertEqual("CRAB_CREDENTIAL_KEY" in pairs, forwarded)
+                    self.assertEqual("CRAB_TOKEN" in pairs, mode == "connected")
+                    self.assertNotIn("CRAB_CREDENTIAL_KEY", db)
+                    for text in (log.read_text(), run.stdout, run.stderr):
+                        self.assertNotIn(key, text)
+
     def test_sources_are_mounted_read_only(self):
         text = read(TEMPLATES[0])
         self.assertIn('-v "$BUILD_SOURCESDIRECTORY:$BUILD_SOURCESDIRECTORY:ro"', text)
@@ -411,6 +464,23 @@ class AzureTemplateTests(unittest.TestCase):
             self.assertEqual(run.returncode, 2, run.stdout + run.stderr)
             self.assertIn("outside the sources directory", run.stdout)
             self.assertFalse(log.exists())
+
+
+class JenkinsTemplateTests(unittest.TestCase):
+    def test_credential_key_is_bound_for_the_scan_in_both_modes(self):
+        text = read(TEMPLATES[3])
+        self.assertRegex(text, r"(?m)^\s+CRAB_CREDENTIAL_KEY_CREDENTIAL = ''$")
+        scan, gate = text.split("stage('CRAB gate')")
+        self.assertIn("string(credentialsId: env.CRAB_CREDENTIAL_KEY_CREDENTIAL, variable: 'CRAB_CREDENTIAL_KEY')",
+                      scan)
+        self.assertNotIn("CRAB_CREDENTIAL_KEY", gate)
+        # The key binding sits after the connected-mode branch has closed, so offline scans get it too.
+        token_branch = scan.index("if (env.CRAB_SERVER_URL) {\n")
+        key_branch = scan.index("if (env.CRAB_CREDENTIAL_KEY_CREDENTIAL) {")
+        between = scan[token_branch:key_branch]
+        self.assertEqual(between.count("{"), between.count("}"))
+        self.assertRegex(scan, r"withCredentials\(bindings\) \{\s+status = sh\(script: command, returnStatus: true\)")
+        self.assertEqual(scan.count("status = sh("), 1)
 
 
 class GitLabCacheTests(unittest.TestCase):

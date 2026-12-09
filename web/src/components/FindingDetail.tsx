@@ -257,7 +257,21 @@ export function FindingDetail({ finding, canTriage, project, streamId = null, on
         </section>
       ) : null}
       {project ? <FindingHistorySection project={project} fingerprint={finding.fingerprint} streamId={streamId} /> : null}
-      {canTriage && onTriage ? (
+      {finding.exception_eligible === false ? (
+        <section className="card inset" aria-labelledby="no-exception-title">
+          <h3 id="no-exception-title">Exceptions do not apply</h3>
+          <p>
+            This credential finding has no credential identity: the scan had no valid CRAB_CREDENTIAL_KEY, the finding has no line range, or its source
+            could not be read. Exceptions cannot suppress it and comparisons cannot match it across scans.
+            {project ? (
+              <>
+                {" "}
+                Stored exceptions are listed on the <Link to={`/projects/${encodeURIComponent(project)}/exceptions`}>Exceptions page</Link>.
+              </>
+            ) : null}
+          </p>
+        </section>
+      ) : canTriage && onTriage ? (
         <section aria-labelledby="triage-title">
           <h3 id="triage-title">{finding.exception ? "Update exception" : "Triage"}</h3>
           <TriageForm key={finding.fingerprint} initial={finding.exception} onSubmit={onTriage} />
