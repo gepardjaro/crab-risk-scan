@@ -166,6 +166,8 @@ class Heartbeat(threading.Thread):
             return "error", str(exc)
         except OSError as exc:
             return "error", type(exc).__name__
+        except ValueError as exc:  # a 200 whose body is not JSON, such as a proxy's HTML page
+            return "error", f"unreadable answer ({type(exc).__name__})"
         try:
             if body.get("cancelled"):
                 return "cancelled", None

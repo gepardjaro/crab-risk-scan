@@ -251,6 +251,9 @@ class WorkerUnitTests(unittest.TestCase):
             ((200, {}), ("ok", 30.0)),
             ((200, None), ("error", "unreadable answer (AttributeError)")),
             ((200, {"lease_seconds": "soon"}), ("error", "unreadable answer (ValueError)")),
+            (json.JSONDecodeError("Expecting value", "<html>", 0), ("error", "unreadable answer (JSONDecodeError)")),
+            (UnicodeDecodeError("utf-8", b"\xff", 0, 1, "invalid start byte"),
+             ("error", "unreadable answer (UnicodeDecodeError)")),
         )
         for response, expected in cases:
             with self.subTest(expected=expected):
@@ -358,6 +361,21 @@ class WorkerUnitTests(unittest.TestCase):
                 self.assertIn("could not report the result of job job-1: HTTP 409: job lease is no longer active",
                               log)
                 self.assertNotIn("result discarded", log)
+
+    def test_unreadable_probe_answer_does_not_stop_the_worker(self):
+        # A proxy may answer the heartbeat probe with a non-JSON 200 page; the refusal is then reported.
+        def request(method, path, body=None):
+            if path.endswith("/heartbeat"):
+                raise json.JSONDecodeError("Expecting value", "<html>", 0)
+            raise worker_module.ServerError(409, "job lease is no longer active")
+        self.worker.stream = io.StringIO()
+        with mock.patch.object(self.worker, "execute", return_value=({"synthetic": True}, None, "")), \
+                mock.patch.object(self.worker.client, "request", side_effect=request) as sent:
+            result = self.worker.process({"job": {"id": "job-1", "project": "demo"}})
+        self.assertEqual(result, "failed")
+        self.assertIn(mock.call("POST", "/jobs/job-1/heartbeat", mock.ANY), sent.call_args_list)
+        self.assertIn("could not report the result of job job-1: HTTP 409: job lease is no longer active",
+                      self.worker.stream.getvalue())
 
     def test_cancel_seen_by_the_heartbeat_thread_skips_the_probe(self):
         heartbeat = self.fake_heartbeat(mock.Mock(side_effect=AssertionError("check must not be called")))
