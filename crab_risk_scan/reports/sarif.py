@@ -91,6 +91,9 @@ def package_segments(finding):
 
 def synthetic_uri(finding):
     """Stable pseudo-path; the package segment keeps GitLab and GitHub identities distinct per package."""
+    if secret := finding.get("image_secret"):
+        return "/".join(["crab-image", finding["image_digest"].replace(":", "-"), "secret", secret["source"],
+                         str(secret.get("layer", secret.get("history_index", 0))), str(secret.get("member", 0))])
     if rendered := finding.get("rendered_compose"):
         # A synthetic deployment/service URI, not a path in the scanned checkout.
         return "/".join(["crab-compose-rendered", quote(rendered["deployment"], safe=""),
@@ -141,6 +144,8 @@ def build_location(finding):
 
 def result_properties(finding, approximate):
     properties = {"category": finding["category"], "kind": finding["kind"]}
+    if secret := finding.get("image_secret"):
+        properties["imageSecret"] = dict(secret)
     if rendered := finding.get("rendered_compose"):
         properties.update(renderedDeployment=rendered["deployment"], renderedService=finding["resource"],
                           renderedLine=rendered["line"])

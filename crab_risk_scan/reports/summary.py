@@ -159,6 +159,13 @@ def line_span(finding):
 
 
 def location(finding):
+    if secret := finding.get("image_secret"):
+        label = "image " + finding["image_digest"] + "; " + secret["source"]
+        if "layer" in secret:
+            return label + f"; layer {secret['layer']}, member {secret['member']}, {secret['safe_path']}"
+        if "history_index" in secret:
+            return label + f"; history {secret['history_index']}"
+        return label
     runtime = finding.get("runtime_assessment")
     if runtime:
         return f'{runtime["target"]} ({runtime["scope"]}, check {runtime["check"]})'

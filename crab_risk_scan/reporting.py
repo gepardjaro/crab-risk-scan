@@ -57,7 +57,9 @@ def manifest(path):
 def builtin(local, root, sources):
     findings = []
     for hit in local:
-        if "image_digest" in hit or "runtime_assessment" in hit:
+        if "image_secret" in hit:
+            module = "Sniffer"
+        elif "image_digest" in hit or "runtime_assessment" in hit:
             module = "Exoskeleton"
         elif hit["rule"] == "CRAB-CTR-001" or hit["rule"].startswith(("CRAB-COMPOSE-", "CRAB-IMGREF-")):
             module = "Burrow"
@@ -75,6 +77,9 @@ def builtin(local, root, sources):
             entry.update(producer="docker-bench-security", producer_version=meta["version"],
                          rule_pack="docker-bench-security@" + meta["version"],
                          runtime_assessment=meta, resource=meta["target"], fingerprint=hit["fingerprint"])
+        elif "image_secret" in hit:
+            entry.update(image_digest=hit["image_digest"], image_secret=hit["image_secret"],
+                         fingerprint=hit["fingerprint"], cwe=["CWE-798"])
         elif "image_digest" in hit:
             entry["image_digest"] = hit["image_digest"]
             entry["fingerprint"] = fingerprint(["crab", hit["rule"], hit["image_digest"]])
