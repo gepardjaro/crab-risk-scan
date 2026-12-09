@@ -106,7 +106,8 @@ def assess(targets, settings, local):
                 findings.append({"rule": rule, "severity": "medium", "message": message,
                                  "path": source["path"], "line": source["line"],
                                  "image_reference": {"form": row[2] if row else "unknown", "reason": reason},
-                                 "reference_context": source.get("service", source.get("stage"))})
+                                 "reference_context": source.get("service", source.get("stage")),
+                                 "resolved_reference": target["reference"]})
             if row is None:
                 reasons.add("image_reference_unresolved")
                 hit("CRAB-IMGREF-003", "unresolved", "Resolve the image reference in a trusted build configuration.")

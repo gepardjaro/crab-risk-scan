@@ -40,3 +40,34 @@ class ImageReferencePolicyTests(unittest.TestCase):
             self.assertEqual(hits[0]["image_reference"]["form"], "tag")
             self.assertEqual(report["container_coverage"]["image-references"]["status"], "complete")
             self.assertEqual(report["container_coverage"]["dockerfile"]["status"], "partial")
+
+
+    def test_arg_default_change_requires_new_exception_review(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder) / "repo"
+            root.mkdir()
+            path = root / "Dockerfile"
+            config = root.parent / "images.json"
+            config.write_text(json.dumps({"version": 1, "require_digest": False,
+                                          "registries": ["registry.example"]}))
+            exceptions = root.parent / "exceptions.json"
+            path.write_text("ARG BASE=one.example/app:1\nFROM $BASE\nUSER 1000\n")
+            options = ScanOptions(root, engines="none", image_reference_policy=config)
+            initial = execute(options)
+            first, = initial.report["findings"]
+            self.assertEqual(first["rule"], "CRAB-IMGREF-002")
+            self.assertEqual(initial.exit_code, 1)
+            exceptions.write_text(json.dumps({"version": 2, "exceptions": [{
+                "fingerprint": first["fingerprint"], "status": "accepted",
+                "reason": "Reviewed first image", "reviewer": "test"}]}))
+            options.exceptions = exceptions
+            reviewed = execute(options)
+            self.assertEqual(reviewed.exit_code, 0)
+            self.assertTrue(reviewed.report["findings"][0]["suppressed"])
+            path.write_text("ARG BASE=two.example/different:2\nFROM $BASE\nUSER 1000\n")
+            changed = execute(options)
+            hit, = validate(changed.report)["findings"]
+            self.assertEqual(changed.exit_code, 1)
+            self.assertFalse(hit["suppressed"])
+            self.assertNotEqual(first["fingerprint"], hit["fingerprint"])
+            self.assertNotIn("resolved_reference", hit)
