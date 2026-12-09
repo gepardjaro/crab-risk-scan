@@ -2,6 +2,8 @@
 
 Use `scan`, `report` and `ci` to export a schema-3 scan in the formats below. Pick the report format with `--format` or the output file name. For a worklist grouped by dependency change rather than finding, use the separate [offline remediation command](#dependency-remediation-worklist).
 
+For a tested walkthrough from an incoming report to a reviewed disposition, with exception review, scan comparison and exports for engineers and management, follow the [security-team triage guide](guides/security-teams.md). This page is the reference for the formats and templates it uses.
+
 | Format | File name | Content | Template |
 |---|---|---|---|
 | json | `*.json` | The schema-3 report, unchanged | none |
