@@ -231,3 +231,15 @@ class SecretProbe:
 
 def unavailable(reason):
     return {scope: {"status": "unknown", "reasons": [reason]} for scope in _SCOPES}
+
+
+def complete_coverage(row):
+    """Require affirmative evidence for every scope, including on saved reports."""
+    if (not isinstance(row, dict) or row.get("secrets") != "complete"
+            or "error" in row or not isinstance(row.get("image_digest"), str)
+            or not re.fullmatch(r"sha256:[0-9a-f]{64}", row["image_digest"])):
+        return False
+    coverage = row.get("secret_coverage")
+    return (isinstance(coverage, dict) and set(coverage) == set(_SCOPES)
+            and all(isinstance(scope, dict) and scope == {"status": "complete", "reasons": []}
+                    for scope in coverage.values()))

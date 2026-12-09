@@ -7,7 +7,7 @@ from datetime import date
 from pathlib import Path
 
 from . import __version__, enrich, image_comparison, ownership as owners
-from . import rendered_compose, runtime_bench
+from . import image_secrets, rendered_compose, runtime_bench
 from .compose import unevaluated_rules
 from .image_provenance import ORIGINS
 from .evidence import CATEGORIES, INVALID, LEVELS, exception_eligible, fingerprint, load_json, purl_key, text, token
@@ -638,8 +638,7 @@ def evaluate(report, *, policy=None, exceptions=None, fail_on=None, new_since=No
             violations.append({"gate": name, "count": count})
     if gates["image_secrets"] is True:
         rows = report.get("image_archives")
-        if not isinstance(rows, list) or not rows or any(not isinstance(row, dict) or row.get("secrets") != "complete"
-                for row in rows):
+        if not isinstance(rows, list) or not rows or not all(image_secrets.complete_coverage(row) for row in rows):
             errors.append({"reason": "image_secret_coverage_missing"})
     # Independent of CVE counts, suppressions, severity thresholds and new-only comparisons.
     if gates["image_eol"]:

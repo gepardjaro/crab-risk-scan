@@ -149,3 +149,30 @@ class ImageSecretsTests(unittest.TestCase):
             self.assertEqual(len(hits), 1)
             self.assertEqual(hits[0]["image_secret"]["detector"], "credential-assignment")
             self.assertNotIn("SYNTHETIC_CANARY_2026", json.dumps(report))
+
+
+    def test_required_secret_coverage_rejects_missing_or_inconsistent_saved_evidence(self):
+        import copy
+        from crab_risk_scan.policy import exit_status, reevaluate
+
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder) / "repo"
+            root.mkdir()
+            path = root.parent / "image.tar"
+            archive(path, [_layer_tar(_entry("app/.env", raw=b"clean"))])
+            initial = execute(ScanOptions(root, engines="none", image_archive=path, image_secrets=True))
+            self.assertEqual(initial.exit_code, 0)
+            rules = {"version": 1, "fail_on": "none", "gates": {"image_secrets": True}}
+            self.assertEqual(exit_status(reevaluate(initial.report, policy=rules)), 0)
+            for coverage in (None, {}, {"filesystem": {"status": "complete", "reasons": []}},
+                             dict(initial.report["image_archives"][0]["secret_coverage"],
+                                  history={"status": "unknown", "reasons": ["image_secret_history_unknown"]}),
+                             dict(initial.report["image_archives"][0]["secret_coverage"],
+                                  history={"status": "complete", "reasons": ["image_secret_history_unknown"]})):
+                with self.subTest(coverage=coverage):
+                    malformed = copy.deepcopy(initial.report)
+                    malformed["image_archives"][0]["secret_coverage"] = coverage
+                    checked = reevaluate(malformed, policy=rules)
+                    self.assertEqual(exit_status(checked), 2)
+                    self.assertIn({"reason": "image_secret_coverage_missing"}, checked["errors"])
+                    self.assertEqual(exit_status(reevaluate(checked, policy={"version": 1, "fail_on": "none"})), 0)
