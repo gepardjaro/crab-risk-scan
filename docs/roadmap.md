@@ -133,6 +133,8 @@ of those jobs outside the project boundary, submit it again after upgrading. Set
 `scan_path` stores its canonical directory. Re-save a pre-upgrade project path that
 uses a filesystem alias so workers can compare it to the resolved scan directory.
 
+`PATCH /schedules/{id}` no longer re-validates a `source` equal to the stored one (an empty git `ref` is ignored) and no longer gives it to the caller. Previously any PATCH that carried the source, such as the WebUI's cron-only edit, re-validated it under the caller's role: maintainers got 422 on administrator path schedules, and an administrator's edit silently widened a maintainer schedule to the worker scope. An administrator who wants the wider scope now changes the source or re-creates the schedule. Clients that re-send the source unchanged need no change.
+
 ### Upgrading to posture scans
 
 The server database moves to schema 4 on first start, which adds the nullable `scans.posture` column and the `ix_scans_project_posture` index. Stop every older API instance before starting this release: a release with schema 3 refuses to start on a schema-4 database. Existing scans are decided from the coverage stored with them, oldest first, by the schedule loop and by the next upload of the project; with `--no-scheduler`, scans stored before schema 3 also wait for history processing, which history requests trigger. Until a project's scans are decided its dashboard shows its newest scan, as before.

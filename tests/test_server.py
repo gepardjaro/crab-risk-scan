@@ -1126,6 +1126,19 @@ class PathSourceTests(ServerCase):
     def path_job(self, path, token=None):
         return self.call("POST", "/projects/demo/jobs", token, json={"source": {"type": "path", "path": str(path)}})
 
+    def due_jobs(self):
+        """Make every schedule due, run enqueue_due once and return the jobs that call created, by schedule."""
+        with self.app.state.sessions() as db:
+            db.execute(update(Schedule).values(next_run_at=utcnow() - timedelta(minutes=1)))
+            db.commit()
+            created = service.enqueue_due(db, self.settings)
+            jobs = db.scalars(select(Job).where(Job.id.in_(created)))
+            return {job.schedule_id: (job.status, job.source, job.error) for job in jobs}
+
+    def admin_source(self, schedule_id):
+        with self.app.state.sessions() as db:
+            return db.get(Schedule, schedule_id).admin_source
+
     def test_scan_path_is_admin_only(self):
         demo = str(self.repos / "demo")
         self.assertEqual(self.ok("PATCH", "/projects/demo", json={"scan_path": demo})["scan_path"],
@@ -1177,15 +1190,111 @@ class PathSourceTests(ServerCase):
         self.assertEqual(self.call("PATCH", f"/schedules/{mine['id']}", self.maintainer, json={
             "source": {"type": "path", "path": str(self.repos / "other")}}).status_code, 422)
         self.ok("PATCH", "/projects/demo", json={"scan_path": str(self.repos / "other")})
-        with self.app.state.sessions() as db:
-            db.execute(update(Schedule).values(next_run_at=utcnow() - timedelta(minutes=1)))
-            db.commit()
-            service.enqueue_due(db, self.settings)
-            jobs = {job.schedule_id: job for job in db.scalars(select(Job))}
-        self.assertEqual(jobs[mine["id"]].status, "failed")
-        self.assertIn("scan_path", jobs[mine["id"]].error)
-        self.assertEqual(jobs[admins["id"]].status, "queued")
-        self.assertEqual(jobs[admins["id"]].source["type"], "admin_path")
+        jobs = self.due_jobs()
+        status, _, error = jobs[mine["id"]]
+        self.assertEqual(status, "failed")
+        self.assertIn("scan_path", error)
+        status, source, _ = jobs[admins["id"]]
+        self.assertEqual(status, "queued")
+        self.assertEqual(source["type"], "admin_path")
+
+    def test_maintainer_can_edit_cron_of_admin_path_schedule(self):
+        """#114: echoing an unchanged source is not re-validated under the editor's role."""
+        self.ok("PATCH", "/projects/demo", json={"scan_path": str(self.repos / "demo")})
+        created = self.ok("POST", "/projects/demo/schedules", status=201, json={
+            "cron": "0 3 * * *", "source": {"type": "path", "path": str(self.repos / "other")}})
+        edited = self.ok("PATCH", f"/schedules/{created['id']}", self.maintainer, json={
+            "cron": "0 4 * * *", "source": created["source"], "options": created["options"], "enabled": True})
+        self.assertEqual(edited["cron"], "0 4 * * *")
+        self.assertEqual(edited["source"], created["source"])
+        self.assertTrue(self.admin_source(created["id"]))
+        status, source, _ = self.due_jobs()[created["id"]]
+        self.assertEqual(status, "queued")
+        self.assertEqual(source["type"], "admin_path")
+        response = self.call("PATCH", f"/schedules/{created['id']}", self.maintainer, json={
+            "source": {"type": "path", "path": str(self.repos / "other" / ".." / "other")}})
+        self.assertEqual(response.status_code, 422)
+        self.assertIn("scan_path", response.json()["detail"])
+        self.assertTrue(self.admin_source(created["id"]))
+        inside = {"type": "path", "path": str(self.repos / "demo")}
+        edited = self.ok("PATCH", f"/schedules/{created['id']}", self.maintainer, json={"source": inside})
+        self.assertEqual(edited["source"], inside)
+        self.assertFalse(self.admin_source(created["id"]))
+        status, source, _ = self.due_jobs()[created["id"]]
+        self.assertEqual(status, "queued")
+        self.assertEqual(source["type"], "path")
+
+    def test_path_source_echo_with_a_ref_is_rejected(self):
+        """Only an empty git ref is ignored; a path source with any ref is validated as at creation."""
+        self.ok("PATCH", "/projects/demo", json={"scan_path": str(self.repos / "demo")})
+        created = self.ok("POST", "/projects/demo/schedules", self.maintainer, status=201, json={
+            "cron": "0 3 * * *", "source": {"type": "path", "path": str(self.repos / "demo")}})
+        for ref in ("", None, 0, False):
+            with self.subTest(ref=ref):
+                source = {**created["source"], "ref": ref}
+                self.assertEqual(self.call("POST", "/projects/demo/schedules", self.maintainer, json={
+                    "cron": "0 3 * * *", "source": source}).status_code, 422)
+                response = self.call("PATCH", f"/schedules/{created['id']}", self.maintainer, json={
+                    "cron": "0 4 * * *", "source": source})
+                self.assertEqual(response.status_code, 422)
+                self.assertIn("only type and path", response.json()["detail"])
+
+    def test_admin_cron_edit_keeps_maintainer_source_scope(self):
+        """#114: an admin editing only the cron does not take over a maintainer's source."""
+        self.ok("PATCH", "/projects/demo", json={"scan_path": str(self.repos / "demo")})
+        created = self.ok("POST", "/projects/demo/schedules", self.maintainer, status=201, json={
+            "cron": "0 3 * * *", "source": {"type": "path", "path": str(self.repos / "demo")}})
+        self.ok("PATCH", f"/schedules/{created['id']}", json={"cron": "0 4 * * *", "source": created["source"]})
+        self.assertFalse(self.admin_source(created["id"]))
+        self.ok("PATCH", "/projects/demo", json={"scan_path": str(self.repos / "other")})
+        status, _, error = self.due_jobs()[created["id"]]
+        self.assertEqual(status, "failed")
+        self.assertIn("scan_path", error)
+        self.ok("PATCH", f"/schedules/{created['id']}", json={
+            "source": {"type": "path", "path": str(self.repos / "other")}})
+        self.assertTrue(self.admin_source(created["id"]))
+
+    def test_maintainer_echo_without_project_scan_path_is_accepted(self):
+        created = self.ok("POST", "/projects/demo/schedules", status=201, json={
+            "cron": "0 3 * * *", "source": {"type": "path", "path": str(self.repos / "demo")}})
+        self.ok("PATCH", f"/schedules/{created['id']}", self.maintainer, json={
+            "cron": "0 5 * * *", "source": created["source"], "options": created["options"]})
+        self.assertTrue(self.admin_source(created["id"]))
+        self.assertEqual(self.call("PATCH", f"/schedules/{created['id']}", self.maintainer, json={
+            "source": {"type": "path", "path": str(self.repos / "other")}}).status_code, 422)
+
+    def test_git_source_echo_with_empty_ref_is_unchanged(self):
+        self.settings.git_hosts = parse_git_hosts("git.example.com")
+        created = self.ok("POST", "/projects/demo/schedules", self.maintainer, status=201, json={
+            "cron": "0 3 * * *", "source": {"type": "git", "url": "https://git.example.com/r.git"}})
+        for ref in ("", None, 0, False):
+            with self.subTest(ref=ref):
+                source = {**created["source"], "ref": ref}
+                edited = self.ok("PATCH", f"/schedules/{created['id']}", json={"cron": "0 4 * * *", "source": source})
+                self.assertEqual(edited["source"], created["source"])
+                self.assertFalse(self.admin_source(created["id"]))
+
+    def test_same_source_ignores_only_an_empty_ref(self):
+        path = {"type": "path", "path": "/srv/repos/demo"}
+        git = {"type": "git", "url": "https://git.example.com/r.git"}
+        self.assertTrue(service.same_source(dict(path), path))
+        self.assertTrue(service.same_source({**git, "ref": ""}, git))
+        self.assertTrue(service.same_source({**git, "ref": None}, git))
+        self.assertTrue(service.same_source({**git, "ref": 0}, git))
+        self.assertTrue(service.same_source({**git, "ref": False}, git))
+        self.assertTrue(service.same_source({**git, "ref": "main"}, {**git, "ref": "main"}))
+        self.assertFalse(service.same_source({**git, "ref": "main"}, git))
+        self.assertFalse(service.same_source({**path, "path": "/srv/repos/other"}, path))
+        self.assertFalse(service.same_source({**path, "path": "/srv/repos/demo/"}, path))
+        self.assertFalse(service.same_source({**path, "extra": 1}, path))
+        for ref in ("", None, 0, False):
+            with self.subTest(path_ref=ref):
+                self.assertFalse(service.same_source({**path, "ref": ref}, path))
+                self.assertFalse(service.same_source(path, {**path, "ref": ref}))
+        for value in (None, "path", [path], 1):
+            with self.subTest(value=value):
+                self.assertFalse(service.same_source(value, path))
+                self.assertFalse(service.same_source(path, value))
 
     def test_claim_binds_maintainer_jobs_to_current_and_original_project_grants(self):
         path = str(self.repos / "demo")
