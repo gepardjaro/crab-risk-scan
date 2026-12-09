@@ -176,3 +176,35 @@ class ImageSecretsTests(unittest.TestCase):
                     self.assertEqual(exit_status(checked), 2)
                     self.assertIn({"reason": "image_secret_coverage_missing"}, checked["errors"])
                     self.assertEqual(exit_status(reevaluate(checked, policy={"version": 1, "fail_on": "none"})), 0)
+
+
+    def test_console_coverage_summary_only_logs_fixed_public_labels(self):
+        import copy
+        from crab_risk_scan.runner import compact_markdown, summary_lines
+
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder) / "repo"
+            root.mkdir()
+            path = root.parent / "image.tar"
+            archive(path, [_layer_tar(_entry("app/.env", raw=b"clean"))])
+            initial = execute(ScanOptions(root, engines="none", image_archive=path, image_secrets=True))
+            self.assertEqual(initial.exit_code, 0)
+            report = validate(initial.report)
+            self.assertIn("Image secrets: filesystem complete, configuration complete, history complete, "
+                          "deleted_layers complete", summary_lines(report, exit_code=0))
+
+            malformed = copy.deepcopy(report)
+            row = malformed["image_archives"][0]
+            row["secrets"] = CANARY
+            row["secret_coverage"] = {
+                CANARY: {"status": CANARY},
+                "filesystem": {"status": CANARY, "reasons": [CANARY]},
+                "configuration": {"status": "partial", "reasons": [CANARY]},
+                "history": CANARY,
+            }
+            lines = summary_lines(malformed, exit_code=2)
+            self.assertIn("Image secrets: filesystem unknown, configuration partial, history unknown, "
+                          "deleted_layers unknown", lines)
+            self.assertTrue(any("secrets unknown" in line for line in lines))
+            self.assertNotIn(CANARY, "\n".join(lines))
+            self.assertNotIn(CANARY, compact_markdown(malformed, 2))
