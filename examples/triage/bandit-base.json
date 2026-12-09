@@ -1,0 +1,18 @@
+{
+  "errors": [],
+  "results": [
+    {
+      "test_id": "B323",
+      "test_name": "unverified_context",
+      "filename": "client.py",
+      "line_number": 4,
+      "line_range": [4],
+      "col_offset": 10,
+      "end_col_offset": 42,
+      "issue_severity": "MEDIUM",
+      "issue_confidence": "HIGH",
+      "issue_cwe": {"id": 295, "link": "https://cwe.mitre.org/data/definitions/295.html"},
+      "issue_text": "Synthetic example: an unverified TLS context."
+    }
+  ]
+}

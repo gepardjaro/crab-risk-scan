@@ -1,0 +1,16 @@
+{
+  "SchemaVersion": 2,
+  "ArtifactType": "filesystem",
+  "Trivy": {"Version": "0.72.0"},
+  "Results": [
+    {
+      "Class": "lang-pkgs",
+      "Type": "npm",
+      "Target": "package-lock.json",
+      "Vulnerabilities": [
+        {"VulnerabilityID": "CRAB-DEMO-001", "PkgName": "crab-demo-leaf", "InstalledVersion": "1.0.0", "Severity": "HIGH"},
+        {"VulnerabilityID": "CVE-2099-0001", "PkgName": "crab-demo-root", "InstalledVersion": "2.0.0", "FixedVersion": "2.0.1", "Severity": "MEDIUM", "Title": "Synthetic advisory for the CRAB triage guide"}
+      ]
+    }
+  ]
+}
