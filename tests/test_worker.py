@@ -432,6 +432,9 @@ class SyntheticServer:
         "html200": (200, f"<html><body>{CANARY} maintenance</body></html>".encode()),
         "list200": (200, f'["{CANARY}"]'.encode()),
         "empty200": (200, b""),
+        "empty204": (204, b""),
+        # Still a JSON object after the bounded read cuts it: only the size check rejects it.
+        "padded200": (200, b"{}" + b" " * worker_module.RESPONSE_LIMIT),
         "deep200": (200, b"[" * 200000),
         "huge200": (200, b'{"detail": "' + CANARY.encode() + b"x" * worker_module.RESPONSE_LIMIT + b'"}'),
         "html500": (500, f"<html>{CANARY}</html>".encode()),
@@ -480,14 +483,15 @@ class SyntheticServer:
         handler.wfile.write(body)
 
 
-def isolated_run(test, args):
+def isolated_run(test, args, stderr=None):
     """Run worker.run() without the host's network policy, scan roots, git hosts or engine manifest;
-    return (exit code, stderr). run() installs a SIGTERM handler, which is restored afterwards."""
+    return (exit code, stderr). run() installs a SIGTERM handler, which is restored afterwards.
+    Pass `stderr` to read the output when run() raises."""
     environ = {key: value for key, value in os.environ.items()
                if key in ("PATH", "SYSTEMROOT", "TEMP", "TMP", "TMPDIR", "HOME", "USERPROFILE")}
     test.addCleanup(signal.signal, signal.SIGTERM, signal.getsignal(signal.SIGTERM))
     load = worker_module.netpolicy.load
-    stderr = io.StringIO()
+    stderr = io.StringIO() if stderr is None else stderr
     with mock.patch.dict(os.environ, environ, clear=True), \
             mock.patch.object(worker_module.netpolicy, "load",
                               side_effect=lambda paths: load(paths, environ={}, system_path=None)), \
@@ -546,12 +550,13 @@ class ServerResponseTests(unittest.TestCase):
         return self.client.request("POST", "/workers/claim", {"worker": "unit"})
 
     def test_invalid_bodies_raise_invalid_response_without_the_body(self):
-        for mode in ("html200", "list200", "deep200", "huge200"):
+        for mode in ("html200", "list200", "deep200", "huge200", "padded200", "empty200"):
             with self.subTest(mode=mode), self.assertRaises(worker_module.InvalidResponse) as caught:
                 self.request(mode)
             self.assertEqual(caught.exception.status, 200)
             self.assertEqual(str(caught.exception), "HTTP 200: response is not a JSON object")
-        self.assertEqual(self.request("empty200"), (200, None))
+        # An empty queue is the only answer without a body.
+        self.assertEqual(self.request("empty204"), (204, None))
 
     def test_malformed_http_responses_are_server_errors(self):
         with self.assertRaises(worker_module.InvalidResponse) as caught:
@@ -617,6 +622,75 @@ class ServerResponseTests(unittest.TestCase):
         self.assertTrue(beat.lost)
         self.assertIn("within its lease", stream.getvalue())
 
+    def test_successful_heartbeats_keep_the_lease(self):
+        # Successes reset the local lease clock; failures in between do not end a lease that keeps renewing.
+        stream = io.StringIO()
+        answers = [(200, {"cancelled": False}), worker_module.InvalidResponse(200)] * 1000
+        beat = Heartbeat(RecordingClient({"heartbeat": answers}), 1, "unit", 0.4, stream)
+        beat.interval = 0.05
+        beat.start()
+        self.addCleanup(beat.stop)
+        self.assertFalse(beat.cancelled.wait(1.5))
+        self.assertTrue(beat.is_alive())
+        self.assertFalse(beat.lost)
+        self.assertIn("failed: HTTP 200", stream.getvalue())
+
+    def test_heartbeat_answer_without_a_lease_or_flag_does_not_renew(self):
+        # A JSON-speaking gateway answers 2xx with some other object: the lease was not extended.
+        stream = io.StringIO()
+        client = RecordingClient({"heartbeat": [(200, {"detail": "maintenance"})] * 1000})
+        beat = Heartbeat(client, 1, "unit", 0.4, stream)
+        beat.interval = 0.05
+        beat.start()
+        self.addCleanup(beat.stop)
+        self.assertTrue(beat.cancelled.wait(10))
+        self.assertTrue(beat.lost)
+        self.assertIn("failed: HTTP 200: response is not a heartbeat answer", stream.getvalue())
+        self.assertIn("within its lease", stream.getvalue())
+
+    def test_huge_lease_does_not_kill_the_heartbeat(self):
+        huge = 1e11
+        self.assertEqual(worker_module.lease_value(huge), worker_module.LEASE_LIMIT)
+        self.assertLess(worker_module.LEASE_LIMIT / 3, 4294967)  # threading.TIMEOUT_MAX on Windows
+        stream = io.StringIO()
+        client = RecordingClient({"heartbeat": (200, {"lease_seconds": huge, "cancelled": False})})
+        with mock.patch.object(threading, "excepthook") as hook:
+            beat = Heartbeat(client, 1, "unit", huge, stream)
+            self.assertEqual(beat.lease, worker_module.LEASE_LIMIT)
+            beat.start()
+            self.addCleanup(beat.stop)
+            time.sleep(0.2)
+            self.assertTrue(beat.is_alive())
+            # A short lease, then a huge one from the heartbeat reply.
+            short = Heartbeat(client, 2, "unit", 3, stream)
+            short.interval = 0.05
+            short.start()
+            self.addCleanup(short.stop)
+            self.assertTrue(wait_for(lambda: short.lease == worker_module.LEASE_LIMIT))
+            time.sleep(0.2)
+            self.assertTrue(short.is_alive())
+            self.assertFalse(short.cancelled.is_set())
+            beat.stop()
+            short.stop()
+            hook.assert_not_called()
+        self.assertEqual(Worker(RecordingClient({"claim": (200, {"job": {"id": 1}, "lease_seconds": huge})}),
+                                "unit", stream=io.StringIO()).claim()["lease_seconds"], huge)
+
+    def test_failing_log_stream_does_not_end_the_heartbeat(self):
+        class Broken(io.StringIO):
+            def write(self, text):
+                raise BrokenPipeError(32, "Broken pipe")
+
+        beat = Heartbeat(RecordingClient({"heartbeat": [OSError()] * 1000}), 1, "unit", 0.4, Broken())
+        beat.interval = 0.05
+        with mock.patch.object(threading, "excepthook") as hook:
+            beat.start()
+            self.addCleanup(beat.stop)
+            self.assertTrue(beat.cancelled.wait(10))
+            beat.join(10)
+            hook.assert_not_called()
+        self.assertTrue(beat.lost)
+
     def test_heartbeat_ignores_an_unusable_lease_duration(self):
         for value in (None, 0, -5, "30", True, float("nan"), float("inf")):
             with self.subTest(value=value):
@@ -649,11 +723,12 @@ class ServerResponseTests(unittest.TestCase):
                                         stream=io.StringIO()).claim(), body)
         self.assertIsNone(Worker(RecordingClient({"claim": (204, None)}), "unit", stream=io.StringIO()).claim())
 
-    def process(self, answers, **patches):
+    def process(self, answers, claim=None, **patches):
         client = RecordingClient(answers)
         stream = io.StringIO()
         worker = Worker(client, "unit", stream=stream)
-        claim = {"job": {"id": 7, "project": "demo", "attempts": 1}, "lease_seconds": 300, "lease_protocol": 2}
+        claim = claim or {"job": {"id": 7, "project": "demo", "attempts": 1}, "lease_seconds": 300,
+                          "lease_protocol": 2}
         with contextlib.ExitStack() as stack:
             for name, value in patches.items():
                 stack.enter_context(mock.patch.object(worker, name, value))
@@ -687,13 +762,45 @@ class ServerResponseTests(unittest.TestCase):
         self.assertEqual(outcome, "failed")
         self.assertEqual(client.calls[0][2]["error"], "unsupported source type")
 
-    def test_completion_without_a_scan_id_does_not_crash(self):
+    def test_completion_without_a_scan_id_is_retried_and_not_reported_as_success(self):
         execute = mock.Mock(return_value=({"schema_version": 3}, None, "log"))
-        for response in (None, {}, {"scan_id": "x"}):
-            with self.subTest(response=response):
-                outcome, _, output = self.process({"complete": (200, response)}, execute=execute)
-                self.assertEqual(outcome, "succeeded")
-                self.assertIn("completed as scan unknown", output)
+        for response in (None, {}, {"scan_id": "x"}, {"detail": "maintenance"}):
+            with self.subTest(response=response), mock.patch.object(worker_module.time, "sleep"):
+                outcome, client, output = self.process({"complete": (200, response)}, execute=execute)
+                self.assertEqual(outcome, "failed")
+                self.assertEqual([path for _, path, _ in client.calls], ["/jobs/7/complete"] * 3)
+                self.assertIn("could not report the result of job 7: HTTP 200", output)
+                self.assertNotIn("completed", output)
+        with mock.patch.object(worker_module.time, "sleep"):
+            outcome, client, output = self.process({"complete": [(200, {}), (200, {"scan_id": 5})]},
+                                                   execute=execute)
+        self.assertEqual(outcome, "succeeded")
+        self.assertIn("job 7 completed as scan 5", output)
+
+    def test_transport_failure_on_completion_does_not_fail_the_job(self):
+        execute = mock.Mock(return_value=({"schema_version": 3}, None, "log"))
+        with mock.patch.object(worker_module.time, "sleep"):
+            outcome, client, output = self.process({"complete": [OSError()] * 3}, execute=execute)
+        self.assertEqual(outcome, "failed")
+        self.assertEqual([path for _, path, _ in client.calls], ["/jobs/7/complete"] * 3)
+        self.assertIn("could not report the result of job 7", output)
+
+    def test_process_uses_the_lease_of_the_claim(self):
+        leases = []
+
+        class Recording(Heartbeat):
+            def __init__(self, client, job_id, worker, lease_seconds, *args, **kwargs):
+                leases.append(lease_seconds)
+                super().__init__(client, job_id, worker, lease_seconds, *args, **kwargs)
+                leases.append(self.interval)
+
+        execute = mock.Mock(side_effect=JobError("x"))
+        for lease, expected in ((6, [6.0, 2.0]), (None, [300.0, 100.0]), ("6", [300.0, 100.0])):
+            with self.subTest(lease=lease), mock.patch.object(worker_module, "Heartbeat", Recording):
+                leases.clear()
+                self.process({"fail": (200, {"id": 7, "status": "failed"})},
+                             claim={"job": {"id": 7}, "lease_seconds": lease}, execute=execute)
+                self.assertEqual(leases, expected)
 
     def test_report_that_cannot_be_sent_fails_the_job(self):
         deep = {"a": []}
@@ -723,8 +830,11 @@ class ServerResponseTests(unittest.TestCase):
     def test_inaccessible_source_path_is_a_job_error(self):
         root = Path(os.path.realpath(self.temp.name))
         worker = Worker(RecordingClient({}), "unit", scan_roots=[root], stream=io.StringIO())
-        with self.assertRaisesRegex(JobError, "not accessible"):
-            worker.resolve_path(str(root / ("a" * 300)))
+        (root / "demo").mkdir()
+        # Deterministic on every platform: Windows reports an overlong name as missing, not as an error.
+        with mock.patch.object(worker_module.Path, "is_dir", side_effect=PermissionError(13, "x", CANARY)), \
+                self.assertRaisesRegex(JobError, "^source path is not accessible on this worker$"):
+            worker.resolve_path(str(root / "demo"))
         with mock.patch.object(worker_module, "resolve_contained", side_effect=PermissionError(13, "x", CANARY)), \
                 self.assertRaisesRegex(JobError, "^source path is not accessible on this worker$"):
             worker.resolve_path(str(root / "demo"))
@@ -764,12 +874,21 @@ class ServerResponseTests(unittest.TestCase):
                 worker.checkout("https://example.com/r.git", None, directory,
                                 SimpleNamespace(cancelled=threading.Event()))
 
-    def test_poll_loop_survives_invalid_claims(self):
-        claim = mock.Mock(side_effect=[worker_module.InvalidResponse(200), worker_module.InvalidResponse(0, "x"),
-                                       KeyboardInterrupt])
+    def test_poll_loop_survives_an_html_server(self):
+        # The real Client against the HTML server; the third claim ends the loop.
+        real, calls, stderr = Worker.claim, [], io.StringIO()
+
+        def claim(worker):
+            calls.append(worker)
+            if len(calls) > 2:
+                raise KeyboardInterrupt
+            return real(worker)
+
         with mock.patch.object(Worker, "claim", claim), self.assertRaises(KeyboardInterrupt):
-            isolated_run(self, run_args(self.server.url, once=False))
-        self.assertEqual(claim.call_count, 3)
+            isolated_run(self, run_args(self.server.url, once=False), stderr=stderr)
+        self.assertEqual(stderr.getvalue().count("claim failed: HTTP 200: response is not a JSON object"), 2)
+        self.assertNotIn("Traceback", stderr.getvalue())
+        self.assertNotIn(CANARY, stderr.getvalue())
 
     def test_once_against_an_html_server_exits_1_without_a_traceback(self):
         code, stderr = isolated_run(self, run_args(self.server.url))

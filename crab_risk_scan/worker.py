@@ -30,6 +30,9 @@ LOG_LIMIT = 64 * 1024
 ERROR_LIMIT = 2000
 # Largest server response body the worker reads; worker endpoints answer with a few hundred bytes.
 RESPONSE_LIMIT = 1024 * 1024
+# Longest lease the worker honours. A longer lease from the server counts as this long, which keeps the
+# heartbeat's waits far below threading.TIMEOUT_MAX.
+LEASE_LIMIT = 7 * 24 * 3600
 # Consecutive jobs failed by an error of the worker itself (not of the job) before the worker exits 1.
 MAX_WORKER_ERRORS = 3
 GIT_TIMEOUT = 600
@@ -145,7 +148,10 @@ class Client:
             # A bad status line, truncated body or similar: never quote it, it may echo the request.
             raise InvalidResponse(0, "malformed HTTP response") from None
         if not payload:
-            return status, None
+            # Only 204 (an empty queue) has no body; any other empty answer is not a JSON object.
+            if status == 204:
+                return status, None
+            raise InvalidResponse(status)
         if len(payload) > RESPONSE_LIMIT:
             raise InvalidResponse(status)
         try:
@@ -158,19 +164,21 @@ class Client:
 
 
 def lease_value(value):
-    """A lease duration from the server as a positive finite float, or None."""
+    """A lease duration from the server as a positive finite float of at most LEASE_LIMIT, or None."""
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return None
     value = float(value)
-    return value if math.isfinite(value) and value > 0 else None
+    return min(value, LEASE_LIMIT) if math.isfinite(value) and value > 0 else None
 
 
 class Heartbeat(threading.Thread):
     """Extends the job lease until stopped; flags cancellation or a lost lease.
 
-    A failed heartbeat is logged and retried. When no heartbeat has succeeded for a whole lease,
-    the server has given the job back to the queue, so the lease counts as lost without waiting
-    for the 409 that the server would answer once it is reachable again."""
+    A failed heartbeat is logged and retried. A heartbeat succeeds only when the server answers with
+    a lease duration or a cancellation flag. When no heartbeat has succeeded for a whole lease, the
+    server refuses the lease (it requeues the job, or fails it on the final attempt), so the lease
+    counts as lost without waiting for the 409 that the server would answer once it is reachable
+    again. Logging never ends the thread, even when the log stream fails."""
 
     def __init__(self, client, job_id, worker, lease_seconds, stream, attempt=None):
         super().__init__(name=f"crab-heartbeat-{job_id}", daemon=True)
@@ -180,8 +188,7 @@ class Heartbeat(threading.Thread):
         if attempt is not None:
             self.claim_identity["attempt"] = attempt
         self.worker = worker
-        self.lease = lease_seconds
-        self.interval = max(1.0, lease_seconds / 3)
+        self.set_lease(lease_seconds)
         # Started after the claim response arrived, so it never runs ahead of the server's lease.
         self.renewed = time.monotonic()
         self.stream = stream
@@ -198,15 +205,14 @@ class Heartbeat(threading.Thread):
             except Exception as exc:  # noqa: BLE001 - the thread must never die silently
                 self.failed(type(exc).__name__)
             if time.monotonic() - self.renewed >= self.lease:
-                print(f"worker: no heartbeat for job {self.job_id} succeeded within its lease; stopping",
-                      file=self.stream, flush=True)
                 self.lose()
+                self.log(f"no heartbeat for job {self.job_id} succeeded within its lease; stopping")
                 return
 
     def beat(self):
         """Send one heartbeat. Returns False when the job must stop."""
         try:
-            _, body = self.client.request("POST", f"/jobs/{self.job_id}/heartbeat", self.claim_identity)
+            status, body = self.client.request("POST", f"/jobs/{self.job_id}/heartbeat", self.claim_identity)
         except ServerError as exc:
             if exc.status in (401, 403, 404, 409):
                 self.lose()
@@ -217,20 +223,33 @@ class Heartbeat(threading.Thread):
             self.failed(type(exc).__name__)
             return True
         if not isinstance(body, dict):
-            self.failed(InvalidResponse(200))
+            self.failed(InvalidResponse(status))
             return True
         if body.get("cancelled"):
             self.cancelled.set()
             return False
-        self.renewed = time.monotonic()
         lease = lease_value(body.get("lease_seconds"))
+        if lease is None and not isinstance(body.get("cancelled"), bool):
+            # Some other JSON object, such as a gateway's error: the lease was not extended.
+            self.failed(InvalidResponse(status, "response is not a heartbeat answer"))
+            return True
+        self.renewed = time.monotonic()
         if lease is not None:
-            self.lease = lease
-            self.interval = max(1.0, lease / 3)
+            self.set_lease(lease)
         return True
 
+    def set_lease(self, seconds):
+        self.lease = min(seconds, LEASE_LIMIT)
+        self.interval = max(1.0, self.lease / 3)
+
+    def log(self, message):
+        try:
+            print(f"worker: {message}", file=self.stream, flush=True)
+        except (OSError, ValueError):
+            pass
+
     def failed(self, reason):
-        print(f"worker: heartbeat for job {self.job_id} failed: {reason}", file=self.stream, flush=True)
+        self.log(f"heartbeat for job {self.job_id} failed: {reason}")
 
     def lose(self):
         self.lost = True
@@ -478,10 +497,14 @@ class Worker:
             raise JobError("scan produced an unreadable report", log) from None
         return report, sbom, log
 
-    def send(self, path, body, attempts=3):
+    def send(self, path, body, attempts=3, check=None):
+        """POST with retries. `check` validates a 2xx answer; an answer it rejects is retried."""
         for attempt in range(attempts):
             try:
-                return self.client.request("POST", path, body)
+                status, response = self.client.request("POST", path, body)
+                if check is not None and not check(response):
+                    raise InvalidResponse(status, "response is not the expected answer")
+                return status, response
             except ServerError as exc:
                 # An invalid response is retried like a 5xx: /complete replays a stored result, and a
                 # /fail that went through answers the retry with 409.
@@ -529,7 +552,8 @@ class Worker:
                 if sbom is not None:
                     body["sbom"] = sbom
                 try:
-                    _, response = self.send(f"/jobs/{job_id}/complete", body)
+                    # Retrying is safe: a duplicate completion answers with the stored scan ID.
+                    _, response = self.send(f"/jobs/{job_id}/complete", body, check=scan_answer)
                 except ServerError as exc:
                     if exc.status != 413:
                         raise
@@ -539,8 +563,7 @@ class Worker:
                 except Exception as exc:  # noqa: BLE001 - e.g. a report too deeply nested to send
                     error = JobError(f"could not send the report: {type(exc).__name__}", log)
                 else:
-                    scan_id = response.get("scan_id") if isinstance(response, dict) else None
-                    self.say(f"job {job_id} completed as scan {scan_id if type(scan_id) is int else 'unknown'}")
+                    self.say(f"job {job_id} completed as scan {response['scan_id']}")
                     return "succeeded"
             self.send(f"/jobs/{job_id}/fail", {"error": str(error)[:ERROR_LIMIT], "log": tail(error.log) or None,
                                                **heartbeat.claim_identity})
@@ -550,6 +573,11 @@ class Worker:
         except Exception as exc:  # noqa: BLE001 - the lease returns the job to the queue
             self.say(f"could not report the result of job {job_id}: {type(exc).__name__}")
         return outcome
+
+
+def scan_answer(response):
+    """True for the answer of /complete: a JSON object with an integer scan ID."""
+    return isinstance(response, dict) and type(response.get("scan_id")) is int
 
 
 def scan_environment(scratch):
