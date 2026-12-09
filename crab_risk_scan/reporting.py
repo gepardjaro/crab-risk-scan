@@ -7,7 +7,8 @@ from . import __version__
 from .adapters import ADAPTERS, trivy
 from .jinja import MESSAGES as JINJA_CONTEXTS
 from .image_provenance import classify, merge_evidence
-from .evidence import (CATEGORIES, INVALID, LEVELS, SourceLines, array, assign_fingerprints, error_reason, http_uri,
+from .evidence import (CATEGORIES, INVALID, LEVELS, SourceLines, array, assign_fingerprints,
+                       credential_identity_summary, error_reason, http_uri,
                        load_json, fingerprint, mapping, relative_path, token)
 from .policy import evaluate
 from .triage import link_inventory
@@ -245,6 +246,8 @@ def collect(local, *, root, inputs=(), run_manifest=None, revision=None, branch=
     for key in ("image_targets", "image_archives", "rendered_compose", "runtime_assessments"):
         if key in local:
             report[key] = local[key]
+    if note := credential_identity_summary(observations):
+        report["credential_identity"] = note
     for row in report.get("image_archives", []):
         if "package_input" in row:
             row["packages"] = imports[row["package_input"] - 1]["status"]

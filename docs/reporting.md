@@ -256,6 +256,17 @@ VEX contains sca and container findings with a package. License findings are pol
 
 Ratings come from the CVSS score and vector (`CVSSv4`, `CVSSv31`, `CVSSv3`, `CVSSv2` or `other`). Without CVSS, one rating carries the CRAB severity. CWE identifiers become numbers.
 
+## Credential identity
+
+Credential findings (category `secrets`, and Bandit B105, B106 and B107) get a `credential_identity` only when the scan has a valid `CRAB_CREDENTIAL_KEY` and can read the flagged source lines. Without one, no exception suppresses the finding and baselines never match it. When a scan produces credential findings without an identity, or `CRAB_CREDENTIAL_KEY` is set but is not exactly 64 hexadecimal characters, the report gains an optional top-level `credential_identity` object:
+
+| Field | Value |
+|---|---|
+| `key` | `missing` (not set), `invalid` (set but malformed, so ignored) or `present` (valid; the source lines could not be read or the finding has no line range) |
+| `unidentified` | Number of credential findings without an identity |
+
+The field holds no key material or source text. `scan` prints the same statement as a warning on stderr, and the `ci` console summary adds a `Credential identity:` line. Reports without the field had either no credential findings without an identity or were produced by an older CRAB.
+
 ## Consumer notes
 
 | Platform | Use |

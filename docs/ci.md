@@ -28,6 +28,8 @@ For [ownership](reporting.md#ownership), `--service-map` and `--codeowners auto`
 
 Install CRAB in a trusted environment and run the installed command from outside the target checkout's import path. The scanner image does this for you.
 
+Set `CRAB_CREDENTIAL_KEY` (64 hex characters) from the CI secret store, as you would `CRAB_TOKEN`. Without a valid key at scan time, credential findings (all `secrets` findings and Bandit B105, B106 and B107) get no credential identity: `--exceptions` and server exceptions never suppress them, and a `--new-since` baseline or a new-only gate treats them as new. The key is needed in standalone and connected mode. When credential findings lack an identity or the key is malformed, the report records it in a top-level [`credential_identity`](reporting.md#credential-identity) object and the console summary prints a `Credential identity:` line. Use the same key for every scan of a project, including the server's workers, because a different key changes every credential fingerprint: a baseline or server comparison can then list the earlier credential findings as fixed and the same credentials as new. See [coverage](coverage.md) and the [server workers](server.md#workers).
+
 ## Artifacts
 
 | File | Content |
@@ -93,7 +95,7 @@ Exit 2 takes precedence. `--no-fail` never hides an incomplete scan.
 
 A baseline applies only to the same repository and target. CRAB compares the report's `repository` URL and `target` (the scanned directory's name) with the baseline's. `ci` takes the repository URL from the CI platform: `GITHUB_SERVER_URL` and `GITHUB_REPOSITORY`, `CI_PROJECT_URL`, `BUILD_REPOSITORY_URI` or Jenkins `GIT_URL`; `scan` takes it only from `--repository`. If the scan has no repository URL, or either value differs, no finding counts as unchanged and no missing finding as fixed: every finding stays new and missing ones are `unverified`. Pass the same `--repository` URL when producing the baseline and the scan, whether with `scan` or with `ci` where the platform provides no URL. A monorepo needs one baseline per scan root: CRAB records only the directory name, not its path in the checkout.
 
-If a new-only gate or server triage relies on credential identity, inject the project’s `CRAB_CREDENTIAL_KEY` into the **scanner process** from a trusted secret store. For containerized scans it must be available inside the container; setting it only on a host runner is not sufficient. Do not expose it to untrusted pipelines or use a key shared between projects. Missing or rotated keys invalidate credential comparisons; see [credential identity](integrations.md#credential-identity).
+If a new-only gate or server triage relies on credential identity, inject the project’s `CRAB_CREDENTIAL_KEY` into the **scanner process** from a trusted secret store. For containerized scans it must be available inside the container; setting it only on a host runner is not sufficient. Do not expose it to untrusted pipelines. Missing or rotated keys invalidate credential comparisons; see [credential identity](integrations.md#credential-identity).
 
 ### Comparing image versions offline
 
@@ -299,6 +301,7 @@ jobs:
           server-url: https://crab.example.com
           project: demo-service
           token: ${{ secrets.CRAB_TOKEN }}
+          credential-key: ${{ secrets.CRAB_CREDENTIAL_KEY }}
 ```
 
 | Input | Default | Purpose |
@@ -312,6 +315,7 @@ jobs:
 | `upload-sarif`, `sarif-category` | `true`, `crab-risk-scan` | Code scanning upload. Needs `security-events: write`. |
 | `artifact-name` | `crab-results` | Workflow artifact. Empty disables it. |
 | `server-url`, `project`, `token`, `require-upload` | none | Connected mode |
+| `credential-key` | none | `CRAB_CREDENTIAL_KEY` for the scan. Pass it from a secret. When set, it is passed to the scanner container by name, in standalone and connected mode. |
 | `image`, `image-tag` | `ghcr.io/jarhu/crab-risk-scan`, `0.3.2` (the release version) | Scanner image. `image-tag` accepts `TAG` or `TAG@sha256:DIGEST`. |
 | `args` | none | Extra `ci` arguments, split on spaces |
 | `network-policy` | none | Absolute path of a [network policy](network.md) on the runner, outside the workspace. It is mounted read-only as the system policy for the database update and the scan. |
@@ -345,7 +349,7 @@ variables:
 
 Reserve `CRAB_RESULTS` (default `crab-results`) for generated artifacts in the job checkout. Each scan discards previous contents before preparing the cache or running the scanner. Use a relative directory with ordinary parent directories.
 
-Set `CRAB_TOKEN` as a masked CI/CD variable and `CRAB_SERVER_URL` and `CRAB_PROJECT` for connected mode. The scanner image runs as uid 10001. The GitLab Docker executor's default umask makes the checkout writable for it.
+Set `CRAB_TOKEN` as a masked CI/CD variable and `CRAB_SERVER_URL` and `CRAB_PROJECT` for connected mode. Set `CRAB_CREDENTIAL_KEY` as a masked CI/CD variable too. The jobs run in the scanner image, so the scan reads CI/CD variables from its environment in both modes. The scanner image runs as uid 10001. The GitLab Docker executor's default umask makes the checkout writable for it.
 
 On a cache miss, the GitLab job seeds its writable cache from the scanner image’s prepared databases in `/opt/crab/cache` when present. Build or supply a prefetched image for offline use.
 
@@ -376,11 +380,11 @@ steps:
       updateDb: true
 ```
 
-The scan step publishes `report.sarif` as the `CodeAnalysisLogs` build artifact, which the SARIF SAST Scans Tab extension displays, and the full folder as the `crab-results` pipeline artifact. The results folder in `$(Agent.TempDirectory)` must be new or empty and must not be a link; the SARIF copy is made only from a regular file. The gate step runs `crab-risk-scan gate`. Set `gate: false` to skip it. Relative `cacheDir` paths resolve against `$(Pipeline.Workspace)`; without `cacheDir` the step uses an empty cache in `$(Agent.TempDirectory)`. The sources are mounted read-only; only the results folder and the cache are writable. For connected mode, set `serverUrl` and `project` and define the secret variable named by `tokenVariable` (default `CRAB_TOKEN`). `networkPolicy` takes the absolute path of a [network policy](network.md) on the agent, outside the sources directory. It is mounted read-only as the system policy for the database update and the scan.
+The scan step publishes `report.sarif` as the `CodeAnalysisLogs` build artifact, which the SARIF SAST Scans Tab extension displays, and the full folder as the `crab-results` pipeline artifact. The results folder in `$(Agent.TempDirectory)` must be new or empty and must not be a link; the SARIF copy is made only from a regular file. The gate step runs `crab-risk-scan gate`. Set `gate: false` to skip it. Relative `cacheDir` paths resolve against `$(Pipeline.Workspace)`; without `cacheDir` the step uses an empty cache in `$(Agent.TempDirectory)`. The sources are mounted read-only; only the results folder and the cache are writable. For connected mode, set `serverUrl` and `project` and define the secret variable named by `tokenVariable` (default `CRAB_TOKEN`). Define the secret variable named by `credentialKeyVariable` (default `CRAB_CREDENTIAL_KEY`) for the credential key; when it is defined, the scan step passes it to the scanner container in both modes. `networkPolicy` takes the absolute path of a [network policy](network.md) on the agent, outside the sources directory. It is mounted read-only as the system policy for the database update and the scan.
 
 ## Jenkins
 
-`integrations/jenkins/Jenkinsfile` needs the Docker Pipeline plugin and a Linux agent with Docker. The scan stage removes any stale results folder, runs `ci --no-fail`, archives the folder and records the SARIF findings with the Warnings Next Generation plugin. It fails when `ci` exits 2, which means incomplete coverage or an artifact that was refused or not written, even if `report.json` exists. The gate stage runs `crab-risk-scan gate`. The console shows the runner summary. An empty `CRAB_CACHE_DIR` uses `$WORKSPACE_TMP/crab-cache`. For connected mode, set `CRAB_SERVER_URL` and `CRAB_PROJECT` and store the token as a Secret text credential named by `CRAB_TOKEN_CREDENTIAL`.
+`integrations/jenkins/Jenkinsfile` needs the Docker Pipeline plugin and a Linux agent with Docker. The scan stage removes any stale results folder, runs `ci --no-fail`, archives the folder and records the SARIF findings with the Warnings Next Generation plugin. It fails when `ci` exits 2, which means incomplete coverage or an artifact that was refused or not written, even if `report.json` exists. The gate stage runs `crab-risk-scan gate`. The console shows the runner summary. An empty `CRAB_CACHE_DIR` uses `$WORKSPACE_TMP/crab-cache`. For connected mode, set `CRAB_SERVER_URL` and `CRAB_PROJECT` and store the token as a Secret text credential named by `CRAB_TOKEN_CREDENTIAL`. For credential exceptions, store the project's `CRAB_CREDENTIAL_KEY` as a Secret text credential and set `CRAB_CREDENTIAL_KEY_CREDENTIAL` to its ID; the scan stage binds it in standalone and connected mode. The default, empty, scans without a key. The gate stage does not need the key.
 
 ## pre-commit
 

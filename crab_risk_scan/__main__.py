@@ -45,6 +45,8 @@ def run_scan(args):
         pipeline.write_scan_outputs(result, args)
     except (OSError, ValueError) as exc:
         return fail("scan", f"cannot write outputs: {exc}")
+    if credential := runner.credential_identity_line(result.report):
+        print(f"crab-risk-scan scan: warning: {credential}", file=sys.stderr)
     if result.exit_code == 2:
         incomplete("scan", result.report)
     if result.raw_error:

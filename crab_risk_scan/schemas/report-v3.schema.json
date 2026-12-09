@@ -43,6 +43,14 @@
         "jinja": {"$ref": "#/$defs/containerScope"}
       }
     },
+    "credential_identity": {
+      "type": "object", "additionalProperties": false,
+      "required": ["key", "unidentified"],
+      "properties": {
+        "key": {"enum": ["present", "missing", "invalid"]},
+        "unidentified": {"type": "integer", "minimum": 0}
+      }
+    },
     "imports": {"type": "array", "items": {"$ref": "#/$defs/import"}},
     "findings": {"type": "array", "items": {"$ref": "#/$defs/finding"}},
     "groups": {"type": "array", "items": {"$ref": "#/$defs/group"}},

@@ -63,7 +63,6 @@ For PostgreSQL, set `POSTGRES_PASSWORD` and `CRAB_DATABASE_URL=postgresql+psycop
 | Allowed scan roots for path jobs | | `CRAB_SCAN_ROOTS` (`os.pathsep`-separated absolute paths) | none: path jobs are rejected |
 | Allowed git hosts | | `CRAB_GIT_HOSTS` (comma-separated `host` or `host:port`) | none: git sources are rejected |
 | Worker vulnerability database cache | | `CRAB_CACHE_DIR` | Scanner’s user cache, `/opt/crab/cache` in the image |
-| Worker credential matching | | `CRAB_CREDENTIAL_KEY` | unset: no stable credential exceptions |
 | First administrator | | `CRAB_ADMIN_USERNAME`, `CRAB_ADMIN_PASSWORD` | `admin`, generated password |
 | Session lifetime in hours | | `CRAB_SESSION_HOURS` | 12 |
 | Job lease in seconds | | `CRAB_LEASE_SECONDS` | 300 |
@@ -74,6 +73,7 @@ For PostgreSQL, set `POSTGRES_PASSWORD` and `CRAB_DATABASE_URL=postgresql+psycop
 | Failed sign-ins per client address per lockout window | | `CRAB_LOGIN_MAX_FAILURES_PER_CLIENT` (0 disables) | 100 |
 | Concurrent password hash computations | | `CRAB_PASSWORD_HASH_CONCURRENCY` | 4 |
 | OpenAPI document and Swagger UI | | `CRAB_API_DOCS=1` | disabled |
+| Credential identity key | | `CRAB_CREDENTIAL_KEY` (64 hex characters), in the worker and scan environment only. The API server never reads it. See [Workers](#workers). | unset: credential findings cannot be excepted or matched across scans |
 
 Uploads accept up to 32 MiB per report and per SBOM. Larger documents receive 413.
 
@@ -131,7 +131,7 @@ crab-risk-scan worker --server https://crab.example.com \
 
 The worker reads its token from the `CRAB_WORKER_TOKEN` environment variable, which keeps it out of process listings; `--token` exists but exposes the token on the command line.
 
-Set `CRAB_CACHE_DIR` in the worker process to the trusted, prepared Trivy and OSV database cache outside all checkouts. There is no `worker --cache-dir` flag. For credential triage, the worker’s scan subprocess also needs the same project-specific `CRAB_CREDENTIAL_KEY` as other trusted scan producers. Neither setting on the API process changes a separate worker container’s environment. Worker tokens and process environments are instance-wide; there is no per-project worker key selector. If workers serve multiple projects, use project-scoped CI scans for keyed triage rather than sharing a key between projects.
+Set `CRAB_CACHE_DIR` in the worker process to the trusted, prepared Trivy and OSV database cache outside all checkouts. There is no `worker --cache-dir` flag. For credential triage, the worker also needs `CRAB_CREDENTIAL_KEY`, described below. Neither setting on the API process changes a separate worker container’s environment.
 
 `--server` must use https unless it is a loopback address (`localhost`, `127.0.0.1` or `::1`) and must not contain credentials; otherwise the worker exits 2 at startup without contacting the server. Other `*.localhost` names count as remote because the system resolver may send them to DNS, while bare `localhost` normally resolves from the hosts file. `ci --server` keeps its older rule and still accepts `*.localhost` names over plain http. `--allow-insecure-server` lifts the https rule for a trusted private network and prints a warning, but it does not bypass a network policy. The rule looks only at `--server`: without a network policy the worker honours `HTTP_PROXY`, so a loopback URL can still reach the server through a plain-http proxy. Clear the proxy variables or set `NO_PROXY` for the server host, or use a network policy, which disables proxies.
 
@@ -145,9 +145,13 @@ python -m crab_risk_scan scan <dir> --output <tmp>/report.json [--sbom --output 
        [--network-policy FILE ...]
 ```
 
+The worker checks `--engines` names against the engine registry before running the scan, and passes the normalized list (`osv` becomes `osv-scanner`). A job with an unknown name or with `trivy-image` fails with `invalid engines option: ...` and runs no scan.
+
 With `--engine-manifest` (default `CRAB_ENGINE_MANIFEST`), the worker refuses to start when the [engine manifest](integrations.md#engine-integrity-manifest) cannot be used and passes its absolute path to every scan. Each scan checks the manifest again against the job's source. A refused engine fails its import, so the stored scan is incomplete (exit 2).
 
 The worker never passes `--keep-raw`. Exit 0, 1 or 2 with a report completes the job and stores a scan. A `succeeded` job means a report was stored, not that the gate passed or all engines ran. Open the linked scan and inspect its errors and imports. Other outcomes fail the job with a log tail of at most 64 KiB.
+
+Set `CRAB_CREDENTIAL_KEY` on every worker. Credential findings (all `secrets` findings and Bandit B105, B106 and B107) can be excepted and matched across scans only when the scan that produced them had a valid key; see [Triage and reports](#triage-and-reports). The scan subprocess inherits the worker's environment and computes the credential identity itself. External engines run with an isolated environment that does not include the key. Any worker can claim any project's job, so all workers of a deployment must share one key, and they apply it to every project they serve. CI runners that upload to the same project need the same key, or their fingerprints differ from the workers'. A missing or mismatched key on one scan can make the credential findings of earlier keyed scans look fixed in comparisons and resolved in finding history. Separate keys per project need separate deployments. Rotating the key changes every credential fingerprint, so existing credential exceptions stop matching and need a new review, and the first scan with the new key can list earlier credential findings as fixed and the same credentials as new. Generate a key with `python -c "import secrets; print(secrets.token_hex(32))"` and store it like the worker token. The Compose worker reads `CRAB_CREDENTIAL_KEY` from `.env`.
 
 | Mechanism | Behaviour |
 |---|---|
@@ -163,6 +167,8 @@ The worker never passes `--keep-raw`. Exit 0, 1 or 2 with a report completes the
 
 Schedules use five-field cron expressions in UTC: minute, hour, day of month, month and day of week. Fields accept lists, ranges, steps and three-letter names. When both day fields are restricted, either one matches. Each API instance runs the schedule loop. A compare-and-set on `next_run_at` lets exactly one instance enqueue each due run, so several instances never double-enqueue. Runs missed while every instance was down are not backfilled: the next run is computed from the current time.
 
+Each run checks the stored source and options again. Job and schedule options accept only engine names from the registry (`osv` for `osv-scanner`) and answer 422 otherwise. A schedule saved by an earlier release with an unknown engine, or with `trivy-image`, records a failed job with `schedule options rejected: ...` at every run until its engines are fixed. Saving its options returns 422 until the engines field is corrected; enabling or disabling it alone still works. A stored `osv` keeps showing as `osv` until the schedule's options are saved again, while the jobs it creates use `osv-scanner`.
+
 ## Triage and reports
 
 Credential exceptions apply only to findings with [keyed source evidence](integrations.md#credential-identity). Saving an exception for a tracking-only credential does not suppress it, even if a summary count suggests otherwise ([#104](https://github.com/jarhu/crab-risk-scan/issues/104), [#161](https://github.com/jarhu/crab-risk-scan/issues/161)). If a project key is lost or rotated, review both occurrences: comparison and history can mislabel a still-present credential as fixed/resolved ([#195](https://github.com/jarhu/crab-risk-scan/issues/195)).
@@ -174,6 +180,8 @@ curl -H "Authorization: Bearer $CRAB_TOKEN" -o crab-exceptions.json \
     https://crab.example.com/api/v1/projects/demo/exceptions/export
 crab-risk-scan gate report.json --exceptions crab-exceptions.json
 ```
+
+A credential finding without a credential identity (`credential_identity` is absent from the report finding) stays open: no project or embedded exception suppresses it, scan comparisons list it as new, and finding history never marks it resolved. This happens when the scan had no valid `CRAB_CREDENTIAL_KEY`, when the finding has no line range (for example a Checkov file-level secret) or when its source lines could not be read. A rescan with the key helps only in the first case. The finding's earlier occurrence is listed as unverified if that scan also lacked an identity. If the earlier scan had one, for example before a worker lost its key, and both scans have comparable coverage, the earlier occurrence is listed as fixed and history marks it resolved, although the credential is still present. See [coverage](coverage.md) and [upgrading stored scans and exceptions](roadmap.md#upgrading-stored-scans-and-exceptions).
 
 ## Finding history and ownership
 

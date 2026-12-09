@@ -15,6 +15,7 @@ from urllib.parse import unquote_to_bytes, urlsplit
 
 from sqlalchemy import and_, delete, func, not_, or_, select, update
 
+from .. import engines as engine_registry
 from ..evidence import CREDENTIAL_RULES, exception_eligible
 from ..ownership import summarize as summarize_ownership
 from ..validation import report_validator
@@ -479,6 +480,7 @@ def finding_item(finding, row, day):
     item = overlay_finding(finding, row, day)
     item["status"] = "suppressed" if item["suppressed"] else "open"
     item["exception"] = item.get("exception")
+    item["exception_eligible"] = exception_eligible(finding)
     return item
 
 
@@ -641,6 +643,12 @@ def validate_options(options):
         engines = options["engines"]
         if not isinstance(engines, str) or not ENGINES.fullmatch(engines):
             raise ApiError(422, "options.engines must be auto, all, none or a comma-separated engine list")
+        try:
+            engines = engine_registry.normalize_names(engines)
+        except ValueError as exc:
+            raise ApiError(422, f"options.engines: {exc}") from None
+        if "trivy-image" in engines.split(","):
+            raise ApiError(422, "options.engines: trivy-image needs an image reference, which jobs do not accept")
         result["engines"] = engines
     if options.get("sbom") is not None:
         if not isinstance(options["sbom"], bool):
@@ -856,10 +864,14 @@ def enqueue_due(db, settings, now=None):
             scan_path = db.scalar(select(Project.scan_path).where(Project.id == project_id))
             checked = validate_source(source, settings, scan_path=scan_path, confined=not admin_source)
             job.source = queued_source(checked, admin_source=admin_source, scan_path=scan_path)
-            job.options = validate_options(options)
         except ApiError as exc:
             job.status, job.finished_at, job.error = "failed", now, f"schedule source rejected: {exc.detail}"
         else:
+            try:
+                job.options = validate_options(options)
+            except ApiError as exc:
+                job.status, job.finished_at, job.error = "failed", now, f"schedule options rejected: {exc.detail}"
+        if job.status != "failed":
             try:
                 check_queue_capacity(db, project_id)
             except ApiError as exc:
