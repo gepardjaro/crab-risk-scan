@@ -123,7 +123,12 @@ def assess(targets, settings, local):
                     hit("CRAB-IMGREF-002", "unapproved_" + key, "Use an image reference approved by the operator's source policy.")
     for scope in ("dockerfile", "compose"):
         coverage = local["container_coverage"].get(scope, {})
-        if coverage.get("status") == "partial" or "parser_not_installed" in coverage.get("reasons", []):
+        source_reasons = set(coverage.get("reasons", []))
+        # Unknown final USER is independent of reference discovery; heredocs are already
+        # represented by an unresolved reference in Inventory.dockerfile.
+        if scope == "dockerfile":
+            source_reasons.discard("dockerfile_user_unknown")
+        if (coverage.get("status") == "partial" and source_reasons) or "parser_not_installed" in source_reasons:
             reasons.add("image_reference_source_incomplete")
     if any(error.get("reason") == "image_discovery_limit" for error in local["errors"]):
         reasons.add("image_discovery_limit")

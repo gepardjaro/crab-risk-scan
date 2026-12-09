@@ -39,3 +39,4 @@ class ImageReferencePolicyTests(unittest.TestCase):
             self.assertEqual([(h["rule"], h["line"]) for h in hits], [("CRAB-IMGREF-001", 2)])
             self.assertEqual(hits[0]["image_reference"]["form"], "tag")
             self.assertEqual(report["container_coverage"]["image-references"]["status"], "complete")
+            self.assertEqual(report["container_coverage"]["dockerfile"]["status"], "partial")
