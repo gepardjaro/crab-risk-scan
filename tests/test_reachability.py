@@ -256,6 +256,27 @@ class DynamicDispatchTests(Case):
         # A local function named exec is not the built-in.
         found = self.evidence({"main.py": "def exec(s):\n    return s\nexec('x')\n"})
         self.assertEqual((found["status"], found["reasons"]), ("not_observed", []))
+        # Module-level bindings and `global` names hide a builtin in the whole file.
+        for code in ("from helpers import __import__\n__import__('widgetlib').parse(1)\n",
+                     "def f():\n    global eval\n    eval = len\neval('widgetlib')\n"):
+            with self.subTest(code=code):
+                found = self.evidence({"main.py": code})
+                self.assertEqual((found["status"], found["reasons"]), ("not_observed", []))
+
+    def test_scoped_bindings_do_not_hide_builtins(self):
+        # A parameter, local, class attribute or comprehension variable named like a builtin leaves the real
+        # builtin in use elsewhere in the file.
+        for code, reason in (("def helper(__import__):\n    pass\n__import__('widgetlib').parse('x')\n", "dynamic_import"),
+                             ("def helper():\n    __import__ = len\n__import__('widgetlib')\n", "dynamic_import"),
+                             ("class C:\n    exec = None\nexec('import widgetlib')\n", "dynamic_code"),
+                             ("[getattr for getattr in ()]\nimport widgetlib\ngetattr(widgetlib, 'parse')(1)\n",
+                              "dynamic_attribute"),
+                             ("f = lambda vars: vars\nimport widgetlib\nvars(widgetlib)['parse'](1)\n",
+                              "dynamic_attribute")):
+            with self.subTest(code=code):
+                found = self.evidence({"main.py": code})
+                self.assertEqual(found["status"], "unknown")
+                self.assertIn(reason, found["reasons"])
         # A membership test or a key listing reads no module; neither do unrelated lookups on helper modules.
         for code in ("import sys\nif 'widgetlib' in sys.modules:\n    pass\n",
                      "import sys\nif 'widgetlib' not in sys.modules:\n    pass\n",
@@ -316,6 +337,26 @@ class DynamicDispatchTests(Case):
         # The exporter alone, with no local import in scope, changes nothing.
         found = self.evidence({"compat.py": "from widgetlib import parse\n", "svc/requirements.txt": "",
                                "svc/app.py": "import json\n"}, osv=osv)
+        self.assertEqual((found["status"], found["reasons"]), ("not_observed", []))
+
+    def test_renamed_reexport_chains(self):
+        osv = save(self.folder, "osv-svc.json", {"results": [lockfile("svc/requirements.txt")]})
+        for facade in ("from compat import parse as load\n",
+                       "from compat import parse as p1\n",  # two hops: facade renames, svc imports from facade2
+                       ):
+            files = {"compat.py": "from widgetlib import parse\n", "facade.py": facade, "svc/requirements.txt": ""}
+            if "p1" in facade:
+                files["facade2.py"] = "from facade import p1 as load\n"
+                files["svc/app.py"] = "from facade2 import load\nload(1)\n"
+            else:
+                files["svc/app.py"] = "from facade import load\nload(1)\n"
+            with self.subTest(facade=facade):
+                found = self.evidence(files, osv=osv)
+                self.assertEqual((found["status"], found["reasons"]), ("unknown", ["reexport"]))
+        # A rename of a name no local module exports from the package changes nothing.
+        found = self.evidence({"compat.py": "from widgetlib import parse\n", "facade.py": "from helpers import tidy as load\n",
+                               "helpers.py": "def tidy(x):\n    return x\n", "svc/requirements.txt": "",
+                               "svc/app.py": "from facade import load\nload(1)\n"}, osv=osv)
         self.assertEqual((found["status"], found["reasons"]), ("not_observed", []))
 
     def test_shadowed_module(self):

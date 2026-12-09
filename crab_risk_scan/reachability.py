@@ -318,7 +318,7 @@ def syntax(text):
 class Facts:
     """What one file binds, references and loads dynamically. No source text is kept."""
     __slots__ = ("refs", "imports", "code", "attributes", "accessor", "stars", "ambiguous", "exports", "wanted",
-                 "local_star")
+                 "local_star", "renames")
 
     def __init__(self):
         self.refs = []            # (qualname, position, line, column, ambiguous)
@@ -331,6 +331,7 @@ class Facts:
         self.exports = {}         # name -> tracked qualnames bound by import (a local module re-exports them)
         self.wanted = set()       # names taken from local modules
         self.local_star = False   # a star import of a local module
+        self.renames = set()      # (alias, name) pairs of renamed imports from local modules
 
 
 class _Columns:
@@ -429,16 +430,40 @@ def _dynamic(found, qualname, top, parent, call, lookups):
             found.accessor = True   # vars() is locals()
 
 
+NESTED_SCOPES = (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda, ast.ClassDef,
+                 ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)
+
+
+def _bound_names(node):
+    """Names one binding node introduces in its own scope."""
+    if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.ExceptHandler,
+                         ast.MatchAs, ast.MatchStar)) or isinstance(node, TYPE_PARAMS):
+        return [node.name] if node.name else []
+    if isinstance(node, ast.Name):
+        return [node.id] if isinstance(node.ctx, (ast.Store, ast.Del)) else []
+    if isinstance(node, ast.MatchMapping):
+        return [node.rest] if node.rest else []
+    if isinstance(node, ast.Import):
+        return [a.asname or a.name.partition(".")[0] for a in node.names]
+    if isinstance(node, ast.ImportFrom):
+        return [a.asname or a.name for a in node.names if a.name != "*"]
+    return []
+
+
 def facts(module, text, roots, local):
     """Collect bindings, resolved references and dynamic constructs with ast.walk; no recursion."""
     columns = _Columns(text)
     parents, annotations = {}, set()
     imported, other = defaultdict(set), set()
     local_bound = set()
+    module_bound = set()  # names bound in module scope, which hide a builtin everywhere in the file
+    nested = {}           # node -> inside a function, lambda, class or comprehension scope
     found = Facts()
     for node in ast.walk(module):
+        inner = nested.get(node, False) or isinstance(node, NESTED_SCOPES)
         for child in ast.iter_child_nodes(node):
             parents[child] = node
+            nested[child] = inner
         annotation = None
         if isinstance(node, ast.arg):
             other.add(node.arg)
@@ -483,8 +508,14 @@ def facts(module, text, roots, local):
                 if is_local:
                     found.wanted.add(alias.name)
                     local_bound.add(name)
+                    if name != alias.name:
+                        found.renames.add((name, alias.name))
         elif isinstance(node, TYPE_PARAMS):
             other.add(node.name)
+        if isinstance(node, ast.Global):
+            module_bound.update(node.names)
+        elif not nested.get(node, False):
+            module_bound.update(_bound_names(node))
         if annotation is not None:
             # Names in an annotation are types, but a call written in one runs when the annotation is evaluated.
             stack = [(annotation, False)]
@@ -506,9 +537,11 @@ def facts(module, text, roots, local):
                 found.ambiguous.update(tracked)
     ambiguous = {name for name, targets in imported.items()
                  if name in bindings and (len(targets) > 1 or name in other)}
-    for name in DYNAMIC_BUILTINS - imported.keys() - other:
+    # A builtin's name bound only inside a function, class or comprehension leaves the real builtin in use
+    # elsewhere in the file, so it stays dynamic; a module-level binding or a `global` name hides it.
+    for name in DYNAMIC_BUILTINS - bindings.keys() - module_bound:
         bindings[name] = ["builtins." + name]
-    if "__builtins__" not in imported and "__builtins__" not in other:
+    if "__builtins__" not in bindings and "__builtins__" not in module_bound:
         bindings["__builtins__"] = ["builtins"]
 
     resolved = {}
@@ -623,6 +656,17 @@ def decide(tree, scope, symbols):
         # A local module that re-exports an affected name can sit outside the scope (a shared root module).
         exporters = {name for item in tree.facts.values() for name, qs in item.exports.items()
                      if any(related(q) for q in qs)}
+        # Follow renames through local modules (`from compat import parse as load`), breadth first.
+        aliases = defaultdict(set)
+        for item in tree.facts.values():
+            for alias, name in item.renames:
+                aliases[name].add(alias)
+        pending = list(exporters)
+        while pending:
+            for alias in aliases.pop(pending.pop(), ()):
+                if alias not in exporters:
+                    exporters.add(alias)
+                    pending.append(alias)
         if exporters & wanted or (exporters and local_star):
             reasons.add("reexport")
     if tree.local & roots:
