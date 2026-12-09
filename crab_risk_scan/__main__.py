@@ -4,6 +4,7 @@ import sys
 from pathlib import Path
 
 from . import engines, netpolicy, pipeline, runner
+from .analysis import cli as analysis_cli
 from .evidence import INVALID, LEVELS, array, load_json, mapping, network_path, validate_saved_flow
 from .policy import exit_status, reevaluate
 from .reports import UnsafeOutputError, atomic_write
@@ -282,6 +283,7 @@ def build_parser():
     # standard library at import time; server dependencies load inside the handlers.
     runner.add_cli(sub)
     server_cli.add_cli(sub)
+    analysis_cli.add_cli(sub)
     return parser
 
 
