@@ -1,0 +1,2 @@
+const value = location.hash;
+document.body.innerHTML = value;

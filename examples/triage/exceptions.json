@@ -1,0 +1,30 @@
+{
+  "version": 2,
+  "exceptions": [
+    {
+      "fingerprint": "347555fe5bce8480b9959ba1034a7c216e35927b993b60334960a3c02d55e1bc",
+      "status": "accepted",
+      "reason": "Synthetic example: the image runs as root until the base image moves to a non-root user.",
+      "reviewer": "security-team",
+      "expires": "2000-01-01",
+      "ticket": "SEC-1001"
+    },
+    {
+      "fingerprint": "42934defd0da2b185de5355e256a9ac00cbefd9ed5ec66084456321587c6025c",
+      "status": "not_affected",
+      "justification": "code_not_reachable",
+      "reason": "Synthetic example: the application never calls the affected function of crab-demo-leaf.",
+      "reviewer": "security-team",
+      "expires": "2099-12-31",
+      "ticket": "SEC-1002"
+    },
+    {
+      "fingerprint": "fcbcef47297348e289eebd023a0299f0b43e5b9115d4ec302228086f0fa5ba00",
+      "status": "false_positive",
+      "reason": "Synthetic example: an entry whose finding no longer exists.",
+      "reviewer": "security-team",
+      "expires": "2099-12-31",
+      "ticket": "SEC-1003"
+    }
+  ]
+}
