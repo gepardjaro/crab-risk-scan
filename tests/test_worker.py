@@ -1,5 +1,6 @@
 import argparse
 import contextlib
+import http.server
 import io
 import json
 import os
@@ -418,6 +419,390 @@ class WorkerUnitTests(unittest.TestCase):
         self.assertIn("must use https", result.stderr)
         self.assertNotIn("crab_synthetic", result.stderr)
         self.assertNotIn("polling", result.stdout + result.stderr)
+
+
+CANARY = "SYNTH-CANARY-7f3a"
+
+
+class SyntheticServer:
+    """A stdlib HTTP server whose answer is chosen by `mode`. Every body carries CANARY, which must
+    never reach an exception message or the worker's output."""
+
+    BODIES = {
+        "html200": (200, f"<html><body>{CANARY} maintenance</body></html>".encode()),
+        "list200": (200, f'["{CANARY}"]'.encode()),
+        "empty200": (200, b""),
+        "deep200": (200, b"[" * 200000),
+        "huge200": (200, b'{"detail": "' + CANARY.encode() + b"x" * worker_module.RESPONSE_LIMIT + b'"}'),
+        "html500": (500, f"<html>{CANARY}</html>".encode()),
+        "deep500": (500, b"[" * 200000),
+        "conflict409": (409, b'{"detail": "job lease is no longer active"}'),
+    }
+
+    def __init__(self, mode="html200"):
+        self.mode = mode
+        owner = self
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_POST(self):
+                self.rfile.read(int(self.headers.get("Content-Length") or 0))
+                owner.answer(self)
+
+            def log_message(self, *args):
+                pass
+
+        self.httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.httpd.daemon_threads = True
+        self.thread = threading.Thread(target=self.httpd.serve_forever, daemon=True)
+        self.thread.start()
+        self.url = f"http://127.0.0.1:{self.httpd.server_address[1]}"
+
+    def close(self):
+        self.httpd.shutdown()
+        self.httpd.server_close()
+
+    def answer(self, handler):
+        handler.close_connection = True
+        if self.mode == "garbage":
+            handler.wfile.write(f"GARBAGE {CANARY}\r\n\r\n".encode())
+            return
+        if self.mode == "truncated200":
+            handler.send_response(200)
+            handler.send_header("Content-Length", "1000")
+            handler.end_headers()
+            handler.wfile.write(f'{{"detail": "{CANARY}'.encode())
+            return
+        status, body = self.BODIES[self.mode]
+        handler.send_response(status)
+        handler.send_header("Content-Type", "text/html" if body.startswith(b"<") else "application/json")
+        handler.send_header("Content-Length", str(len(body)))
+        handler.end_headers()
+        handler.wfile.write(body)
+
+
+def isolated_run(test, args):
+    """Run worker.run() without the host's network policy, scan roots, git hosts or engine manifest;
+    return (exit code, stderr). run() installs a SIGTERM handler, which is restored afterwards."""
+    environ = {key: value for key, value in os.environ.items()
+               if key in ("PATH", "SYSTEMROOT", "TEMP", "TMP", "TMPDIR", "HOME", "USERPROFILE")}
+    test.addCleanup(signal.signal, signal.SIGTERM, signal.getsignal(signal.SIGTERM))
+    load = worker_module.netpolicy.load
+    stderr = io.StringIO()
+    with mock.patch.dict(os.environ, environ, clear=True), \
+            mock.patch.object(worker_module.netpolicy, "load",
+                              side_effect=lambda paths: load(paths, environ={}, system_path=None)), \
+            contextlib.redirect_stderr(stderr), contextlib.redirect_stdout(io.StringIO()):
+        code = worker_module.run(args)
+    return code, stderr.getvalue()
+
+
+def run_args(server, **extra):
+    values = dict(server=server, token="crab_synthetic_TOKEN", allow_insecure_server=False, name="unit", once=True,
+                  poll_interval=0.01, allow_git=False, scan_root=[], git_host=[], timeout=10, network_policy=[],
+                  engine_manifest=None)
+    values.update(extra)
+    return argparse.Namespace(**values)
+
+
+def wait_for(predicate, timeout=10):
+    deadline = time.monotonic() + timeout
+    while not predicate():
+        if time.monotonic() > deadline:
+            return False
+        time.sleep(0.02)
+    return True
+
+
+class RecordingClient:
+    """Stands in for Client: answers per path and records every request."""
+
+    def __init__(self, answers):
+        self.answers = answers
+        self.calls = []
+
+    def request(self, method, path, body=None):
+        self.calls.append((method, path, body))
+        answer = self.answers[path.rsplit("/", 1)[-1]]
+        if isinstance(answer, list):
+            answer = answer.pop(0)
+        if isinstance(answer, BaseException):
+            raise answer
+        return answer
+
+
+class ServerResponseTests(unittest.TestCase):
+    """Regression (#105): responses that are not JSON objects, and errors of the worker itself, must
+    neither end the worker nor kill the heartbeat."""
+
+    def setUp(self):
+        self.server = SyntheticServer()
+        self.addCleanup(self.server.close)
+        self.client = Client(self.server.url, "crab_x", timeout=10)
+        self.temp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        self.addCleanup(self.temp.cleanup)
+
+    def request(self, mode):
+        self.server.mode = mode
+        return self.client.request("POST", "/workers/claim", {"worker": "unit"})
+
+    def test_invalid_bodies_raise_invalid_response_without_the_body(self):
+        for mode in ("html200", "list200", "deep200", "huge200"):
+            with self.subTest(mode=mode), self.assertRaises(worker_module.InvalidResponse) as caught:
+                self.request(mode)
+            self.assertEqual(caught.exception.status, 200)
+            self.assertEqual(str(caught.exception), "HTTP 200: response is not a JSON object")
+        self.assertEqual(self.request("empty200"), (200, None))
+
+    def test_malformed_http_responses_are_server_errors(self):
+        with self.assertRaises(worker_module.InvalidResponse) as caught:
+            self.request("garbage")
+        self.assertEqual(caught.exception.status, 0)
+        self.assertEqual(str(caught.exception), "malformed HTTP response")
+        # A body cut short reads as the bytes that arrived, which are not a JSON object.
+        with self.assertRaises(worker_module.InvalidResponse) as caught:
+            self.request("truncated200")
+        self.assertEqual(str(caught.exception), "HTTP 200: response is not a JSON object")
+
+    def test_error_statuses_keep_their_status_without_the_body(self):
+        for mode, status in (("html500", 500), ("deep500", 500), ("conflict409", 409)):
+            with self.subTest(mode=mode), self.assertRaises(worker_module.ServerError) as caught:
+                self.request(mode)
+            self.assertNotIsInstance(caught.exception, worker_module.InvalidResponse)
+            self.assertEqual(caught.exception.status, status)
+            self.assertNotIn(CANARY, str(caught.exception))
+
+    def test_heartbeat_survives_invalid_responses_and_then_sees_the_lost_lease(self):
+        stream = io.StringIO()
+        beat = Heartbeat(self.client, 1, "unit", 300, stream)
+        beat.interval = 0.05
+        with mock.patch.object(threading, "excepthook") as hook:
+            beat.start()
+            self.addCleanup(beat.stop)
+            self.assertTrue(wait_for(lambda: stream.getvalue().count("failed") >= 3))
+            self.assertTrue(beat.is_alive())
+            self.assertFalse(beat.lost)
+            self.assertFalse(beat.cancelled.is_set())
+            self.server.mode = "conflict409"
+            self.assertTrue(beat.cancelled.wait(10))
+            beat.join(10)
+            hook.assert_not_called()
+        self.assertTrue(beat.lost)
+        self.assertNotIn(CANARY, stream.getvalue())
+
+    def test_heartbeat_logs_unexpected_errors_and_keeps_running(self):
+        stream = io.StringIO()
+        client = RecordingClient({"heartbeat": RuntimeError(CANARY)})
+        client.answers["heartbeat"] = [RuntimeError(CANARY)] * 3 + [(200, None)] * 1000
+        beat = Heartbeat(client, 1, "unit", 300, stream)
+        beat.interval = 0.05
+        with mock.patch.object(threading, "excepthook") as hook:
+            beat.start()
+            self.addCleanup(beat.stop)
+            self.assertTrue(wait_for(lambda: "not a JSON object" in stream.getvalue()))
+            self.assertTrue(beat.is_alive())
+            beat.stop()
+            hook.assert_not_called()
+        self.assertIn("failed: RuntimeError", stream.getvalue())
+        self.assertNotIn(CANARY, stream.getvalue())
+        self.assertFalse(beat.lost)
+
+    def test_heartbeat_gives_up_once_a_whole_lease_passed_without_success(self):
+        stream = io.StringIO()
+        client = RecordingClient({"heartbeat": [worker_module.InvalidResponse(200)] * 1000})
+        beat = Heartbeat(client, 1, "unit", 0.4, stream)
+        beat.interval = 0.05
+        beat.start()
+        self.addCleanup(beat.stop)
+        self.assertTrue(beat.cancelled.wait(10))
+        self.assertTrue(beat.lost)
+        self.assertIn("within its lease", stream.getvalue())
+
+    def test_heartbeat_ignores_an_unusable_lease_duration(self):
+        for value in (None, 0, -5, "30", True, float("nan"), float("inf")):
+            with self.subTest(value=value):
+                beat = Heartbeat(RecordingClient({"heartbeat": (200, {"lease_seconds": value, "cancelled": False})}),
+                                 1, "unit", 30, io.StringIO())
+                self.assertTrue(beat.beat())
+                self.assertEqual((beat.lease, beat.interval), (30, 10.0))
+        beat = Heartbeat(RecordingClient({"heartbeat": (200, {"lease_seconds": 6, "cancelled": False})}),
+                         1, "unit", 30, io.StringIO())
+        self.assertTrue(beat.beat())
+        self.assertEqual((beat.lease, beat.interval), (6.0, 2.0))
+        cancelled = Heartbeat(RecordingClient({"heartbeat": (200, {"lease_seconds": 0, "cancelled": True})}),
+                              1, "unit", 30, io.StringIO())
+        self.assertFalse(cancelled.beat())
+        self.assertTrue(cancelled.cancelled.is_set())
+        self.assertFalse(cancelled.lost)
+
+    def test_claim_validates_the_response(self):
+        invalid = [None, [], {}, {"job": None}, {"job": []}, {"job": {}}, {"job": {"id": "1"}},
+                   {"job": {"id": True}}, {"job": {"id": 1.0}}, {"job": {"id": None}}]
+        invalid += [{"job": {"id": 1}, "lease_seconds": value}
+                    for value in (0, -1, "300", True, float("nan"), float("inf"), [300])]
+        for body in invalid:
+            with self.subTest(body=body), self.assertRaises(worker_module.InvalidResponse):
+                Worker(RecordingClient({"claim": (200, body)}), "unit", stream=io.StringIO()).claim()
+        for body in ({"job": {"id": 1}}, {"job": {"id": 1}, "lease_seconds": 300},
+                     {"job": {"id": 1}, "lease_seconds": 2.5}, {"job": {"id": 1}, "lease_seconds": None}):
+            with self.subTest(body=body):
+                self.assertEqual(Worker(RecordingClient({"claim": (200, body)}), "unit",
+                                        stream=io.StringIO()).claim(), body)
+        self.assertIsNone(Worker(RecordingClient({"claim": (204, None)}), "unit", stream=io.StringIO()).claim())
+
+    def process(self, answers, **patches):
+        client = RecordingClient(answers)
+        stream = io.StringIO()
+        worker = Worker(client, "unit", stream=stream)
+        claim = {"job": {"id": 7, "project": "demo", "attempts": 1}, "lease_seconds": 300, "lease_protocol": 2}
+        with contextlib.ExitStack() as stack:
+            for name, value in patches.items():
+                stack.enter_context(mock.patch.object(worker, name, value))
+            outcome = worker.process(claim)
+        self.assertFalse(any(t.name == "crab-heartbeat-7" for t in threading.enumerate()))
+        return outcome, client, stream.getvalue()
+
+    def test_unexpected_execute_error_fails_the_job_with_its_type_only(self):
+        secret = os.path.join(self.temp.name, CANARY)
+        execute = mock.Mock(side_effect=OSError(28, "No space left on device", secret))
+        outcome, client, output = self.process({"fail": (200, {"id": 7, "status": "failed"})}, execute=execute)
+        self.assertEqual(outcome, "error")
+        (method, path, body), = client.calls
+        self.assertEqual(path, "/jobs/7/fail")
+        self.assertEqual(body["error"], "worker error: OSError")
+        self.assertEqual((body["worker"], body["attempt"]), ("unit", 1))
+        self.assertNotIn(CANARY, json.dumps(client.calls) + output)
+        self.assertIn("job 7 failed: worker error: OSError", output)
+
+    def test_unusable_workspace_fails_the_job_and_stops_the_heartbeat(self):
+        with mock.patch.object(worker_module.tempfile, "TemporaryDirectory",
+                               side_effect=PermissionError(13, "Permission denied", CANARY)):
+            outcome, client, output = self.process({"fail": (200, {"id": 7, "status": "failed"})})
+        self.assertEqual(outcome, "error")
+        self.assertEqual(client.calls[0][2]["error"], "worker error: PermissionError")
+        self.assertNotIn(CANARY, output)
+
+    def test_job_errors_are_not_worker_errors(self):
+        outcome, client, _ = self.process({"fail": (200, {"id": 7, "status": "failed"})},
+                                          execute=mock.Mock(side_effect=JobError("unsupported source type")))
+        self.assertEqual(outcome, "failed")
+        self.assertEqual(client.calls[0][2]["error"], "unsupported source type")
+
+    def test_completion_without_a_scan_id_does_not_crash(self):
+        execute = mock.Mock(return_value=({"schema_version": 3}, None, "log"))
+        for response in (None, {}, {"scan_id": "x"}):
+            with self.subTest(response=response):
+                outcome, _, output = self.process({"complete": (200, response)}, execute=execute)
+                self.assertEqual(outcome, "succeeded")
+                self.assertIn("completed as scan unknown", output)
+
+    def test_send_retries_invalid_responses_but_not_client_errors(self):
+        client = RecordingClient({"complete": [worker_module.InvalidResponse(200), (200, {"scan_id": 3})]})
+        worker = Worker(client, "unit", stream=io.StringIO())
+        with mock.patch.object(worker_module.time, "sleep") as sleep:
+            self.assertEqual(worker.send("/jobs/7/complete", {}), (200, {"scan_id": 3}))
+            self.assertEqual(len(client.calls), 2)
+            sleep.assert_called_once()
+            client = RecordingClient({"fail": [worker_module.ServerError(409, "x"), (200, {})]})
+            with self.assertRaises(worker_module.ServerError):
+                Worker(client, "unit", stream=io.StringIO()).send("/jobs/7/fail", {})
+            self.assertEqual(len(client.calls), 1)
+
+    def test_execute_rejects_a_source_that_is_not_an_object(self):
+        worker = Worker(RecordingClient({}), "unit", stream=io.StringIO())
+        for job in ({"source": ["path"]}, {"source": "x"}, {"source": {"type": "path"}, "options": [1]}):
+            with self.subTest(job=job), self.assertRaises(JobError):
+                worker.execute(job, Path(self.temp.name), None)
+
+    def test_git_rev_parse_timeout_is_a_job_error(self):
+        worker = Worker(RecordingClient({}), "unit", allow_git=True, stream=io.StringIO())
+        done = subprocess.CompletedProcess([], 0, "", "")
+
+        def run(command, **kwargs):
+            if "rev-parse" in command:
+                raise subprocess.TimeoutExpired(command, 60)
+            return done
+
+        directory = Path(self.temp.name) / "checkout"
+        with mock.patch.object(worker_module.shutil, "which", return_value="/usr/bin/git"), \
+                mock.patch.object(worker, "git_target", return_value="example.com:443:192.0.2.1"), \
+                mock.patch.object(worker_module.subprocess, "run", side_effect=run):
+            with self.assertRaisesRegex(JobError, "^git rev-parse failed: timed out$"):
+                worker.checkout("https://example.com/r.git", None, directory,
+                                SimpleNamespace(cancelled=threading.Event()))
+
+    def test_poll_loop_survives_invalid_claims(self):
+        claim = mock.Mock(side_effect=[worker_module.InvalidResponse(200), worker_module.InvalidResponse(0, "x"),
+                                       KeyboardInterrupt])
+        with mock.patch.object(Worker, "claim", claim), self.assertRaises(KeyboardInterrupt):
+            isolated_run(self, run_args(self.server.url, once=False))
+        self.assertEqual(claim.call_count, 3)
+
+    def test_once_against_an_html_server_exits_1_without_a_traceback(self):
+        code, stderr = isolated_run(self, run_args(self.server.url))
+        self.assertEqual(code, 1)
+        self.assertIn("claim failed: HTTP 200: response is not a JSON object", stderr)
+        self.assertNotIn("Traceback", stderr)
+        self.assertNotIn(CANARY, stderr)
+
+    def test_consecutive_worker_errors_back_off_then_exit_1(self):
+        waits = []
+
+        class Recording(threading.Event):
+            def wait(self, timeout=None):
+                waits.append(timeout)
+                return False
+
+        claim = mock.Mock(return_value={"job": {"id": 7}})
+        process = mock.Mock(side_effect=["error", "error", "succeeded", "failed", "error", "error", "error",
+                                         "succeeded"])
+        with mock.patch.object(Worker, "claim", claim), mock.patch.object(Worker, "process", process), \
+                mock.patch.object(worker_module.threading, "Event", Recording):
+            code, stderr = isolated_run(self, run_args(self.server.url, once=False, poll_interval=1))
+        self.assertEqual(code, 1)
+        self.assertEqual(process.call_count, 7)
+        # Only worker errors wait, doubling from the poll interval; other outcomes reset the backoff.
+        self.assertEqual(waits, [1, 2, 1, 2])
+        self.assertIn("stopping after 3 consecutive worker errors", stderr)
+
+    def test_unexpected_processing_error_does_not_end_the_poll_loop(self):
+        process = mock.Mock(side_effect=[RuntimeError(CANARY), "succeeded"])
+        claim = mock.Mock(side_effect=[{"job": {"id": 7}}, {"job": {"id": 8}}, KeyboardInterrupt])
+        with mock.patch.object(Worker, "claim", claim), mock.patch.object(Worker, "process", process), \
+                self.assertRaises(KeyboardInterrupt):
+            isolated_run(self, run_args(self.server.url, once=False))
+        self.assertEqual(process.call_count, 2)
+        with mock.patch.object(Worker, "claim", mock.Mock(return_value={"job": {"id": 7}})), \
+                mock.patch.object(Worker, "process", mock.Mock(side_effect=RuntimeError(CANARY))):
+            code, stderr = isolated_run(self, run_args(self.server.url))
+        self.assertEqual(code, 1)
+        self.assertIn("job processing failed: RuntimeError", stderr)
+        self.assertNotIn(CANARY, stderr)
+
+    def test_startup_log_names_only_the_server_origin(self):
+        # Regression (#199): the path, query and fragment of --server went to stderr.
+        server = f"{self.server.url}/synth-path-SECRETPATH/?synthkey=SECRETQUERY#SECRETFRAG"
+        with mock.patch.object(Client, "request", side_effect=OSError("synthetic")):
+            code, stderr = isolated_run(self, run_args(server))
+        self.assertEqual(code, 1)
+        self.assertIn(f"polling {self.server.url} (git disabled)", stderr)
+        for secret in ("SECRETPATH", "SECRETQUERY", "SECRETFRAG", "synthkey"):
+            self.assertNotIn(secret, stderr)
+
+    def test_worker_command_against_an_html_server_exits_1_without_a_traceback(self):
+        # Like test_worker_command_refuses_plaintext_remote_server: this checkout's CLI, run from outside it.
+        launcher = ("import runpy, sys; sys.path.insert(0, sys.argv.pop(1)); "
+                    "runpy.run_module('crab_risk_scan', run_name='__main__', alter_sys=True)")
+        environ = {key: value for key, value in os.environ.items()
+                   if key in ("PATH", "SYSTEMROOT", "TEMP", "TMP", "TMPDIR", "HOME", "USERPROFILE")}
+        with tempfile.TemporaryDirectory() as folder:
+            result = subprocess.run([sys.executable, "-I", "-c", launcher, str(ROOT), "worker", "--server",
+                                     self.server.url + "/SECRETPATH", "--once"], cwd=folder,
+                                    env=dict(environ, CRAB_WORKER_TOKEN="crab_synthetic", NO_PROXY="*"),
+                                    capture_output=True, text=True, timeout=60)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("claim failed: HTTP 200: response is not a JSON object", result.stderr)
+        for text in ("Traceback", CANARY, "crab_synthetic", "SECRETPATH"):
+            self.assertNotIn(text, result.stderr)
 
 
 def free_port():
