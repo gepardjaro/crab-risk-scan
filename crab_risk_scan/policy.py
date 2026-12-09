@@ -20,7 +20,7 @@ STATUSES = ("accepted", "false_positive", "not_affected")
 JUSTIFICATIONS = ("code_not_present", "code_not_reachable", "requires_configuration", "requires_dependency",
                   "requires_environment", "protected_by_compiler", "protected_at_runtime",
                   "protected_at_perimeter", "protected_by_mitigating_control")
-GATES = ("secrets", "malicious", "kev", "epss", "licenses", "max", "image_origin")
+GATES = ("secrets", "malicious", "kev", "epss", "licenses", "max", "image_origin", "image_eol")
 RULE_KEY = re.compile(r"[\w@.+:~^!-]{1,256}/[\w@.+:/~^!-]{1,256}", re.ASCII)
 FINGERPRINT = re.compile(r"[0-9a-f]{64}")
 DATE = re.compile(r"\d{4}-\d{2}-\d{2}")
@@ -54,7 +54,7 @@ class Policy:
     new_only: bool = False
     include_review: bool = True
     gates: dict = field(default_factory=lambda: {"secrets": True, "malicious": True, "kev": True, "epss": None,
-                                                 "licenses": True, "max": {}, "image_origin": {}})
+                                                 "licenses": True, "max": {}, "image_origin": {}, "image_eol": False})
     disabled: frozenset = frozenset()
     severity: dict = field(default_factory=dict)
     deny: frozenset = frozenset()
@@ -109,7 +109,7 @@ def parse_policy(doc):
         result.include_review = boolean(doc["include_review"], reason, "include_review")
     gates = doc.get("gates", {})
     only_keys(gates, GATES, reason, "gates")
-    for name in ("secrets", "malicious", "kev", "licenses"):
+    for name in ("secrets", "malicious", "kev", "licenses", "image_eol"):
         if name in gates:
             result.gates[name] = boolean(gates[name], reason, "gates." + name)
     if "epss" in gates:
@@ -296,6 +296,7 @@ def verified_absence(finding, covered, stable, disabled):
     scope = (producer, finding.get("framework") if producer == "checkov" else None)
     return (finding["fingerprint"] in stable and scope in covered and finding["rule"] != LICENSE_RULE
             and finding["category"] != "container" and finding.get("framework") != "compose-rendered"
+            and not (producer == "crab" and finding["rule"].startswith("CRAB-IMGREF-"))
             and f"{finding['producer']}/{finding['rule']}" not in disabled)
 
 
@@ -634,6 +635,14 @@ def evaluate(report, *, policy=None, exceptions=None, fail_on=None, new_since=No
         count = sum(1 for f in considered if matches(f)) if enabled else 0
         if count:
             violations.append({"gate": name, "count": count})
+    # Independent of CVE counts, suppressions, severity thresholds and new-only comparisons.
+    if gates["image_eol"]:
+        rows = report.get("image_archives", [])
+        statuses = [row.get("os_lifecycle", {}).get("status") for row in rows]
+        if not statuses or any(status not in ("supported", "eol") for status in statuses):
+            errors.append({"reason": "image_eol_coverage_missing"})
+        if count := statuses.count("eol"):
+            violations.append({"gate": "image_eol", "count": count})
     for origin in ORIGINS:
         if origin in gates["image_origin"]:
             limit = LEVELS.index(gates["image_origin"][origin])

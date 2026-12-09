@@ -62,7 +62,7 @@ def builtin(local, root, sources):
     for hit in local:
         if "image_digest" in hit or "runtime_assessment" in hit:
             module = "Exoskeleton"
-        elif hit["rule"] == "CRAB-CTR-001" or hit["rule"].startswith("CRAB-COMPOSE-"):
+        elif hit["rule"] == "CRAB-CTR-001" or hit["rule"].startswith(("CRAB-COMPOSE-", "CRAB-IMGREF-")):
             module = "Burrow"
         else:
             module = "Claws"
@@ -84,6 +84,10 @@ def builtin(local, root, sources):
         elif "rendered_compose" in hit:
             entry.update(framework="compose-rendered", resource=hit["resource"], rendered_compose=hit["rendered_compose"],
                          fingerprint=hit["fingerprint"])
+        elif "image_reference" in hit:
+            entry.update(image_reference=hit["image_reference"],
+                         _identity=[hit["reference_context"], hit["image_reference"]["reason"],
+                                    hit["resolved_reference"]])
         elif "resource" in hit:
             entry.update(framework="compose", resource=hit["resource"], _identity=hit["resource"])
         if hit["rule"] in BUILTIN_CWE:
@@ -232,6 +236,14 @@ def collect(local, *, root, inputs=(), run_manifest=None, revision=None, branch=
             if "aliases" in hit:
                 kept["aliases"] = sorted(set(kept.get("aliases", []) + hit["aliases"]))
     observations = list(unique.values())
+    # Correlate only an exact source-line overlap; retain both independent producers and fingerprints.
+    checkov = {}
+    for hit in observations:
+        if hit["producer"] == "checkov" and hit["rule"] == "CKV_DOCKER_7" and hit.get("line"):
+            checkov.setdefault((hit["path"], hit["line"]), []).append(hit["fingerprint"])
+    for hit in observations:
+        if hit.get("image_reference") and hit["rule"] == "CRAB-IMGREF-001" and (related := checkov.get((hit["path"], hit["line"]))):
+            hit["image_reference"]["related_checkov"] = sorted(set(related))
     for hit in observations:
         if "inputs" in hit:
             hit["inputs"] = sorted(set(hit["inputs"]))

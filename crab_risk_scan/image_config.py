@@ -351,7 +351,7 @@ def _layer_name(name):
     return name
 
 
-def _check_layer(read, reader):
+def _check_layer(read, reader, observer=None):
     """Validate every member header of one decoded layer without extracting it.
 
     Engines that unpack layers then see no `..` names, no member below a non-directory such as a symlink,
@@ -403,7 +403,14 @@ def _check_layer(read, reader):
         parents.update(ancestors)
         if not directory:
             files.add(name)
-        size = -(-size // _BLOCK) * _BLOCK
+        if observer is not None and observer.capture(name, info.type, size):
+            data = _exact(read, size)
+            observer.member(name, info.type, link, size, data)
+            size = -size % _BLOCK
+        else:
+            if observer is not None:
+                observer.member(name, info.type, link, size, None)
+            size = -(-size // _BLOCK) * _BLOCK
         while size:
             size -= len(_exact(read, min(size, _CHUNK)))
 
@@ -428,7 +435,7 @@ class _Decoded:
         return data
 
 
-def _layer(reader, layer, diff_id, archive, name):
+def _layer(reader, layer, diff_id, archive, name, observer=None):
     """Hash stored bytes and the bounded, decoded layer, and validate its members without extracting files."""
     source, digest, expected = layer
     with tempfile.TemporaryFile() as stored:
@@ -464,7 +471,7 @@ def _layer(reader, layer, diff_id, archive, name):
             else:
                 data, kept = stored, None
             decoded = _Decoded(data, reader, kept)
-            _check_layer(decoded.read, reader)
+            _check_layer(decoded.read, reader, observer)
             if "sha256:" + decoded.checksum.hexdigest() != diff_id:
                 raise ValueError("wrong diff ID")
             if archive:
@@ -475,7 +482,7 @@ def _layer(reader, layer, diff_id, archive, name):
         return "sha256:" + checksum.hexdigest()
 
 
-def _inspect(reader, selector, output, verify):
+def _inspect(reader, selector, output, verify, observer=None):
     oci = reader.members is None or "oci-layout" in reader.members or "index.json" in reader.members
     config, raw, digest, tags, layers = (_oci if oci else _docker)(reader, selector)
     config = _struct(config)
@@ -512,19 +519,27 @@ def _inspect(reader, selector, output, verify):
             names = []
             for index, (layer, diff_id) in enumerate(zip(layers, ids)):
                 name = f"{index:064x}/layer.tar"
-                stored = _layer(reader, layer, diff_id, archive, name)
+                if observer is not None:
+                    observer.start_layer(index)
+                stored = _layer(reader, layer, diff_id, archive, name, observer)
+                if observer is not None:
+                    observer.end_layer()
                 layer_record(index, stored, diff_id)
                 names.append(name)
             manifest = json.dumps([{"Config": config_name, "RepoTags": [], "Layers": names}]).encode()
             _add(archive, "manifest.json", io.BytesIO(manifest), len(manifest))
     elif verify or not oci:
         for index, (layer, diff_id) in enumerate(zip(layers, ids)):
-            layer_record(index, _layer(reader, layer, diff_id, None, None), diff_id)
+            if observer is not None:
+                observer.start_layer(index)
+            layer_record(index, _layer(reader, layer, diff_id, None, None, observer), diff_id)
+            if observer is not None:
+                observer.end_layer()
     image.layers = tuple(verified)
     return image
 
 
-def prepare_image(path, *, selector=None, output=None, verify=True):
+def prepare_image(path, *, selector=None, output=None, verify=True, observer=None):
     """Read one target. Never give an engine the original path or unselected members."""
     try:
         if network_path(os.fspath(path)):
@@ -534,9 +549,9 @@ def prepare_image(path, *, selector=None, output=None, verify=True):
         if getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
             raise _Unsupported
         if stat.S_ISDIR(info.st_mode):
-            return _inspect(_Reader(path), selector, output, verify), None
+            return _inspect(_Reader(path), selector, output, verify or observer is not None, observer), None
         with _regular(path, info) as (stream, size):
-            return _inspect(_Reader(path, stream, size), selector, output, verify), None
+            return _inspect(_Reader(path, stream, size), selector, output, verify or observer is not None, observer), None
     except _Unsupported:
         return None, "image_archive_unsupported"
     except _Limit:
