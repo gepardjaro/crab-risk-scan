@@ -6,7 +6,7 @@ from ..adapters import semver_key
 from ..evidence import load_json, relative_path
 from ..reporting import OSV_FIX_EVIDENCE_SUFFIX
 from .markdown import esc, table
-from .remediation_graph import DependencyGraph, evidence, package_scope
+from .remediation_graph import DependencyGraph, evidence, representative, scoped
 from .summary import coverage_complete
 
 
@@ -85,16 +85,9 @@ def _changes(hits, group_ids, osv_fix_evidence):
 
 
 def worklist(report, inventories):
-    scopes = defaultdict(list)
-    known_manifests = set()
     osv_fix_evidence = report["tool"]["version"].endswith(OSV_FIX_EVIDENCE_SUFFIX)
-    for hit in report["findings"]:
-        if hit.get("manifest"):
-            known_manifests.add(hit["manifest"])
-        if (hit.get("category") != "sca" or hit.get("kind") != "vulnerability" or not hit.get("manifest")
-                or not hit.get("package") or hit.get("image_digest") or hit.get("risk_type") == "license"):
-            continue
-        scopes[(hit["manifest"], package_scope(hit["package"]))].append(hit)
+    known_manifests = {hit["manifest"] for hit in report["findings"] if hit.get("manifest")}
+    scopes = scoped(report["findings"])
     group_ids = {}
     for group in report["groups"]:
         for fp in group["observations"]:
@@ -114,8 +107,7 @@ def worklist(report, inventories):
         graph = DependencyGraph(load_json(supplied[manifest])) if manifest in supplied else None
         for key in by_manifest.get(manifest, ()):
             hits = scopes[key]
-            pkg = min((h["package"] for h in hits), key=lambda p: (
-                p["ecosystem"], p["name"], p["version"], p["purl"] or ""))
+            pkg = representative(hits)
             packages.append({"manifest": manifest, "package": pkg,
                              "dependency_paths": graph.paths(pkg) if graph else evidence("not_supplied"),
                              "parent_upgrade": "not_verified", "changes": _changes(hits, group_ids, osv_fix_evidence)})
