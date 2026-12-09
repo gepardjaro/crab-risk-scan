@@ -527,6 +527,7 @@ class SafetyTests(Case):
         plain, plain_run = self.scan()
         self.assertEqual(with_flag["findings"][0]["reachability"]["status"], "observed")
         self.assertEqual(run.stderr, plain_run.stderr)
+        self.assertNotIn("Warning", run.stderr + plain_run.stderr)
         with warnings_captured() as caught:
             reachability.syntax("x = '\\d'\n")
         self.assertEqual(caught, [])
