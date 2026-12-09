@@ -9,8 +9,8 @@ CRAB checks a copy of a software repository for security risks: weaknesses in so
 | Task | How CRAB runs | Who | Start with |
 |---|---|---|---|
 | Try CRAB, or assess a repository once, also on an offline host | Local scan: `crab-risk-scan scan` | Anyone | [Quick start](#quick-start) and [from scan to report](#from-scan-to-report) |
-| Check every pull request and fix what CRAB finds | CI integration: `crab-risk-scan ci` with the GitHub Actions, GitLab CI, Azure Pipelines or Jenkins templates | Code owners | [CI runner](docs/ci.md), then [coverage](docs/coverage.md) and the [rule catalog](docs/detection-rules.md). A step-by-step guide is planned in [#49](https://github.com/jarhu/crab-risk-scan/issues/49). |
-| Triage findings, review exceptions and report to management | Reports from any mode; the server's web user interface (WebUI) and application programming interface (API) | Security teams | [Report formats](docs/reporting.md), [WebUI](docs/webui.md) and [API](docs/api.md). A triage guide is planned in [#50](https://github.com/jarhu/crab-risk-scan/issues/50). |
+| Check every pull request and fix what CRAB finds | CI integration: `crab-risk-scan ci` with the GitHub Actions, GitLab CI, Azure Pipelines or Jenkins templates | Code owners | [CI runner](docs/ci.md), then [coverage](docs/coverage.md) and the [rule catalog](docs/detection-rules.md). For a walkthrough from a first scan to a finding in a pull request, follow the [code-owner guide](docs/guides/code-owners.md). |
+| Triage findings, review exceptions and report to management | Reports from any mode; the server's web user interface (WebUI) and application programming interface (API) | Security teams | [Report formats](docs/reporting.md), [WebUI](docs/webui.md) and [API](docs/api.md). For a tested walkthrough from an incoming report to a reviewed disposition and a management summary, follow the [security-team triage guide](docs/guides/security-teams.md). |
 | Keep scan history, triage and scheduled scans for many projects in one place | Self-hosted server: `crab-risk-scan serve` with one or more `crab-risk-scan worker` processes, or `docker compose` | System owners | [Deployment and operations guide](docs/guides/system-owners.md), then the [server reference](docs/server.md) |
 
 The three ways to run CRAB use the same scanning core, so the same inputs produce the same report. The [architecture](docs/architecture.md) explains how.
@@ -214,6 +214,8 @@ crab-risk-scan scan . --repository https://git.example.com/team/app --policy cra
 | Document | Use it to |
 |---|---|
 | [Deployment and operations guide](docs/guides/system-owners.md) | Deploy the self-hosted server with Docker Compose, prove a scan and operate the service |
+| [Code-owner guide](docs/guides/code-owners.md) | Run a first scan, add CRAB to CI and fix a finding in a pull request |
+| [Security-team triage guide](docs/guides/security-teams.md) | Triage findings, review exceptions, compare scans and export technical and management reports |
 | [Architecture](docs/architecture.md) | Understand the shared scanning core, its data model and security boundaries |
 | [Coverage](docs/coverage.md) | See which languages and inputs CRAB has evidence for, and where that evidence stops |
 | [Detection rules](docs/detection-rules.md) | Look up a rule ID, its trigger, default severity and limitations |
