@@ -221,6 +221,226 @@ class WorkerUnitTests(unittest.TestCase):
         self.assertEqual(len(kept), 1)
         self.assertIn(f"could not remove the workspace of job job-1: {kept[0]}", self.worker.stream.getvalue())
 
+    def test_heartbeat_interval_is_capped_by_the_cancel_poll(self):
+        for lease, interval in ((300, 10.0), (12, 4.0), (1, 1.0)):
+            with self.subTest(lease=lease):
+                self.assertEqual(worker_module.heartbeat_interval(lease), interval)
+                self.assertEqual(Heartbeat(None, "job-1", "unit", lease, io.StringIO()).interval, interval)
+        with mock.patch.object(worker_module, "CANCEL_POLL", 2.0):
+            self.assertEqual(worker_module.heartbeat_interval(300), 2.0)
+
+    def test_heartbeat_keeps_the_cap_after_the_server_extends_the_lease(self):
+        class RecordingEvent(threading.Event):
+            """Records each wait instead of sleeping for it."""
+
+            def __init__(self):
+                super().__init__()
+                self.waits = []
+
+            def wait(self, timeout=None):
+                self.waits.append(timeout)
+                return super().wait(0)
+
+        client = SimpleNamespace(request=mock.Mock(side_effect=[(200, {"lease_seconds": 300, "cancelled": False}),
+                                                                (200, {"cancelled": True})]))
+        beat = Heartbeat(client, "job-1", "unit", 12, io.StringIO())
+        beat._halt = RecordingEvent()
+        beat.start()
+        beat.join(10)
+        self.assertFalse(beat.is_alive())
+        # The first wait uses the claim's lease; after the server answers 300 s the cap still applies.
+        self.assertEqual(beat._halt.waits, [4.0, 10.0])
+        self.assertEqual(beat.interval, 10.0)
+        self.assertTrue(beat.cancelled.is_set())
+        self.assertFalse(beat.lost)
+        self.assertEqual(client.request.call_count, 2)
+
+    def test_heartbeat_check_reports_the_outcome_without_setting_state(self):
+        cases = (
+            ((200, {"cancelled": True}), ("cancelled", None)),
+            (worker_module.ServerError(409, "job lease is no longer active"), ("lost", None)),
+            (worker_module.ServerError(404, "not found"), ("lost", None)),
+            (worker_module.ServerError(500, "synthetic outage"), ("error", "HTTP 500: synthetic outage")),
+            (ConnectionResetError("secret detail"), ("error", "ConnectionResetError")),
+            ((200, {"lease_seconds": 30}), ("ok", 30.0)),
+            ((200, {}), ("ok", 30.0)),
+            ((200, None), ("error", "unreadable answer (AttributeError)")),
+            ((200, {"lease_seconds": "soon"}), ("error", "unreadable answer (ValueError)")),
+            (json.JSONDecodeError("Expecting value", "<html>", 0), ("error", "unreadable answer (JSONDecodeError)")),
+            (UnicodeDecodeError("utf-8", b"\xff", 0, 1, "invalid start byte"),
+             ("error", "unreadable answer (UnicodeDecodeError)")),
+        )
+        for response, expected in cases:
+            with self.subTest(expected=expected):
+                client = SimpleNamespace(request=mock.Mock(side_effect=[response]))
+                stream = io.StringIO()
+                beat = Heartbeat(client, "job-1", "unit", 30, stream, attempt=2)
+                self.assertEqual(beat.check(), expected)
+                client.request.assert_called_once_with("POST", "/jobs/job-1/heartbeat",
+                                                       {"worker": "unit", "attempt": 2})
+                self.assertFalse(beat.cancelled.is_set())
+                self.assertFalse(beat.lost)
+                self.assertEqual(stream.getvalue(), "")
+
+    def test_heartbeat_thread_stops_on_a_lost_lease(self):
+        client = SimpleNamespace(request=mock.Mock(side_effect=[
+            worker_module.ServerError(409, "job lease is not held by this worker")]))
+        stream = io.StringIO()
+        beat = Heartbeat(client, "job-1", "unit", 30, stream)
+        beat.interval = 0.01
+        beat.start()
+        self.assertTrue(beat.cancelled.wait(10))
+        beat.join(10)
+        self.assertFalse(beat.is_alive())
+        self.assertTrue(beat.lost)
+        self.assertEqual(client.request.call_count, 1)
+        self.assertEqual(stream.getvalue(), "")
+
+    def test_heartbeat_thread_logs_an_error_and_keeps_polling(self):
+        for error, logged in ((worker_module.ServerError(500, "synthetic outage"), "HTTP 500: synthetic outage"),
+                              (ConnectionResetError("secret detail"), "ConnectionResetError")):
+            with self.subTest(logged=logged):
+                client = SimpleNamespace(request=mock.Mock(side_effect=[error, (200, {"cancelled": True})]))
+                stream = io.StringIO()
+                beat = Heartbeat(client, "job-1", "unit", 30, stream)
+                beat.interval = 0.01
+                beat.start()
+                self.assertTrue(beat.cancelled.wait(10))
+                beat.join(10)
+                self.assertFalse(beat.is_alive())
+                self.assertFalse(beat.lost)
+                self.assertEqual(client.request.call_count, 2)
+                self.assertIn(f"heartbeat for job job-1 failed: {logged}", stream.getvalue())
+                self.assertNotIn("secret detail", stream.getvalue())
+
+    def test_cancel_flagged_by_the_heartbeat_thread_stops_without_reporting(self):
+        for lost, message in ((True, "job job-1 lease was lost; stopped"), (False, "job job-1 was cancelled; stopped")):
+            with self.subTest(lost=lost):
+                check = mock.Mock()
+                heartbeat = self.fake_heartbeat(check)
+                heartbeat.cancelled.set()
+                heartbeat.lost = lost
+                send = mock.Mock()
+                result, log = self.process_with(heartbeat, send)
+                self.assertEqual(result, "cancelled")
+                self.assertIn(message, log)
+                send.assert_not_called()
+                check.assert_not_called()
+
+    def fake_heartbeat(self, check):
+        return SimpleNamespace(start=lambda: None, stop=lambda: None, cancelled=threading.Event(), lost=False,
+                               claim_identity={"worker": "unit"}, check=check)
+
+    def process_with(self, heartbeat, send, execute=None):
+        """Run process() for a synthetic job with the given heartbeat, send and execute stubs."""
+        self.worker.stream = io.StringIO()
+        execute = execute or mock.Mock(return_value=({"synthetic": True}, None, ""))
+        with mock.patch.object(worker_module, "Heartbeat", return_value=heartbeat), \
+                mock.patch.object(self.worker, "execute", execute), \
+                mock.patch.object(self.worker, "send", side_effect=send):
+            result = self.worker.process({"job": {"id": "job-1", "project": "demo"}})
+        return result, self.worker.stream.getvalue()
+
+    def test_cancel_found_when_complete_is_refused_discards_the_result(self):
+        send = mock.Mock(side_effect=worker_module.ServerError(409, "job was cancelled"))
+        result, log = self.process_with(self.fake_heartbeat(mock.Mock(return_value=("cancelled", None))), send)
+        self.assertEqual(result, "cancelled")
+        self.assertEqual(send.call_args.args[0], "/jobs/job-1/complete")
+        self.assertIn("job job-1 was cancelled; result discarded", log)
+        self.assertNotIn("could not report", log)
+
+    def test_cancel_found_when_fail_is_refused_discards_the_result(self):
+        send = mock.Mock(side_effect=worker_module.ServerError(409, "job was cancelled"))
+        result, log = self.process_with(self.fake_heartbeat(mock.Mock(return_value=("cancelled", None))), send,
+                                        execute=mock.Mock(side_effect=JobError("synthetic failure")))
+        self.assertEqual(result, "cancelled")
+        self.assertEqual(send.call_args.args[0], "/jobs/job-1/fail")
+        self.assertIn("job job-1 was cancelled; result discarded", log)
+        self.assertNotIn("could not report", log)
+
+    def test_lost_lease_found_when_complete_is_refused_discards_the_result(self):
+        send = mock.Mock(side_effect=worker_module.ServerError(409, "job lease is no longer active"))
+        result, log = self.process_with(self.fake_heartbeat(mock.Mock(return_value=("lost", None))), send)
+        self.assertEqual(result, "cancelled")
+        self.assertIn("job job-1 lease was lost; result discarded", log)
+        self.assertNotIn("could not report", log)
+
+    def test_refused_result_without_a_cancel_is_still_reported_as_failed(self):
+        for outcome in (("ok", 30.0), ("error", "OSError")):
+            with self.subTest(outcome=outcome):
+                check = mock.Mock(return_value=outcome)
+                send = mock.Mock(side_effect=worker_module.ServerError(409, "job lease is no longer active"))
+                result, log = self.process_with(self.fake_heartbeat(check), send)
+                self.assertEqual(result, "failed")
+                check.assert_called_once_with()
+                self.assertIn("could not report the result of job job-1: HTTP 409: job lease is no longer active",
+                              log)
+                self.assertNotIn("result discarded", log)
+
+    def test_unreadable_probe_answer_does_not_stop_the_worker(self):
+        # A proxy may answer the heartbeat probe with a non-JSON 200 page; the refusal is then reported.
+        def request(method, path, body=None):
+            if path.endswith("/heartbeat"):
+                raise json.JSONDecodeError("Expecting value", "<html>", 0)
+            raise worker_module.ServerError(409, "job lease is no longer active")
+        self.worker.stream = io.StringIO()
+        with mock.patch.object(self.worker, "execute", return_value=({"synthetic": True}, None, "")), \
+                mock.patch.object(self.worker.client, "request", side_effect=request) as sent:
+            result = self.worker.process({"job": {"id": "job-1", "project": "demo"}})
+        self.assertEqual(result, "failed")
+        self.assertIn(mock.call("POST", "/jobs/job-1/heartbeat", mock.ANY), sent.call_args_list)
+        self.assertIn("could not report the result of job job-1: HTTP 409: job lease is no longer active",
+                      self.worker.stream.getvalue())
+
+    def test_cancel_seen_by_the_heartbeat_thread_skips_the_probe(self):
+        heartbeat = self.fake_heartbeat(mock.Mock(side_effect=AssertionError("check must not be called")))
+
+        def send(path, body):
+            # stop() gave up waiting for the thread, which saw the cancel after the pre-report check.
+            heartbeat.cancelled.set()
+            raise worker_module.ServerError(409, "job was cancelled")
+        result, log = self.process_with(heartbeat, send)
+        self.assertEqual(result, "cancelled")
+        heartbeat.check.assert_not_called()
+        self.assertIn("job job-1 was cancelled; result discarded", log)
+
+    def test_other_server_errors_on_complete_do_not_probe(self):
+        for status, sleeps in ((500, [mock.call(1), mock.call(2)]), (422, [])):
+            with self.subTest(status=status):
+                check = mock.Mock(side_effect=AssertionError("check must not be called"))
+                self.worker.stream = io.StringIO()
+                request = mock.Mock(side_effect=worker_module.ServerError(status, "synthetic refusal"))
+                with mock.patch.object(worker_module, "Heartbeat", return_value=self.fake_heartbeat(check)), \
+                        mock.patch.object(self.worker, "execute", return_value=({"synthetic": True}, None, "")), \
+                        mock.patch.object(self.worker.client, "request", request), \
+                        mock.patch.object(worker_module.time, "sleep") as sleep:
+                    result = self.worker.process({"job": {"id": "job-1", "project": "demo"}})
+                self.assertEqual(result, "failed")
+                check.assert_not_called()
+                self.assertEqual(sleep.call_args_list, sleeps)
+                self.assertEqual({call.args[1] for call in request.call_args_list}, {"/jobs/job-1/complete"})
+                self.assertIn(f"could not report the result of job job-1: HTTP {status}: synthetic refusal",
+                              self.worker.stream.getvalue())
+
+    def test_refusal_after_a_retry_reports_only_a_cancel(self):
+        # The first /complete may have been stored before its answer was lost; the retry then sees a
+        # finished job, which the probe also reports as a lost lease.
+        for probe, expected, line in ((("lost", None), "failed", "could not report the result of job job-1: HTTP 409"),
+                                      (("cancelled", None), "cancelled", "job job-1 was cancelled; result discarded")):
+            with self.subTest(probe=probe):
+                check = mock.Mock(return_value=probe)
+                self.worker.stream = io.StringIO()
+                request = mock.Mock(side_effect=[worker_module.ServerError(502, "synthetic gateway"),
+                                                 worker_module.ServerError(409, "job lease is no longer active")])
+                with mock.patch.object(worker_module, "Heartbeat", return_value=self.fake_heartbeat(check)), \
+                        mock.patch.object(self.worker, "execute", return_value=({"synthetic": True}, None, "")), \
+                        mock.patch.object(self.worker.client, "request", request), \
+                        mock.patch.object(worker_module.time, "sleep"):
+                    result = self.worker.process({"job": {"id": "job-1", "project": "demo"}})
+                self.assertEqual(result, expected)
+                self.assertEqual(request.call_count, 2)
+                self.assertIn(line, self.worker.stream.getvalue())
+
     def test_path_sources_reject_unc_and_device_paths_without_resolving(self):
         original = os.path.realpath
 
