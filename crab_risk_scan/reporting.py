@@ -149,11 +149,12 @@ def _checkov_coverage(entry, meta, batch=None, reason=None):
 
 def collect(local, *, root, inputs=(), run_manifest=None, revision=None, branch=None, repository=None,
             inventory=None, policy=None, exceptions=None, fail_on=None, new_since=None,
-            epss=None, kev=None, today=None, ownership=None, dependency_graphs=None):
+            epss=None, kev=None, today=None, ownership=None, dependency_graphs=None, advisory_symbols=None):
     """Build a complete schema-3 report from built-in hits, producer reports and policy inputs.
 
-    `dependency_graphs` maps a manifest to a loaded (DependencyGraph, sha256) pair. Paths are attached after
-    policy evaluation, so they never influence identity, groups, suppression or gates."""
+    `dependency_graphs` maps a manifest to a loaded (DependencyGraph, sha256) pair, and `advisory_symbols` is
+    loaded reachability.Metadata. Paths and reachability evidence are attached after policy evaluation, so they
+    never influence identity, groups, suppression or gates."""
     root = Path(root)
     errors = [dict(e) for e in local["errors"]]
     revision, branch, repository = snapshot(revision, branch, repository, errors)
@@ -291,6 +292,9 @@ def collect(local, *, root, inputs=(), run_manifest=None, revision=None, branch=
     if dependency_graphs:
         from .reports.remediation_graph import attach_paths
         report["dependency_graphs"] = attach_paths(report["findings"], dependency_graphs)
+    if advisory_symbols is not None:
+        from .reachability import assess
+        report["reachability"] = assess(report["findings"], root, advisory_symbols)
     return report
 
 

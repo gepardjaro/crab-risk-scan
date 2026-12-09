@@ -9,7 +9,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from . import engines, integrity, netpolicy, ownership, rawreports, rendered_compose, reports, runtime_bench
+from . import (engines, integrity, netpolicy, ownership, rawreports, reachability, rendered_compose, reports,
+               runtime_bench)
 from .compose import (DEFAULT_ADMIN_PORTS, ComposeSettings, inspect_compose, is_compose, parse_admin_ports,
                       parse_hardening)
 from .evidence import INVALID, LEVELS, flow_path, network_path, token
@@ -89,6 +90,8 @@ class ScanOptions:
     image_secrets: bool = False
     # Manifest -> (DependencyGraph, sha256 of the BOM bytes), loaded and validated before the scan.
     dependency_graphs: dict[str, tuple] = field(default_factory=dict)
+    # Advisory-to-symbol metadata for Python reachability evidence, loaded and validated before the scan.
+    advisory_symbols: "reachability.Metadata | None" = None
 
 
 @dataclass
@@ -400,6 +403,9 @@ def add_scan_arguments(parser):
     parser.add_argument("--dependency-graph", nargs=2, action="append", default=[], metavar=("MANIFEST", "BOM.json"),
                         help="link a local CycloneDX dependency graph for one manifest recorded by dependency "
                              "findings (repeatable); paths describe installed components only")
+    parser.add_argument("--advisory-symbols", type=Path, metavar="FILE",
+                        help="offline advisory-to-symbol metadata for Python reachability evidence (trusted file "
+                             "outside the checkout)")
     gate = parser.add_argument_group("policy")
     gate.add_argument("--policy", type=Path, metavar="FILE", help="policy v1 JSON file")
     gate.add_argument("--exceptions", type=Path, metavar="FILE", help="exceptions v2 JSON file")
@@ -536,6 +542,8 @@ def options_from_args(args):
     if args.cache_dir and args.cache_dir.resolve().is_relative_to(directory.resolve()):
         raise ValueError("--cache-dir must be outside the scanned directory")
     graphs = dependency_graphs(getattr(args, "dependency_graph", None) or [])
+    symbols = getattr(args, "advisory_symbols", None)
+    symbols = reachability.load(symbols, directory) if symbols is not None else None
     keep_raw = getattr(args, "keep_raw", None)
     if keep_raw is not None:
         keep_raw = rawreports.validate(keep_raw, directory, output_dir=getattr(args, "output_dir", None),
@@ -564,7 +572,7 @@ def options_from_args(args):
             getattr(args, "docker_bench_target", None), getattr(args, "docker_bench_expect", None),
             getattr(args, "docker_bench_max_age", 30), directory),
         engine_manifest=load_engine_manifest(args.engine_manifest, directory, conflicts=bool(paths)),
-        dependency_graphs=graphs)
+        dependency_graphs=graphs, advisory_symbols=symbols)
 
 
 def load_engine_manifest(path, directory=None, *, conflicts=False):
@@ -756,7 +764,8 @@ def _run(options, root, work, local, images, inputs, inventory, sboms):
                    revision=options.revision, branch=options.branch, repository=options.repository,
                    inventory=inventory, policy=options.policy, exceptions=options.exceptions,
                    fail_on=options.fail_on, new_since=options.new_since, epss=options.epss,
-                   kev=options.kev, ownership=options.ownership, dependency_graphs=options.dependency_graphs)
+                   kev=options.kev, ownership=options.ownership, dependency_graphs=options.dependency_graphs,
+                   advisory_symbols=options.advisory_symbols)
 
 
 def _template(value):
