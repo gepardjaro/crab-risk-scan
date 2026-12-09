@@ -12,7 +12,7 @@ from urllib.parse import urlsplit
 from . import engines, integrity, netpolicy, ownership, rawreports, rendered_compose, reports, runtime_bench
 from .compose import (DEFAULT_ADMIN_PORTS, ComposeSettings, inspect_compose, is_compose, parse_admin_ports,
                       parse_hardening)
-from .evidence import LEVELS, token
+from .evidence import INVALID, LEVELS, network_path, relative_path, token
 from .image_config import prepare_image
 from . import image_comparison, image_lifecycle, image_reference_policy, image_secrets
 from .image_provenance import DIGEST as IMAGE_DIGEST, base_evidence
@@ -21,6 +21,7 @@ from .jinja import inspect_jinja
 from .pinch import html, mojo, postgres
 from .policy import exit_status
 from .reporting import collect
+from .reports.remediation_graph import load_graph
 from .rules import inspect_dockerfile, is_dockerfile, python_tls
 from .sbom import SbomError, generate
 
@@ -43,6 +44,7 @@ PARSER_ERRORS = {(ImportError, "Mojo grammar required"): "mojo_grammar_required"
 OPTIONAL_MODULES = frozenset(m for modules, _ in PARSERS.values() for m in modules)
 # The `compose` extra; without it Compose files are skipped like a missing parser family.
 COMPOSE_PARSER = ("yaml",)
+MAX_DEPENDENCY_GRAPHS = 32
 
 
 @dataclass
@@ -85,6 +87,8 @@ class ScanOptions:
     image_reference_policy: Path | None = None
     image_lifecycle: Path | None = None
     image_secrets: bool = False
+    # Manifest -> (DependencyGraph, sha256 of the BOM bytes), loaded and validated before the scan.
+    dependency_graphs: dict[str, tuple] = field(default_factory=dict)
 
 
 @dataclass
@@ -393,6 +397,9 @@ def add_scan_arguments(parser):
     inventory.add_argument("--inventory", type=Path, metavar="FILE", help="link an existing CycloneDX JSON SBOM")
     inventory.add_argument("--sbom", action="store_true", help="generate CycloneDX with Syft and link it")
     inventory.add_argument("--image-sbom", action="store_true", help="generate an SBOM for one supplied archive")
+    parser.add_argument("--dependency-graph", nargs=2, action="append", default=[], metavar=("MANIFEST", "BOM.json"),
+                        help="link a local CycloneDX dependency graph for one manifest recorded by dependency "
+                             "findings (repeatable); paths describe installed components only")
     gate = parser.add_argument_group("policy")
     gate.add_argument("--policy", type=Path, metavar="FILE", help="policy v1 JSON file")
     gate.add_argument("--exceptions", type=Path, metavar="FILE", help="exceptions v2 JSON file")
@@ -483,6 +490,29 @@ def ownership_settings(args):
                               codeowners=codeowners if codeowners in (None, "auto") else Path(codeowners))
 
 
+def dependency_graphs(pairs):
+    """Load each --dependency-graph pair. Raises ValueError with a fixed message naming only the manifest."""
+    if len(pairs) > MAX_DEPENDENCY_GRAPHS:
+        raise ValueError(f"--dependency-graph accepts at most {MAX_DEPENDENCY_GRAPHS} manifests")
+    graphs = {}
+    for manifest, path in pairs:
+        try:
+            canonical = relative_path(manifest) == manifest
+        except ValueError:
+            canonical = False
+        if not canonical or manifest in graphs:
+            raise ValueError("--dependency-graph expects one canonical relative manifest path per graph")
+        if network_path(str(path)):
+            raise ValueError("--dependency-graph expects a local BOM file")
+        graphs[manifest] = path
+    for manifest, path in graphs.items():
+        try:
+            graphs[manifest] = load_graph(path)
+        except INVALID:
+            raise ValueError(f"--dependency-graph could not read a CycloneDX dependency graph for {manifest}") from None
+    return graphs
+
+
 def options_from_args(args):
     """Convert parsed scan arguments. Raises ValueError for inconsistent options."""
     directory = args.directory
@@ -504,6 +534,7 @@ def options_from_args(args):
         raise ValueError("--engine-path lists an engine more than once")
     if args.cache_dir and args.cache_dir.resolve().is_relative_to(directory.resolve()):
         raise ValueError("--cache-dir must be outside the scanned directory")
+    graphs = dependency_graphs(getattr(args, "dependency_graph", None) or [])
     keep_raw = getattr(args, "keep_raw", None)
     if keep_raw is not None:
         keep_raw = rawreports.validate(keep_raw, directory, output_dir=getattr(args, "output_dir", None),
@@ -531,7 +562,8 @@ def options_from_args(args):
         runtime_bench=runtime_bench.settings(getattr(args, "docker_bench", []),
             getattr(args, "docker_bench_target", None), getattr(args, "docker_bench_expect", None),
             getattr(args, "docker_bench_max_age", 30), directory),
-        engine_manifest=load_engine_manifest(args.engine_manifest, directory, conflicts=bool(paths)))
+        engine_manifest=load_engine_manifest(args.engine_manifest, directory, conflicts=bool(paths)),
+        dependency_graphs=graphs)
 
 
 def load_engine_manifest(path, directory=None, *, conflicts=False):
@@ -723,7 +755,7 @@ def _run(options, root, work, local, images, inputs, inventory, sboms):
                    revision=options.revision, branch=options.branch, repository=options.repository,
                    inventory=inventory, policy=options.policy, exceptions=options.exceptions,
                    fail_on=options.fail_on, new_since=options.new_since, epss=options.epss,
-                   kev=options.kev, ownership=options.ownership)
+                   kev=options.kev, ownership=options.ownership, dependency_graphs=options.dependency_graphs)
 
 
 def _template(value):
