@@ -186,6 +186,26 @@ class BoundTests(unittest.TestCase):
             self.assertEqual(hits[1]["dependency_paths"], {"status": "truncated", "paths": []})
         self.assertEqual(results[0], results[1])
 
+    def test_report_budget_never_relabels_evidence_without_paths(self):
+        # v and w have paths; zd is declared but unreachable, zz is not in the graph, x has no graph.
+        graph = DependencyGraph(bom({"app": ["a"], "a": ["v", "w"], "zc": ["zd"]}))
+        first = graph.paths(package("v"))
+        size = len(json.dumps(first, separators=(",", ":")).encode("utf-8"))
+        hits = [finding("v"), finding("w"), finding("zd"), finding("zz"), finding("x", manifest="other/" + MANIFEST)]
+        with mock.patch.object(remediation_graph, "MAX_REPORT_PATH_BYTES", size):
+            listed = attach_paths(hits, {MANIFEST: (graph, "0" * 64)})
+        self.assertEqual([h["dependency_paths"]["status"] for h in hits],
+                         ["available", "truncated", "no_path", "unmatched_component", "not_supplied"])
+        self.assertEqual(hits[0]["dependency_paths"], first)
+        self.assertTrue(all(not h["dependency_paths"]["paths"] for h in hits[1:]))
+        self.assertEqual(listed, [{"manifest": MANIFEST, "sha256": "0" * 64, "findings": 4}])
+        # Statuses without paths spend nothing: with no budget at all they are still reported as they are.
+        hits = [finding("zd"), finding("zz"), finding("x", manifest="other/" + MANIFEST), finding("v")]
+        with mock.patch.object(remediation_graph, "MAX_REPORT_PATH_BYTES", 0):
+            attach_paths(hits, {MANIFEST: (graph, "0" * 64)})
+        self.assertEqual([h["dependency_paths"]["status"] for h in hits],
+                         ["no_path", "unmatched_component", "not_supplied", "truncated"])
+
     def test_reset_makes_repeated_attachment_identical(self):
         graphs = self.graphs()
         with mock.patch.object(remediation_graph, "MAX_STEPS", 5):
@@ -412,10 +432,23 @@ class FailFastTests(ScanCase):
         duplicate["components"].append({"bom-ref": "w", "name": "w"})
         named = copy.deepcopy(good)
         named["components"].append({"bom-ref": "x", "name": CANARY + "\n"})
-        cases = {"malformed": b'{"bomFormat": "' + CANARY.encode() + b'"',
+        cases = {}
+        # Lone surrogates would reach the report and cannot be encoded as UTF-8 by its consumers.
+        for label, field in (("root_name", ("metadata", "component", "name")),
+                             ("root_ref", ("metadata", "component", "bom-ref")),
+                             ("name", ("components", 0, "name")), ("ref", ("components", 0, "bom-ref")),
+                             ("version", ("components", 0, "version"))):
+            doc = copy.deepcopy(good)
+            *parents, last = field
+            target = doc
+            for key in parents:
+                target = target[key]
+            target[last] = target[last] + "\ud800"
+            cases["surrogate_" + label] = json.dumps(doc).encode()
+        cases.update({"malformed": b'{"bomFormat": "' + CANARY.encode() + b'"',
                  "spdx": json.dumps({"spdxVersion": CANARY}).encode(),
                  "duplicate": json.dumps(duplicate).encode(), "name": json.dumps(named).encode(),
-                 "nan": b'{"bomFormat": "CycloneDX", "specVersion": NaN}'}
+                 "nan": b'{"bomFormat": "CycloneDX", "specVersion": NaN}'})
         for label, data in cases.items():
             with self.subTest(label=label):
                 path = self.folder / f"{label}.json"
@@ -442,7 +475,8 @@ class FailFastTests(ScanCase):
         good = save(self.folder, "good.json", bom({"app": ["w"]}))
         canonical = "--dependency-graph expects one canonical relative manifest path per graph"
         for manifest in (str(self.repo / MANIFEST), "../" + MANIFEST, "./" + MANIFEST, "sub\\" + MANIFEST,
-                         "//server/share/" + MANIFEST, "C:/" + MANIFEST, ""):
+                         "//server/share/" + MANIFEST, "C:/" + MANIFEST, "", "a/" * 2100 + MANIFEST,
+                         "sub\udcff/" + MANIFEST):
             with self.subTest(manifest=manifest):
                 self.assert_refused(canonical, (manifest, good))
         self.assert_refused(canonical, (MANIFEST, good), (MANIFEST, good))

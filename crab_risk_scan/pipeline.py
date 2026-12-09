@@ -12,7 +12,7 @@ from urllib.parse import urlsplit
 from . import engines, integrity, netpolicy, ownership, rawreports, rendered_compose, reports, runtime_bench
 from .compose import (DEFAULT_ADMIN_PORTS, ComposeSettings, inspect_compose, is_compose, parse_admin_ports,
                       parse_hardening)
-from .evidence import INVALID, LEVELS, network_path, relative_path, token
+from .evidence import INVALID, LEVELS, flow_path, network_path, token
 from .image_config import prepare_image
 from . import image_comparison, image_lifecycle, image_reference_policy, image_secrets
 from .image_provenance import DIGEST as IMAGE_DIGEST, base_evidence
@@ -497,7 +497,8 @@ def dependency_graphs(pairs):
     graphs = {}
     for manifest, path in pairs:
         try:
-            canonical = relative_path(manifest) == manifest
+            # The same canonical, bounded form a finding's `manifest` and the report schema accept.
+            canonical = flow_path(manifest) == manifest
         except ValueError:
             canonical = False
         if not canonical or manifest in graphs:

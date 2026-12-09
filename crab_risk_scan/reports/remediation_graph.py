@@ -2,6 +2,7 @@
 import copy
 import hashlib
 import json
+import re
 import stat
 from collections import defaultdict
 from pathlib import Path
@@ -60,6 +61,14 @@ def package_scope(package):
             package["purl"] is not None, package["purl"] or "")
 
 
+def _node(value, limit=256):
+    """A string copied into path nodes. Lone surrogates cannot be encoded as UTF-8 by report consumers."""
+    text(value, limit)
+    if re.search(r"[\ud800-\udfff]", value):
+        raise ValueError("invalid text")
+    return value
+
+
 def evidence(status, paths=()):
     return {"status": status, "paths": list(paths)}
 
@@ -69,7 +78,7 @@ class DependencyGraph:
         if doc["bomFormat"] != "CycloneDX" or not isinstance(doc["specVersion"], str):
             raise ValueError("expected CycloneDX")
         root = mapping(mapping(doc.get("metadata", {})).get("component", {}))
-        self.root = text(root["bom-ref"]) if "bom-ref" in root else None
+        self.root = _node(root["bom-ref"]) if "bom-ref" in root else None
         self.components = {}
         self.matches = defaultdict(list)
         pending = list(array(doc.get("components", [])))
@@ -82,12 +91,12 @@ class DependencyGraph:
                 raise ValueError("component limit")
             ref, version = item.get("bom-ref"), item.get("version")
             if version is not None:
-                text(version)
+                _node(version)
             if ref is not None:
-                text(ref)
+                _node(ref)
                 if ref in self.components or ref == self.root:
                     raise ValueError("duplicate component reference")
-                self.components[ref] = {"ref": ref, "name": text(item["name"], 1024), "version": version}
+                self.components[ref] = {"ref": ref, "name": _node(item["name"], 1024), "version": version}
             purl = item.get("purl")
             key = _key(text(purl, 1100), version) if purl is not None else None
             if key:
@@ -95,8 +104,8 @@ class DependencyGraph:
             pending.extend(array(item.get("components", [])))
         if self.root is not None:
             version = root.get("version")
-            self.components[self.root] = {"ref": self.root, "name": text(root["name"], 1024),
-                                          "version": text(version) if version is not None else None}
+            self.components[self.root] = {"ref": self.root, "name": _node(root["name"], 1024),
+                                          "version": _node(version) if version is not None else None}
 
         edges, parents = {}, defaultdict(list)
         total = 0
@@ -216,7 +225,8 @@ def attach_paths(findings, graphs):
 
     Scopes are visited in the remediation worklist's order and each graph's budgets restart per call, so a
     finding receives the same evidence as `remediation --inventory` for the written report, unless the
-    report-wide budget replaced it with an empty truncated list.
+    report-wide budget replaced it with an empty truncated list. Only evidence that carries paths spends that
+    budget; fixed-size statuses without paths are always kept, so missing evidence stays explicit.
     """
     scopes = scoped(findings)
     counts = defaultdict(int)
@@ -229,11 +239,12 @@ def attach_paths(findings, graphs):
             graph[0].reset()
         current = manifest
         found = graph[0].paths(representative(hits)) if graph is not None else evidence("not_supplied")
-        cost = _size(found) * len(hits)
-        if cost <= budget:
-            budget -= cost
-        else:
-            found = evidence("truncated")
+        if found["paths"]:
+            cost = _size(found) * len(hits)
+            if cost <= budget:
+                budget -= cost
+            else:
+                found = evidence("truncated")
         if graph is not None:
             counts[manifest] += len(hits)
         for hit in hits:
