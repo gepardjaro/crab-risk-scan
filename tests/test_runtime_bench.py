@@ -100,3 +100,27 @@ class RuntimeBenchTests(unittest.TestCase):
             stream.truncate(runtime_bench.LIMIT + 1)
         with self.assertRaisesRegex(runtime_bench.BenchError, "^runtime_bench_size_limit$"):
             runtime_bench.read(path)
+
+    def test_runtime_baseline_isolated_by_host_and_source(self):
+        from crab_risk_scan.pipeline import ScanOptions, execute
+        from test_reports import validate
+        root = self.tmp_path / "checkout"
+        root.mkdir()
+        path = self.tmp_path / "bench.json"
+        now = int(time.time())
+        path.write_text(json.dumps(evidence(now)), encoding="utf-8")
+        def scan(identity, baseline=None):
+            return validate(execute(ScanOptions(root, engines="none",
+                repository="https://git.example/team/repo", new_since=baseline,
+                runtime_bench=([path], identity, ("2.2", "5.4"), 30))).report)
+        base = scan("host:a")
+        baseline = self.tmp_path / "baseline.json"
+        baseline.write_text(json.dumps(base), encoding="utf-8")
+        same = scan("host:a", baseline)
+        self.assertEqual(same["comparison"]["runtime_bench"], "comparable")
+        self.assertEqual(same["comparison"]["unchanged"], 1)
+        other = scan("host:b", baseline)
+        self.assertEqual(other["comparison"]["runtime_bench"], "unverified")
+        self.assertEqual(other["comparison"]["new"], 1)
+        self.assertEqual(other["comparison"]["fixed"], [])
+        self.assertEqual(len(other["comparison"]["unverified"]), 1)

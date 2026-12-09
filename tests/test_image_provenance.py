@@ -124,3 +124,15 @@ class ImageProvenanceTests(unittest.TestCase):
         self.assertEqual(base["reason"], "base_identity_mismatch")
         layer = evidence(self.candidate, {"DiffID": self.candidate.layers[0]["diff_id"]}, "os-pkgs")
         self.assertEqual(classify(layer, base)["suggested_owner"], "unassigned")
+
+    def test_copy_from_other_stage_does_not_prove_inheritance(self):
+        # A final-stage archive with a copied file has no base layer prefix.
+        copied = _layer_tar(_entry("app/copied-metadata", raw=b"version-one"))
+        path = self.root / "copied.tar"
+        image(path, [copied], [{}])
+        candidate, error = prepare_image(path)
+        self.assertIsNone(error)
+        base = base_evidence(candidate, self.base, self.base_digest)
+        self.assertEqual(base["reason"], "base_not_prefix")
+        layer = evidence(candidate, {"DiffID": _digest(copied)}, "lang-pkgs")
+        self.assertEqual(classify(layer, base)["status"], "unknown")
