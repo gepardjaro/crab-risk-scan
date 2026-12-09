@@ -127,3 +127,6 @@ Policy files can override a rule's severity with `rules.severity`, for example `
 Source fingerprints use the producer, rule, path, flagged content, occurrence and rule-specific identity so unrelated line shifts do not change them. Credential findings (all `secrets` findings and Bandit B105, B106 and B107) require a project-scoped `CRAB_CREDENTIAL_KEY` and exact, readable flagged lines to carry an exception across scans. A changed credential or rotated key requires review. Without reliable evidence, the tracking fingerprint cannot suppress a finding or mark it unchanged under a new-only gate. See the [key and migration instructions](roadmap.md#upgrading-stored-scans-and-exceptions).
 
 [Fixture and integration tests](../tests/) · [Producer formats, parsing dependencies and examples](integrations.md) · [Gap analysis](gap-analysis.md) · [SARIF specification](https://docs.oasis-open.org/sarif/sarif/v2.1.0/sarif-v2.1.0.html)
+
+
+Image reference policy (opt-in): evaluates static Dockerfile FROM/external COPY and Compose image inventory against digest and source allowlists. Dynamic build/deployment overrides and registry content authenticity are not established. Unknown or incomplete discovery is partial.

@@ -42,6 +42,10 @@ Reports using `--compose-rendered` add optional schema-3 `rendered_compose` depl
 
 Reports using `--docker-bench` add optional schema-3 `runtime_assessments`, `container_coverage.runtime-bench`, finding-level `runtime_assessment` and `comparison.runtime_bench`. Older strict validators and receiving CRAB servers reject these additions (HTTP 422). Upgrade receiving servers and external report validators before enabling Docker Bench imports in scanners, workers or CI. Historical reports remain readable but lack runtime evidence; collect a fresh assessment with explicit expected checks before using runtime new-only gates. Roll back producers before consumers.
 
+### Image reference policy compatibility (#77)
+
+Opt-in `--image-reference-policy` adds schema-3 `container_coverage.image-references` and finding `image_reference` fields. Upgrade receiving servers and external validators before enabling it. Existing reports remain readable; historical reports do not establish this policy coverage.
+
 ## Decisions
 
 | Topic | Choice | Reason |

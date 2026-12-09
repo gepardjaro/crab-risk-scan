@@ -31,6 +31,7 @@
         "compose": {"$ref": "#/$defs/composeScope"},
         "compose-rendered": {"$ref": "#/$defs/composeScope"},
         "runtime-bench": {"$ref": "#/$defs/containerScope"},
+        "image-references": {"$ref": "#/$defs/containerScope"},
         "image-config": {"$ref": "#/$defs/containerScope"}
       }
     },
@@ -405,6 +406,10 @@
         "help_uri": {"$ref": "#/$defs/httpUri"},
         "confidence": {"$ref": "#/$defs/identifier"},
         "runtime_assessment": {"$ref": "#/$defs/runtimeFinding"},
+        "image_reference": {"type": "object", "additionalProperties": false, "required": ["form", "reason"],
+          "properties": {"form": {"enum": ["unknown", "implicit-latest", "explicit-latest", "tag", "digest", "tag-digest"]},
+                         "reason": {"enum": ["unresolved", "unpinned", "unapproved_registries", "unapproved_namespaces", "unapproved_images"]},
+                         "related_checkov": {"type": "array", "uniqueItems": true, "items": {"$ref": "#/$defs/fingerprint"}}}},
         "resource": {"type": "string", "maxLength": 512},
         "rendered_compose": {
           "type": "object", "additionalProperties": false, "required": ["deployment", "line"],

@@ -14,7 +14,7 @@ from .compose import (DEFAULT_ADMIN_PORTS, ComposeSettings, inspect_compose, is_
                       parse_hardening)
 from .evidence import LEVELS, token
 from .image_config import prepare_image
-from . import image_comparison
+from . import image_comparison, image_reference_policy
 from .image_provenance import DIGEST as IMAGE_DIGEST, base_evidence
 from .image_targets import Inventory
 from .jinja import inspect_jinja
@@ -82,6 +82,7 @@ class ScanOptions:
     ownership: "ownership.Settings | None" = None  # quoted: the field name shadows the module in the class body
     keep_raw: Path | None = None
     runtime_bench: tuple | None = None
+    image_reference_policy: Path | None = None
 
 
 @dataclass
@@ -366,6 +367,8 @@ def add_scan_arguments(parser):
                         help="local trusted base archive for layer attribution (requires --base-image-digest)")
     parser.add_argument("--base-image-digest", metavar="SHA256",
                         help="expected immutable manifest digest or Docker config ID of the base")
+    parser.add_argument("--image-reference-policy", type=Path, metavar="FILE",
+                        help="trusted offline image reference policy JSON outside the checkout")
     parser.add_argument("--discover-images", action="store_true",
                         help="require local archive coverage for all discovered image references")
     parser.add_argument("--compose-rendered", type=Path, metavar="FILE",
@@ -508,6 +511,7 @@ def options_from_args(args):
         image_archive=args.image_archive, image_select=args.image_select,
         base_image=args.base_image, base_image_digest=args.base_image_digest,
         discover_images=args.discover_images, image_sbom=args.image_sbom,
+        image_reference_policy=args.image_reference_policy,
         inventory=args.inventory, sbom_formats=_sbom_formats(args), policy=args.policy,
         exceptions=args.exceptions, fail_on=args.fail_on, new_since=args.new_since, epss=args.epss,
         kev=args.kev, offline=args.offline, cache_dir=args.cache_dir, engine_paths=paths,
@@ -610,6 +614,9 @@ def _archives(options, work, local, images, inputs):
         local["image_targets"] = targets
     if images.truncated:
         local["errors"].append({"producer": "crab", "reason": "image_discovery_limit"})
+    if options.image_reference_policy is not None:
+        settings = image_reference_policy.load(options.image_reference_policy, options.directory)
+        image_reference_policy.assess(targets, settings, local)
     if options.discover_images:
         for status in sorted({row["status"] for row in targets} - {"matched"}):
             local["errors"].append({"producer": "crab", "reason": "image_" + status})
