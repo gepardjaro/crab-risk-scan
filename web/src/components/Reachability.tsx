@@ -35,9 +35,9 @@ function reasonText(reason: string): string {
   return (known(REASON_TEXT, reason) ? REASON_TEXT[reason] : undefined) ?? reason;
 }
 
-/** A path with more than two nodes passes through another component before reaching the package. */
+/** Every recorded path passes through another component before reaching the package (display only). */
 function transitive(paths?: DependencyPaths): boolean {
-  return Boolean(paths && paths.status === "available" && paths.paths.some((path) => path.length > 2));
+  return Boolean(paths && paths.status === "available" && paths.paths.length && paths.paths.every((path) => path.length > 2));
 }
 
 /** Static first-party call evidence for a Python advisory. Values are shown as plain text only. */

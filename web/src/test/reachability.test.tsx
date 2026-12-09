@@ -110,7 +110,7 @@ describe("finding detail reachability", () => {
   });
 
   it("does not call a direct dependency transitive", () => {
-    renderDetail(base, { status: "available", paths: [[app, widget]] });
+    renderDetail(base, { status: "available", paths: [[app, widget], [app, parent, widget]] });
     expect(section()).not.toHaveTextContent("This package is transitive");
   });
 
