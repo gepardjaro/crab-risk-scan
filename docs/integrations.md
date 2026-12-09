@@ -17,9 +17,11 @@ crab-risk-scan scan "$TARGET" --engines none --bandit bandit.json --sarif codeql
 | `auto` (default) | Runs installed engines whose file types are present. A missing engine is recorded as `skipped` with reason `not_installed`. |
 | `all` | Same selection. A missing engine is recorded as `failed`, which makes the exit status 2. |
 | `none` | Built-in rules and saved-report imports only. |
-| `NAME[,NAME]` | Runs only the named engines. A missing engine is `failed`. `trivy-image` requires `--image` or `--image-archive`. |
+| `NAME[,NAME]` | Runs only the named engines: `opengrep`, `bandit`, `gitleaks`, `checkov`, `shellcheck`, `psscriptanalyzer`, `trivy`, `trivy-image` and `osv-scanner`. `osv` is accepted for `osv-scanner`, its producer name. A missing engine is `failed`. `trivy-image` requires `--image` or `--image-archive`. `auto`, `all` and `none` cannot be combined with names. An unknown name exits 2 without a report. |
 
 An engine without matching files is `skipped` with reason `not_applicable` in every mode.
+
+The `osv` alias applies only to engine selection (`--engines`, job and schedule options, CI template inputs). `engines install --engine` and `--engine-path` take the tool name `osv-scanner`, and reports record the import with producer `osv`.
 
 | Status | Meaning | Reasons |
 |---|---|---|

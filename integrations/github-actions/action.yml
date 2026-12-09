@@ -10,7 +10,7 @@ inputs:
     description: Directory to scan, relative to the workspace.
     default: "."
   engines:
-    description: Engine selection (auto, all, none or a comma-separated list).
+    description: Engine selection (auto, all, none or a comma-separated list of opengrep, bandit, gitleaks, checkov, shellcheck, psscriptanalyzer, trivy, trivy-image and osv-scanner; osv is accepted for osv-scanner).
     default: auto
   fail-on:
     description: Minimum failing severity (critical, high, medium, low, info, unknown or none). Overrides the policy file.
