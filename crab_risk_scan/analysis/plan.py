@@ -9,11 +9,11 @@ consent.
 from dataclasses import dataclass, field
 import hashlib
 
-from ..evidence import SourceLines
 from . import checkout, prompt
 from .excerpts import ExcerptReader, public
 from .ruletext import rule_reference
-from .subject import canonical_digest, decide, finding_ref, findings_digest, not_submitted, source_check
+from .subject import (CheckoutLines, Peers, canonical_digest, decide, finding_ref, findings_digest,
+                      not_submitted, source_check)
 
 
 @dataclass
@@ -66,7 +66,8 @@ def digest(provider, requests):
 
 def prepare(report, root, subject, provider, selection, *, sources=None):
     """A Plan for the selected findings (an excerpts.Selection) of `report` against checkout `root`."""
-    sources = sources or SourceLines(root)
+    sources = sources or CheckoutLines(root)
+    peers = Peers(report["findings"], sources)
     reader = ExcerptReader(root, report, sources)
     integrity = checkout.context_integrity(subject["revision_check"])
     accept = subject["unknown_revision_accepted"]
@@ -74,7 +75,7 @@ def prepare(report, root, subject, provider, selection, *, sources=None):
     items, over_limit, sent = [], [], 0
     for hit, scope in selection.items:
         ref = finding_ref(hit)
-        state = source_check(hit, sources, report["findings"])
+        state = source_check(hit, sources, report["findings"], peers)
         decision = decide(scope, subject["revision_check"], accept, state)
         if decision is not None:
             items.append({"finding": ref, "result": not_submitted(hit, *decision, state)})

@@ -5,10 +5,10 @@ previews and consents to. Never print, log or raise it; summaries carry location
 """
 from dataclasses import dataclass
 
-from ..evidence import LEVELS, SourceLines, credential
+from ..evidence import LEVELS, credential
 from . import redact
 from .references import callers, family
-from .subject import excerpt_path
+from .subject import CheckoutLines, excerpt_path
 
 CONTEXT = 20
 NEAR = 5
@@ -85,7 +85,8 @@ class ExcerptReader:
     """Redacted line ranges around findings, with per-finding and per-payload caps."""
 
     def __init__(self, root, report, sources=None, budget=MAX_PAYLOAD_BYTES):
-        self.sources = sources or SourceLines(root)
+        self.sources = sources or CheckoutLines(root)
+        self.symbols = {}  # per path: Python definitions for the caller lookup, parsed once
         self.remaining = budget
         self.cache = {}
         self.blocks = {}
@@ -139,7 +140,7 @@ class ExcerptReader:
                 continue
             yield step["path"], step["line"], step["line"], role, (NEAR, 0)
         if with_callers:
-            for path, line in callers(self.sources, hit["path"], start):
+            for path, line in callers(self.sources, hit["path"], start, self.symbols):
                 yield path, line, line, "caller", (NEAR,)
 
     def read(self, hit, integrity, with_callers=True):

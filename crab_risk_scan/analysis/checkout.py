@@ -62,7 +62,8 @@ def _line(data):
         text = data.decode("ascii")
     except (AttributeError, UnicodeDecodeError):
         return None
-    text = text.removesuffix("\n")
+    # Git trims trailing whitespace from ref files, so a CRLF ending (Windows editors) is accepted too.
+    text = text.removesuffix("\n").removesuffix("\r")
     return text if text and not any(ord(c) < 32 or ord(c) == 127 for c in text) else None
 
 
@@ -129,6 +130,8 @@ def revision_check(report_revision, checkout_revision, asserted_revision):
     """checkout_match, asserted_match, mismatch or unknown; RevisionConflict when HEAD and --revision differ.
 
     The checkout's HEAD outranks the operator's assertion, which is recorded as the weaker asserted_match.
+    A report revision that is not a hex commit ID (`scan --revision` accepts any label) cannot be compared
+    with HEAD, so it is unknown rather than a mismatch; two operator labels are compared as given.
     """
     if checkout_revision and asserted_revision and not same_revision(checkout_revision, asserted_revision):
         raise RevisionConflict("conflicting revisions")
@@ -140,7 +143,11 @@ def revision_check(report_revision, checkout_revision, asserted_revision):
         return "unknown"
     if not report_revision:
         return "unknown"
-    return state if same_revision(report_revision, observed) else "mismatch"
+    if same_revision(report_revision, observed):
+        return state
+    if state == "checkout_match" and not HEX.fullmatch(report_revision.lower()):
+        return "unknown"  # a label such as a tag cannot be compared with HEAD's commit ID
+    return "mismatch"
 
 
 def context_integrity(state):

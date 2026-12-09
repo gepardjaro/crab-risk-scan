@@ -61,16 +61,16 @@ def write_git_dir(root, sha=SHA, *, packed=False, detached=False, branch="main")
     git = Path(root) / ".git"
     (git / "refs/heads").mkdir(parents=True, exist_ok=True)
     if detached:
-        (git / "HEAD").write_text(sha + "\n", encoding="ascii")
+        (git / "HEAD").write_text(sha + "\n", encoding="ascii", newline="\n")
         return git
-    (git / "HEAD").write_text("ref: refs/heads/" + branch + "\n", encoding="ascii")
+    (git / "HEAD").write_text("ref: refs/heads/" + branch + "\n", encoding="ascii", newline="\n")
     if packed:
         (git / "packed-refs").write_text("# pack-refs with: peeled fully-peeled sorted \n"
-                                         + sha + " refs/heads/" + branch + "\n", encoding="ascii")
+                                         + sha + " refs/heads/" + branch + "\n", encoding="ascii", newline="\n")
     else:
         ref = git / "refs/heads" / branch
         ref.parent.mkdir(parents=True, exist_ok=True)
-        ref.write_text(sha + "\n", encoding="ascii")
+        ref.write_text(sha + "\n", encoding="ascii", newline="\n")
     return git
 
 

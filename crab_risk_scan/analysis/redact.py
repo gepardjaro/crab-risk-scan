@@ -14,12 +14,13 @@ TOKENS = {name: re.compile(pattern.pattern.decode("ascii"), re.ASCII) for name, 
 PEM_END = re.compile(r"-----END (?:RSA |EC |OPENSSH |DSA |ENCRYPTED )?PRIVATE KEY-----")
 # `auth` but not `author`, now that quoted values may contain spaces.
 KEYWORDS = r"password|passwd|secret|token|api[_-]?key|apikey|credential|auth(?!or)"
-# A key naming a credential, an optional type annotation, `:`/`=`/`:=`/`=>`, then a quoted literal, which
-# may contain spaces (passphrases) but no quote or newline.
+# A key naming a credential (also a subscript key such as `config["password"]`), an optional type
+# annotation, `:`/`=`/`:=`/`=>`, then a quoted literal with an optional b, f, r or u prefix in single,
+# double, back or tripled quotes. The value may contain spaces (passphrases) but no quote or newline.
 ASSIGNMENT = re.compile(
-    r"(?i)(?<![A-Za-z0-9_])([A-Za-z0-9_.-]{0,64}(?:" + KEYWORDS + r")[A-Za-z0-9_.-]{0,64}['\"]?"
-    r"(?:\s{0,8}:\s{0,8}[A-Za-z_][A-Za-z0-9_.\[\]]{0,64})?\s{0,8}(?::=|=>|[:=])\s{0,8}[bru]{0,2})"
-    r"(['\"`])([^'\"`\n]{8,256})\2")
+    r"(?i)(?<![A-Za-z0-9_])([A-Za-z0-9_.-]{0,64}(?:" + KEYWORDS + r")[A-Za-z0-9_.-]{0,64}['\"]?\]?"
+    r"(?:\s{0,8}:\s{0,8}[A-Za-z_][A-Za-z0-9_.\[\]]{0,64})?\s{0,8}(?::=|=>|[:=])\s{0,8}[bfru]{0,2})"
+    r"('''|\"\"\"|['\"`])([^'\"`\n]{8,256})\2")
 # `=` only as trailing base64 padding, so `NAME=value` keeps its name.
 RUN = re.compile(r"(?<![A-Za-z0-9+/_-])[A-Za-z0-9+/_-]{24,}={0,2}(?![A-Za-z0-9+/_=-])")
 CREDENTIAL_LINE = "[CRAB-REDACTED credential-finding line]"

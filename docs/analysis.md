@@ -61,22 +61,22 @@ CRAB compares the report's `revision` with the checkout before any source is use
 |---|---|---|
 | `checkout_match` | `--source/.git/HEAD` names the report's revision | Findings may be submitted |
 | `asserted_match` | No readable HEAD; `--revision` equals the report's revision | Findings may be submitted; weaker than a checkout match |
-| `mismatch` | The observed revision differs from the report's | Nothing is submitted; every finding is `stale_report` |
-| `unknown` | The report or the checkout has no revision | Nothing is submitted (`revision_unknown`) unless `--accept-unknown-revision` is given |
+| `mismatch` | The observed revision differs from the report's | Nothing is submitted; every in-scope finding is `stale_report` |
+| `unknown` | The report or the checkout has no revision, or the report's revision is not a commit ID while HEAD is | Nothing is submitted; in-scope findings are `revision_unknown` unless `--accept-unknown-revision` is given |
 
-A hex commit ID of at least 7 characters matches a longer one it prefixes. When HEAD and `--revision` name different revisions, the command exits `2` with `conflicting revisions`.
+Out-of-scope findings keep `credential_finding` or `unsupported_category` (verdict null) whatever the revision check gives. A hex commit ID of at least 7 characters matches a longer one it prefixes. A report revision that is a label rather than a commit ID, such as a tag, cannot be compared with HEAD, so the result is `unknown`; two labels (the report's and `--revision`) are compared as given. When HEAD and `--revision` name different revisions, the command exits `2` with `conflicting revisions`.
 
 CRAB reads `.git/HEAD`, loose refs and `packed-refs` as small untrusted files and never runs git. A `.git` that is a file (worktrees and submodules) or a symlink is not followed, so the revision is unknown and `--revision` is needed. HEAD is a claim made by the checkout: it is **not** verified against the work tree, and uncommitted changes are not detected by this check.
 
 ## Source check
 
-Independently of the revision, each finding is submitted only when its flagged lines still produce the fingerprint stored in the report. CRAB recomputes the fingerprint from the current lines, as the scan did, and compares hashes only.
+Independently of the revision, each finding is submitted only when its flagged lines still produce the fingerprint stored in the report. CRAB recomputes the fingerprint from the current lines, as the scan did, and compares hashes only. The source check proves that the flagged lines are unchanged, not that CRAB produced the report: a forged report can still name any file the scanners could cover, including dotfiles such as `.env`, so analyse only reports you trust.
 
 | Source check | Meaning | Result when not submitted |
 |---|---|---|
 | `fingerprint_verified` | The flagged span matches the report | Submitted, subject to the revision check and the payload limit |
 | `changed` | The span differs or lies past the end of the file | `source_changed` |
-| `missing` | The file is absent, unreadable, not a safe repository path or inside `.git`, `.hg` or `.svn` | `source_missing` |
+| `missing` | The file is absent, unreadable, not a safe repository path, inside `.git`, `.hg` or `.svn` (in any letter case), or reached through a symlinked directory | `source_missing` |
 | `not_verifiable` | The fingerprint is not derived from source lines (packages, images, rendered Compose, runtime checks, credentials) or the scan could not read them either | `source_not_verifiable` |
 | `no_location` | The finding has no path or line | `no_source_location` |
 
@@ -102,7 +102,7 @@ Each submitted finding carries line ranges of the checkout. They are added in th
 
 A finding gets at most 200 lines and 16 KiB of excerpt text, and one preview at most 64 KiB, spent in report order. A line longer than 16 KiB is never included.
 
-Caller lookup is a heuristic. For Python it finds the innermost enclosing function or class with `ast`; for JavaScript and TypeScript, Go, Java, C#, Ruby and PHP it uses anchored declaration patterns over the 200 preceding lines. It then searches files of the same language family for `NAME(`. Names shorter than four characters and dunder names are skipped. The walk skips hidden directories, `node_modules`, `vendor` and `__pycache__`, follows no symlinks, and stops after 2,000 files or 32 MiB. There is no import resolution and no call graph. Callers can be missed or belong to an unrelated symbol with the same name, so a model is told to answer inconclusive when callers or safeguards it needs are absent.
+Caller lookup is a heuristic. For Python it finds the innermost enclosing function or class with `ast`, parsing each file once and skipping files of more than 1,048,576 characters (no callers); for JavaScript and TypeScript, Go, Java, C#, Ruby and PHP it uses anchored declaration patterns over the 200 preceding lines. It then searches files of the same language family for `NAME(`. Names shorter than four characters and dunder names are skipped. The walk skips hidden directories, `node_modules`, `vendor` and `__pycache__`, follows no symlinks, and stops after 2,000 files or 32 MiB. There is no import resolution and no call graph. Callers can be missed or belong to an unrelated symbol with the same name, so a model is told to answer inconclusive when callers or safeguards it needs are absent.
 
 Rule text is sent outside the untrusted data only for CRAB's packaged Opengrep `crab-*` rules, read from the packaged rule file. Other rule messages are report fields and are treated as untrusted.
 
@@ -123,7 +123,7 @@ Excerpt lines and the finding message pass through a value-only redactor before 
 | `credential-finding` | Every line of a credential finding's span; the whole file when it has no line |
 | `private-key` | Every line of a PEM private key block, including a block that opens above the excerpt or never closes |
 | `github-token`, `aws-access-key` | The token, with the patterns of the image secret detector |
-| `assignment-literal` | A quoted value of 8 to 256 characters, spaces included, assigned to a name containing `password`, `passwd`, `secret`, `token`, `api_key`, `api-key`, `apikey`, `credential` or `auth` (but not `author`) |
+| `assignment-literal` | A quoted value of 8 to 256 characters, spaces included, in single, double, back or tripled quotes and with an optional `b`, `f`, `r` or `u` prefix, assigned to a name or subscript key (`config["password"]`) containing `password`, `passwd`, `secret`, `token`, `api_key`, `api-key`, `apikey`, `credential` or `auth` (but not `author`) |
 | `high-entropy` | A run of at least 24 base64 or URL-safe characters with letters, digits and Shannon entropy of at least 4.0 |
 
 The preview records the line and detector of each redaction in excerpts, never the value. Detection is pattern-based and not exhaustive: unquoted values, short secrets and unfamiliar formats can pass. Run a secrets scanner such as Gitleaks first, review the preview, and narrow it with `--finding` before anything is sent.
@@ -136,10 +136,10 @@ The preview records the line and detector of each redaction in excerpts, never t
 |---|---|---|
 | `analyzed` | `true_positive` | The model judged the finding real. It must cite the verified finding span and include an assessment: vulnerable in context, prerequisites, mitigations, assumptions and remediation guidance. |
 | `analyzed` | `false_positive` | Model-assessed false positive. It must cite the verified finding span. |
-| `analyzed` | `inconclusive` | The model could not decide: `insufficient_context` or `model_inconclusive` |
+| `analyzed` | `inconclusive` | The model could not decide (`insufficient_context` or `model_inconclusive`), or CRAB downgraded the answer: `unverifiable_citation` (a true or false positive that does not cite the verified finding span) or `invalid_response` (a true positive without a complete assessment) |
 | `not_submitted` | `inconclusive` | Evidence was not usable: `revision_unknown`, `stale_report`, `source_missing`, `source_changed`, `source_not_verifiable`, `no_source_location` or `payload_limit`. Each `source_*` and `no_source_location` reason matches its source check. |
 | `not_submitted` | null | Out of scope: `credential_finding` or `unsupported_category` |
-| `failed` | null | The provider call failed; the reason names the failure as `provider_<token>` |
+| `failed` | null | The provider call failed (`provider_<token>`) or the response could not be parsed (`invalid_response`) |
 | absent | | Unreviewed: filtered out, over the limit or suppressed |
 
 Failed, not submitted and unreviewed findings are never counted as false positives.

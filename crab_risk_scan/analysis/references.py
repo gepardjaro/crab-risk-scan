@@ -14,6 +14,7 @@ from .subject import local_path
 MAX_FILES = 2000
 MAX_BYTES = 32 * 1024 * 1024
 MAX_HITS = 3
+PARSE_LIMIT = 1024 * 1024  # characters of a Python file parsed with ast
 LOOKBACK = 200
 SKIP_DIRS = frozenset({"node_modules", "vendor", "__pycache__"})
 FAMILIES = ({".py"}, {".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx"}, {".go"}, {".java"}, {".rb"}, {".php"}, {".cs"})
@@ -43,21 +44,32 @@ def family(path):
     return next((group for group in FAMILIES if ext in group), None)
 
 
-def _python_symbol(lines, line):
+def _python_definitions(lines):
+    """[(first line, last line, name)] of every function and class, or None when the file is not parsed.
+
+    A file over PARSE_LIMIT characters is not parsed: ast needs hundreds of bytes of memory per source
+    byte, and the file comes from an untrusted checkout.
+    """
+    source = "\n".join(lines)
+    if len(source) > PARSE_LIMIT:
+        return None
     try:
         # Invalid escapes warn with the offending source text; warnings must not reach stderr.
         with warnings.catch_warnings():
             warnings.simplefilter("ignore")
-            tree = ast.parse("\n".join(lines))
+            tree = ast.parse(source)
     except (SyntaxError, ValueError, RecursionError, MemoryError):
         return None
+    return [(node.lineno, node.end_lineno or node.lineno, node.name) for node in ast.walk(tree)
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))]
+
+
+def _python_symbol(definitions, line):
     best = None
-    for node in ast.walk(tree):
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-            if node.lineno <= line <= (node.end_lineno or node.lineno):
-                if best is None or node.lineno >= best.lineno:
-                    best = node
-    return (best.name, best.lineno) if best else None
+    for first, last, name in definitions or ():
+        if first <= line <= last and (best is None or first >= best[1]):
+            best = (name, first)
+    return best
 
 
 def _declared_symbol(lines, line, ext):
@@ -70,9 +82,18 @@ def _declared_symbol(lines, line, ext):
     return None
 
 
-def enclosing_symbol(lines, path, line):
-    """(name, declaration line) of the innermost definition around `line`, or None."""
-    found = _python_symbol(lines, line) if extension(path) == ".py" else _declared_symbol(lines, line, extension(path))
+def enclosing_symbol(lines, path, line, symbols=None):
+    """(name, declaration line) of the innermost definition around `line`, or None.
+
+    `symbols` is an optional dict that keeps each Python file's definitions, so a file is parsed once.
+    """
+    if extension(path) == ".py":
+        symbols = {} if symbols is None else symbols
+        if path not in symbols:
+            symbols[path] = _python_definitions(lines)
+        found = _python_symbol(symbols[path], line)
+    else:
+        found = _declared_symbol(lines, line, extension(path))
     if found is None:
         return None
     name = found[0]
@@ -111,16 +132,17 @@ def _files(root, group):
         pending.extend(reversed(subfolders))
 
 
-def callers(sources, path, line):
+def callers(sources, path, line, symbols=None):
     """Up to three (path, line) call sites of the symbol enclosing path:line, sorted by (path, line).
 
-    `sources` is the evidence.SourceLines of the checkout; every file is read through it.
+    `sources` is the CheckoutLines of the checkout; every file is read through it. `symbols` caches
+    parsed Python definitions across calls (see enclosing_symbol).
     """
     group = family(path) if local_path(path) else None
     lines = sources.lines(path) if group else None
     if lines is None or sources.root is None:
         return []
-    found = enclosing_symbol(lines, path, line)
+    found = enclosing_symbol(lines, path, line, symbols)
     if found is None:
         return []
     name, declared = found

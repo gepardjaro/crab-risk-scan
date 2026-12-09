@@ -118,7 +118,10 @@ class ReplayProvider(Provider):
         raw = options["responses"]
         if network_path(raw) or not os.path.isabs(raw):
             raise ProviderConfigError("replay responses must be a local absolute path")
-        path = Path(raw).resolve()
+        try:
+            path = Path(raw).resolve()
+        except (OSError, RuntimeError, ValueError):  # Python < 3.13 raises RuntimeError on a symlink loop
+            raise ProviderConfigError("cannot read replay responses") from None
         if not _outside(path, untrusted):
             raise ProviderConfigError("replay responses must be outside the checkout")
         try:

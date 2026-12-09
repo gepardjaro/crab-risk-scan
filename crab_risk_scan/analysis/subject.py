@@ -5,9 +5,10 @@ can be recomputed from the flagged lines of the checkout as it is now.
 """
 import hashlib
 import json
+import os
 from pathlib import PurePosixPath
 
-from ..evidence import credential, fingerprint, relative_path
+from ..evidence import SourceLines, credential, fingerprint, relative_path
 
 # Findings whose fingerprint is not derived from flagged source lines.
 NOT_SOURCE = ("package", "image_digest", "image_secret", "image_reference", "rendered_compose", "runtime_assessment")
@@ -66,16 +67,92 @@ def excerpt_path(value, hidden=True):
     if path is None:
         return None
     parts = PurePosixPath(path).parts
-    if any(part in UNSCANNED_DIRS or (not hidden and part.startswith(".")) for part in parts):
+    # Case-insensitive file systems open `.GIT`, and Windows drops trailing dots and spaces (`.git.`).
+    if any(part.casefold().rstrip(". ") in UNSCANNED_DIRS or (not hidden and part.startswith("."))
+           for part in parts):
         return None
     return path
 
 
-def source_check(hit, sources, findings):
+class CheckoutLines(SourceLines):
+    """SourceLines for report-supplied paths.
+
+    Refuses a path that reaches its file through a symlink or junction, through another spelling of a
+    directory (case, short name) or through version control metadata: no scanner walk follows those,
+    so no genuine finding names such a path. A symlink loop, which Python < 3.13 raises as
+    RuntimeError, reads as missing.
+    """
+
+    def __init__(self, root):
+        super().__init__(root)
+        self._vcs = None
+
+    def _vcs_dirs(self):
+        if self._vcs is None:
+            self._vcs = []
+            for name in UNSCANNED_DIRS:
+                try:
+                    info = os.stat(self.root / name)
+                except (OSError, ValueError):
+                    continue
+                self._vcs.append((info.st_dev, info.st_ino))
+        return self._vcs
+
+    def read(self, path):
+        if self.root is None or excerpt_path(path) is None:
+            return None
+        try:
+            parts = PurePosixPath(path).parts
+            file = self.root.joinpath(*parts)
+            if os.path.realpath(file) != str(file):
+                return None
+            vcs = self._vcs_dirs()
+            for parent in list(file.parents)[:len(parts) - 1]:
+                info = os.stat(parent)
+                if (info.st_dev, info.st_ino) in vcs:
+                    return None
+            return super().read(path)
+        except (OSError, ValueError, RuntimeError):
+            return None
+
+
+class Peers:
+    """Occurrence fingerprints of one report, computed once per (producer, rule, path, span hash, identity).
+
+    assign_fingerprints numbers the findings that share producer, rule, path and span hash, so the
+    occurrence index is bounded by the peers whose span hashes the same today. A finding whose identical
+    earlier peer has since changed may therefore read as changed: inconclusive, never submitted.
+    """
+
+    def __init__(self, findings, sources):
+        self.sources, self.groups, self.counts, self.tables = sources, {}, {}, {}
+        for other in findings:
+            self.groups.setdefault((other.get("producer"), other.get("rule"), other.get("path")), []).append(other)
+
+    def count(self, anchor, digest):
+        if anchor not in self.counts:
+            counts = self.counts[anchor] = {}
+            for other in self.groups.get(anchor, ()):
+                line = other.get("line")
+                end = other.get("end_line") or line
+                key = self.sources.content_hash(anchor[2], line, end) if isinstance(line, int) else None
+                counts[key] = counts.get(key, 0) + 1
+        return self.counts[anchor].get(digest, 0)
+
+    def match(self, anchor, digest, identity, value):
+        key = (anchor, digest, identity)
+        if key not in self.tables:
+            self.tables[key] = {fingerprint([*anchor, digest, occurrence, identity])
+                                for occurrence in range(max(self.count(anchor, digest), 1))}
+        return value in self.tables[key]
+
+
+def source_check(hit, sources, findings, peers=None):
     """fingerprint_verified, not_verifiable, changed, missing or no_location.
 
-    `sources` is an evidence.SourceLines of the checkout; `findings` are all findings of the report,
-    which bound the occurrence index assign_fingerprints may have used. Only hashes are compared.
+    `sources` is a CheckoutLines of the checkout; `findings` are all findings of the report, which bound
+    the occurrence index assign_fingerprints may have used. Pass one Peers of the report when checking
+    many findings, so the occurrence tables are built once. Only hashes are compared.
     """
     path, start = hit.get("path"), hit.get("line")
     if path is None or start is None:
@@ -90,15 +167,14 @@ def source_check(hit, sources, findings):
     # None for a span outside the file: the scan hashed such a span as None too, so only a None-digest
     # fingerprint can match it, and then the lines were never readable (not_verifiable), not changed.
     digest = sources.content_hash(path, start, hit.get("end_line") or start)
+    peers = peers or Peers(findings, sources)
     anchor = (hit["producer"], hit["rule"], path)
-    peers = sum(1 for other in findings if (other.get("producer"), other.get("rule"), other.get("path")) == anchor)
     identities = [None] + ([hit["resource"]] if isinstance(hit.get("resource"), str) else [])
-    for occurrence in range(max(peers, 1)):
-        for identity in identities:
-            if digest is not None and fingerprint([*anchor, digest, occurrence, identity]) == hit["fingerprint"]:
-                return "fingerprint_verified"
-            if fingerprint([*anchor, None, occurrence, identity]) == hit["fingerprint"]:
-                return "not_verifiable"  # the scan could not read these lines either
+    # The two hash inputs differ in the digest field, so one fingerprint cannot match both checks.
+    if digest is not None and any(peers.match(anchor, digest, identity, hit["fingerprint"]) for identity in identities):
+        return "fingerprint_verified"
+    if any(peers.match(anchor, None, identity, hit["fingerprint"]) for identity in identities):
+        return "not_verifiable"  # the scan could not read these lines either
     return "changed"
 
 

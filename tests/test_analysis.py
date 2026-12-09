@@ -82,7 +82,7 @@ class AnalysisContractTests(unittest.TestCase):
         self.docker = finding(self.report, "CRAB-CTR-001")
 
     def check(self, hit):
-        return subject.source_check(hit, SourceLines(self.root), self.report["findings"])
+        return subject.source_check(hit, subject.CheckoutLines(self.root), self.report["findings"])
 
     def test_scan_fixture_is_a_valid_report(self):
         report_validator().validate(self.report)
@@ -107,20 +107,24 @@ class AnalysisContractTests(unittest.TestCase):
         for head in ("ref: refs/heads/../../../outside", "ref: /etc/hostname", "ref: refs//heads", "ref: HEAD",
                      "not-a-sha", SHA.upper(), SHA + "\n" + SHA, ""):
             with self.subTest(head=head):
-                (git / "HEAD").write_text(head + "\n", encoding="ascii")
+                (git / "HEAD").write_text(head + "\n", encoding="ascii", newline="\n")
                 self.assertIsNone(checkout.read_head(self.root))
         (git / "HEAD").write_bytes(SHA.encode() + b" " * checkout.HEAD_LIMIT)
         self.assertIsNone(checkout.read_head(self.root))
         (git / "HEAD").write_bytes(b"\xff" + SHA.encode())
         self.assertIsNone(checkout.read_head(self.root))
+        # Git trims trailing whitespace from ref files, so CRLF endings are read like LF.
+        (git / "HEAD").write_bytes(b"ref: refs/heads/main\r\n")
+        (git / "refs/heads/main").write_bytes(SHA.encode() + b"\r\n")
+        self.assertEqual(checkout.read_head(self.root), SHA)
         # A symbolic ref chain that never ends is refused after a few levels.
-        (git / "HEAD").write_text("ref: refs/heads/loop\n", encoding="ascii")
-        (git / "refs/heads/loop").write_text("ref: refs/heads/loop\n", encoding="ascii")
+        (git / "HEAD").write_text("ref: refs/heads/loop\n", encoding="ascii", newline="\n")
+        (git / "refs/heads/loop").write_text("ref: refs/heads/loop\n", encoding="ascii", newline="\n")
         self.assertIsNone(checkout.read_head(self.root))
 
         other = self.folder / "other"
         other.mkdir()
-        (other / ".git").write_text("gitdir: ../elsewhere\n", encoding="ascii")
+        (other / ".git").write_text("gitdir: ../elsewhere\n", encoding="ascii", newline="\n")
         self.assertIsNone(checkout.read_head(other))
         if hasattr(os, "mkfifo"):
             fifo = self.folder / "fifo"
@@ -149,7 +153,7 @@ class AnalysisContractTests(unittest.TestCase):
         self.assertIsNone(checkout.read_head(ref_link))
         dir_link = self.folder / "dir-link"
         (dir_link / ".git").mkdir(parents=True)
-        (dir_link / ".git/HEAD").write_text("ref: refs/heads/main\n", encoding="ascii")
+        (dir_link / ".git/HEAD").write_text("ref: refs/heads/main\n", encoding="ascii", newline="\n")
         os.symlink(real / ".git/refs", dir_link / ".git/refs")
         self.assertIsNone(checkout.read_head(dir_link))
 
@@ -165,6 +169,11 @@ class AnalysisContractTests(unittest.TestCase):
         self.assertEqual(check(SHA, None, OTHER_SHA), "mismatch")
         self.assertEqual(check(SHA, OTHER_SHA, None), "mismatch")
         self.assertEqual(check("demo-1", None, "demo-2"), "mismatch")
+        # A report label that is not a commit ID cannot be compared with HEAD: unknown, never stale.
+        self.assertEqual(check("v2.3.0", SHA, None), "unknown")
+        self.assertEqual(check("V2.3.0", SHA, None), "unknown")
+        with self.assertRaises(checkout.RevisionConflict):
+            check("v2.3.0", SHA, "v2.3.0")
         self.assertEqual(check(None, SHA, None), "unknown")
         self.assertEqual(check(None, None, "demo-1"), "unknown")
         self.assertEqual(check(SHA, None, None), "unknown")
@@ -247,6 +256,40 @@ class AnalysisContractTests(unittest.TestCase):
             self.assertEqual(subject.source_check(hit, lines, findings), "fingerprint_verified")
         self.assertEqual(subject.source_check(second, lines, [second]), "changed")
 
+    def test_fingerprint_recheck_is_linear_in_findings_sharing_a_rule_and_path(self):
+        count = 2000
+        minified = self.root / "app/min.js"
+        minified.write_text("x();\n" + "".join("f%d();\n" % n for n in range(2, count + 1)), encoding="utf-8")
+        same = [source_hit("app/min.js", 1, rule="R1") for _ in range(count)]
+        distinct = [source_hit("app/min.js", n, rule="R2") for n in range(1, count + 1)]
+        findings = same + distinct
+        for hit in findings:
+            del hit["fingerprint"]
+        evidence.assign_fingerprints(findings, self.root)
+
+        def states():
+            lines = subject.CheckoutLines(self.root)
+            peers = subject.Peers(findings, lines)
+            with mock.patch.object(subject, "fingerprint", wraps=subject.fingerprint) as hashed:
+                result = [subject.source_check(hit, lines, findings, peers) for hit in findings]
+            # Occurrence tables are built once per (producer, rule, path, span hash, identity), not per finding.
+            self.assertLessEqual(hashed.call_count, 4 * len(findings))
+            return result
+        self.assertEqual(set(states()), {"fingerprint_verified"})
+        minified.write_text("".join("g%d();\n" % n for n in range(1, count + 1)), encoding="utf-8")
+        self.assertEqual(set(states()), {"changed"})
+
+        # An identical earlier peer that has since been edited bounds the occurrence index: changed, not verified.
+        (self.root / "Dockerfile").write_text("FROM scratch\nUSER root\nUSER root\n", encoding="utf-8")
+        first, second = source_hit("Dockerfile", 2, rule="R3"), source_hit("Dockerfile", 3, rule="R3")
+        for hit in (first, second):
+            del hit["fingerprint"]
+        evidence.assign_fingerprints([first, second], self.root)
+        self.assertEqual([subject.source_check(hit, subject.CheckoutLines(self.root), [first, second])
+                          for hit in (first, second)], ["fingerprint_verified"] * 2)
+        (self.root / "Dockerfile").write_text("FROM scratch\nUSER app\nUSER root\n", encoding="utf-8")
+        self.assertEqual(subject.source_check(second, subject.CheckoutLines(self.root), [first, second]), "changed")
+
     def test_findings_digest_binds_findings_not_triage_state(self):
         digest = subject.findings_digest(self.report)
         triaged = copy.deepcopy(self.report)
@@ -265,7 +308,7 @@ class AnalysisContractTests(unittest.TestCase):
                                                             ("fingerprint", "producer", "rule", "path", "line")})
         self.assertEqual(subject.finding_ref(self.py)["end_line"], 6)
 
-    def test_credential_and_sca_findings_never_selected(self):
+    def test_credential_and_sca_findings_never_in_payload(self):
         self.report["findings"] += [credential_hit(), sca_hit(), dict(credential_hit(), suppressed=True, line=2)]
         selection = excerpts.select(self.report)
         reasons = [(hit["producer"], reason) for hit, reason in selection.items]
@@ -308,6 +351,21 @@ class AnalysisContractTests(unittest.TestCase):
         self.assertEqual(len(excerpts.select(self.report, include_suppressed=True).items), 5)
         with self.assertRaisesRegex(ValueError, "^unknown finding$"):
             excerpts.select(self.report, fingerprints=["0" * 64])
+
+        # The same holds in the prepared payload: a submitted neighbour's window covers a suppressed credential.
+        write_git_dir(self.root)
+        neighbour = source_hit("app/settings.py", 12)
+        del neighbour["fingerprint"]
+        evidence.assign_fingerprints([neighbour], self.root)
+        self.report["findings"] = [neighbour, dict(credential_hit(line=9), suppressed=True)]
+        prepared = self.prepared()
+        self.assertEqual([item["finding"]["line"] for item in prepared.submitted], [12])
+        sent = self.sent(prepared.submitted[0])
+        self.assertIn(redact.CREDENTIAL_LINE, sent)
+        self.assertIn({"line": 9, "detector": "credential-finding"},
+                      [r for row in prepared.submitted[0]["evidence"]["excerpts"] for r in row["redactions"]])
+        for secret in SECRETS:
+            self.assertNotIn(secret, sent)
 
     def test_excerpts_cover_the_finding_with_integrity_and_omit_secrets(self):
         reader = excerpts.ExcerptReader(self.root, self.report)
@@ -381,8 +439,56 @@ class AnalysisContractTests(unittest.TestCase):
         self.assertIsNone(excerpts.ExcerptReader(self.root, report).read(inside, "revision"))
         self.assertEqual(subject.excerpt_path(".github/workflows/ci.yml"), ".github/workflows/ci.yml")
         self.assertIsNone(subject.excerpt_path(".github/workflows/ci.yml", hidden=False))
-        for path in (".git/config", "a/.hg/hgrc", ".svn/entries"):
+        for path in (".git/config", "a/.hg/hgrc", ".svn/entries", ".GIT/config", ".Git/HEAD", ".git./config",
+                     ".git /config", "a/.HG/hgrc"):
             self.assertIsNone(subject.excerpt_path(path))
+
+    def test_finding_path_through_symlinked_directory_or_vcs_metadata_is_missing(self):
+        write_git_dir(self.root)
+        (self.root / ".git/config").write_text("[core]\n\turl = https://ci:" + PASSWORD + "@example.invalid/x\n",
+                                                encoding="utf-8")
+        if not symlinks_supported(self.folder):
+            self.skipTest("symlinks are not available")
+        os.symlink(".git", self.root / "g")
+        os.symlink("app", self.root / "lib")
+
+        def forged(path, line=1):
+            hit = source_hit(path, line, rule="crab-synthetic")
+            digest = SourceLines(self.root).content_hash(path, line, line)
+            self.assertIsNotNone(digest)  # plain SourceLines follows the directory symlink
+            hit["fingerprint"] = fingerprint(["opengrep", "crab-synthetic", path, digest, 0, None])
+            return hit
+        for path in ("g/config", "lib/net.py"):
+            with self.subTest(path=path):
+                hit = forged(path)
+                self.report["findings"].append(hit)
+                self.assertIsNone(subject.CheckoutLines(self.root).lines(path))
+                self.assertEqual(self.check(hit), "missing")
+        prepared = self.prepared()
+        self.assertEqual({row["finding"]["path"]: row["reason"] for row in prepared.results},
+                         {"g/config": "source_missing", "lib/net.py": "source_missing"})
+        payload = json.dumps(prepared.payload())
+        self.assertNotIn(PASSWORD, payload)
+        self.assertNotIn("g/config", json.dumps([item["evidence"] for item in prepared.submitted]))
+
+    def test_symlink_loops_read_as_missing_and_refuse_replay_responses(self):
+        if not symlinks_supported(self.folder):
+            self.skipTest("symlinks are not available")
+        os.symlink("lb", self.root / "la")
+        os.symlink("la", self.root / "lb")
+        hit = source_hit("la/x.py", 1)
+        self.assertIsNone(subject.CheckoutLines(self.root).lines("la/x.py"))
+        self.assertEqual(self.check(hit), "missing")
+        self.report["findings"].append(hit)
+        write_git_dir(self.root)
+        self.assertEqual(self.prepared().results[-1]["reason"], "source_missing")
+        loop = self.folder / "loop"
+        loop.mkdir()
+        os.symlink("b", loop / "a")
+        os.symlink("a", loop / "b")
+        with self.assertRaisesRegex(providers.ProviderConfigError, "^cannot read replay responses$"):
+            providers.ReplayProvider.from_config({"responses": str(loop / "a/x.json")}, model="m", policy=None,
+                                                 environ={}, config_dir=self.folder)
 
     def test_credential_lines_masked_through_symlinked_and_hard_linked_spellings(self):
         settings = self.root / "app/settings.py"
@@ -390,23 +496,28 @@ class AnalysisContractTests(unittest.TestCase):
                             encoding="utf-8")
         number = len(settings.read_text(encoding="utf-8").split("\n")) - 1
         spellings = ["app/settings.py"]
+        refused = []
         if symlinks_supported(self.folder):
             os.symlink("app", self.root / "lib")
-            spellings.append("lib/settings.py")
+            refused.append("lib/settings.py")  # no scanner walk reaches a file through a symlinked directory
         try:
             os.link(settings, self.root / "app/settings_copy.py")
             spellings.append("app/settings_copy.py")
         except (OSError, NotImplementedError):
             pass
-        if len(spellings) == 1:
+        if len(spellings) == 1 and not refused:
             self.skipTest("neither symlinks nor hard links are available")
-        for flagged in spellings:
+        for flagged in spellings + refused:
             report = dict(self.report, findings=[credential_hit(flagged, number, number)])
             reader = excerpts.ExcerptReader(self.root, report)
             for shown in spellings:
                 with self.subTest(flagged=flagged, shown=shown):
                     self.assertEqual(reader.line(shown, number), (redact.CREDENTIAL_LINE, ["credential-finding"]))
                     self.assertNotEqual(reader.line(shown, 1)[0], redact.CREDENTIAL_LINE)
+            for shown in refused:
+                with self.subTest(flagged=flagged, refused=shown):
+                    self.assertIsNone(reader.sources.lines(shown))
+                    self.assertIsNone(reader.read(source_hit(shown, number), "revision"))
 
     def test_excerpt_caps_and_payload_limit(self):
         long = "x = 1  # " + "y" * 600  # 610 bytes with its newline
@@ -466,6 +577,22 @@ class AnalysisContractTests(unittest.TestCase):
         callers = [row for row in shown if row["role"] == "caller"]
         self.assertEqual([(row["path"], row["start_line"], row["end_line"]) for row in callers],
                          [("app/main.py", 1, 5), ("app/use_alpha.py", 1, 3), ("app/use_beta.py", 1, 3)])
+
+    def test_caller_lookup_parses_each_python_file_once_and_skips_large_files(self):
+        lines = SourceLines(self.root)
+        symbols = {}
+        with mock.patch.object(references.ast, "parse", wraps=references.ast.parse) as parse:
+            for _ in range(3):
+                self.assertEqual(references.callers(lines, "app/net.py", 6, symbols), [("app/main.py", 5)])
+        self.assertEqual(parse.call_count, 1)
+        big = self.root / "app/big.py"
+        body = "def open_big_channel():\n    return 1\n"
+        big.write_text(body + "#" * (references.PARSE_LIMIT - len(body) + 1) + "\n", encoding="utf-8")
+        (self.root / "app/use_big.py").write_text("open_big_channel()\n", encoding="utf-8")
+        with mock.patch.object(references.ast, "parse", side_effect=AssertionError("parsed")):
+            self.assertEqual(references.callers(SourceLines(self.root), "app/big.py", 2), [])
+        big.write_text(body, encoding="utf-8")
+        self.assertEqual(references.callers(SourceLines(self.root), "app/big.py", 2), [("app/use_big.py", 1)])
 
     def test_undecodable_file_names_never_become_excerpts(self):
         try:
@@ -550,7 +677,9 @@ class AnalysisContractTests(unittest.TestCase):
         quoted = ['password: str = "' + PASSWORD + '"', '"api_key": "' + PASSWORD + '",', "SECRET_KEY = b'" + PASSWORD + "'",
                   "client_token => `" + PASSWORD + "`", "K=c2VjcmV0LXN5bnRoZXRpYy0xMjM0NTY3ODk=",
                   'password = "' + PASSWORD + ' horse battery"', "API-KEY: '" + PASSWORD + "'",
-                  '{"X-Api-Key": "' + PASSWORD + '"}']
+                  '{"X-Api-Key": "' + PASSWORD + '"}', 'config["password"] = "' + PASSWORD + '"',
+                  "os.environ['DB_PASSWORD'] = '" + PASSWORD + "'", 'secret = f"' + PASSWORD + '"',
+                  'token = """' + PASSWORD + '"""', "auth_token = F" + "'" * 3 + PASSWORD + "'" * 3]
         for line in quoted:
             with self.subTest(line=line):
                 masked, records = redact.redact_lines([line])
@@ -599,6 +728,10 @@ class AnalysisContractTests(unittest.TestCase):
             "model_inconclusive": dict(base, verdict="inconclusive", reason="insufficient_context", citations=[caller]),
             "model_undecided": dict(base, verdict="inconclusive", reason="model_inconclusive"),
             "failed": dict(base, status="failed", verdict=None, reason="provider_timeout"),
+            # Outcomes CRAB assigns when it parses a model answer (analysis run).
+            "uncited": dict(base, verdict="inconclusive", reason="unverifiable_citation"),
+            "incomplete_tp": dict(base, verdict="inconclusive", reason="invalid_response"),
+            "unparseable": dict(base, status="failed", verdict=None, reason="invalid_response"),
             "stale": subject.not_submitted(self.py, "inconclusive", "stale_report", "fingerprint_verified"),
             "missing": subject.not_submitted(self.docker, "inconclusive", "source_missing", "missing"),
             "payload": subject.not_submitted(self.py, "inconclusive", "payload_limit", "fingerprint_verified"),
@@ -646,6 +779,8 @@ class AnalysisContractTests(unittest.TestCase):
             "analyzed_inconclusive_with_evidence_reason": dict(valid["model_inconclusive"], reason="stale_report"),
             "failed_with_scope_reason": dict(valid["failed"], reason="credential_finding"),
             "failed_with_bare_token": dict(valid["failed"], reason="timeout"),
+            "failed_with_citation_reason": dict(valid["failed"], reason="unverifiable_citation"),
+            "failed_with_invalid_response_suffix": dict(valid["failed"], reason="invalid_response_x"),
             "tp_with_reason": dict(valid["true_positive"], reason="insufficient_context"),
             "fp_with_reason": dict(valid["false_positive"], reason="model_inconclusive"),
             "source_changed_but_verified": subject.not_submitted(self.py, "inconclusive", "source_changed",
