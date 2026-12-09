@@ -399,12 +399,14 @@ class WorkerUnitTests(unittest.TestCase):
     def test_cancel_seen_by_the_heartbeat_thread_skips_the_probe(self):
         heartbeat = self.fake_heartbeat(mock.Mock(side_effect=AssertionError("check must not be called")))
 
-        def send(path, body):
+        def send(path, body, check=None):
             # stop() gave up waiting for the thread, which saw the cancel after the pre-report check.
             heartbeat.cancelled.set()
             raise worker_module.ServerError(409, "job was cancelled")
+        send = mock.Mock(side_effect=send)
         result, log = self.process_with(heartbeat, send)
         self.assertEqual(result, "cancelled")
+        self.assertEqual([c.args[0] for c in send.call_args_list], ["/jobs/job-1/complete"])
         heartbeat.check.assert_not_called()
         self.assertIn("job job-1 was cancelled; result discarded", log)
 
@@ -920,6 +922,14 @@ class ServerResponseTests(unittest.TestCase):
             hook.assert_not_called()
         self.assertEqual(Worker(RecordingClient({"claim": (200, {"job": {"id": 1}, "lease_seconds": huge})}),
                                 "unit", stream=io.StringIO()).claim()["lease_seconds"], huge)
+        # An integer too large for a float is capped too instead of raising OverflowError.
+        self.assertEqual(worker_module.lease_value(10 ** 400), worker_module.LEASE_LIMIT)
+        self.assertIsNone(worker_module.lease_value(-10 ** 400))
+        claim = {"job": {"id": 1}, "lease_seconds": 10 ** 400}
+        self.assertEqual(Worker(RecordingClient({"claim": (200, claim)}), "unit", stream=io.StringIO()).claim(), claim)
+        beat = Heartbeat(RecordingClient({"heartbeat": (200, {"lease_seconds": 10 ** 400, "cancelled": False})}),
+                         3, "unit", 30, io.StringIO())
+        self.assertEqual(beat.check(), ("ok", worker_module.LEASE_LIMIT))
 
     def test_failing_log_stream_does_not_end_the_heartbeat(self):
         class Broken(io.StringIO):
@@ -957,7 +967,7 @@ class ServerResponseTests(unittest.TestCase):
         invalid = [None, [], {}, {"job": None}, {"job": []}, {"job": {}}, {"job": {"id": "1"}},
                    {"job": {"id": True}}, {"job": {"id": 1.0}}, {"job": {"id": None}}]
         invalid += [{"job": {"id": 1}, "lease_seconds": value}
-                    for value in (0, -1, "300", True, float("nan"), float("inf"), [300])]
+                    for value in (0, -1, -10 ** 400, "300", True, float("nan"), float("inf"), [300])]
         for body in invalid:
             with self.subTest(body=body), self.assertRaises(worker_module.InvalidResponse):
                 Worker(RecordingClient({"claim": (200, body)}), "unit", stream=io.StringIO()).claim()

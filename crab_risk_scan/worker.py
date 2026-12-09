@@ -169,7 +169,10 @@ def lease_value(value):
     """A lease duration from the server as a positive finite float of at most LEASE_LIMIT, or None."""
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return None
-    value = float(value)
+    try:
+        value = float(value)
+    except OverflowError:  # an integer too large for a float: cap it like a huge float
+        return float(LEASE_LIMIT) if value > 0 else None
     return min(value, LEASE_LIMIT) if math.isfinite(value) and value > 0 else None
 
 
