@@ -195,3 +195,8 @@ The browser flow rules model `location.hash` and `location.search` (also under `
 Update this file in the same change that adds, changes or retires a rule. Compare native `Hit` IDs and policy findings with their entries above; compare bundled IDs with `crab-risk-scan rules` (it prints the pack path). For upstream selections, check both the [engine command](../crab_risk_scan/engines.py) and the [import filter](../crab_risk_scan/adapters.py). On a version bump, update the [pin](../crab_risk_scan/engines.lock.json) and catalog link together.
 
 Record the exact emitted ID, trigger, default severity, limitations and positive/corrected evidence. If only adapter evidence exists, say so. If an ID is retired, mark it as historical rather than implying it still runs. Update the [language coverage matrix](coverage.md) when a coverage claim changes. Promote a pending check to shipped only after it merges; add the live result link when the pinned run is published.
+
+
+### Image reference policy
+
+`CRAB-IMGREF-001` reports a reference without an immutable digest; `CRAB-IMGREF-002` reports a registry, namespace or exact repository outside the configured allowlists; `CRAB-IMGREF-003` reports an unresolved reference. All are medium review signals, enabled only by `--image-reference-policy`. See `image_reference_policy.py` and `tests/test_image_reference_policy.py` for pinned versus unpinned and boundary fixtures.

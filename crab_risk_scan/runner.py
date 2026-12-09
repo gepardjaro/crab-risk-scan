@@ -410,6 +410,12 @@ def summary_lines(report, *, exit_code, output_dir=None, upload=None):
         if "image_digest" in image:
             lines.append(f"Image {plain(image['image_digest'])}: " + ", ".join(
                 f"{key} {plain(image[key])}" for key in ("configuration", "packages", "secrets", "sbom")))
+            if lifecycle := image.get("os_lifecycle"):
+                lines.append(f"OS lifecycle: {plain(lifecycle.get('family', 'unknown'))} "
+                             f"{plain(lifecycle.get('version', 'unknown'))}; {plain(lifecycle['status'])}; "
+                             f"data {plain(lifecycle['source'])} as of {plain(lifecycle['as_of'])}"
+                             + (f"; support ends {plain(lifecycle['end_of_support'])} ({lifecycle['days_remaining']} days)"
+                                if "end_of_support" in lifecycle else f"; {plain(lifecycle['reason'])}"))
             if base := image.get("base"):
                 lines.append(f"Base image {plain(base['expected_digest'])}: {plain(base['status'])}"
                              + (f" ({plain(base['reason'])})" if base.get("reason") else f"; {base['prefix_layers']} inherited layers"))
