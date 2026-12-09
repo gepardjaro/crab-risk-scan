@@ -23,7 +23,6 @@ FIXED_CLIENT = "import ssl\n\n# Illustrative source for static analysis.\ncontex
 PLACEHOLDER_CREDENTIAL = "API_KEY=placeholder-not-a-real-key\n"
 HAS_DOCX = importlib.util.find_spec("docx") is not None
 HAS_JSONSCHEMA = importlib.util.find_spec("jsonschema") is not None
-SEVERITIES = ("Critical", "High", "Medium", "Low", "Info", "Unknown")
 
 
 def cli(*args, key=None):
@@ -63,12 +62,11 @@ def scan_r2(work, *, repository=True, output_dir="r2"):
     """Rescan after the fix; scan_r1 must have run in the same directory."""
     app = work / "app"
     (app / "client.py").write_text(FIXED_CLIENT, encoding="utf-8")
-    # The guide's counterexample drops --repository and, with it, the enrichment and exceptions inputs.
+    # The guide's counterexample differs from the r2 scan only in the missing --repository.
     extra = ["--repository", REPOSITORY] if repository else []
-    context = [*enrichment(), "--exceptions", EXAMPLES / "exceptions.json"] if repository else []
     return cli("scan", app, "--engines", "none", *extra, "--revision", "r2", "--branch", "main",
-               *imports("r2"), *context, "--new-since", work / "r1" / "report.json",
-               "--output-dir", work / output_dir)
+               *imports("r2"), *enrichment(), "--exceptions", EXAMPLES / "exceptions.json",
+               "--new-since", work / "r1" / "report.json", "--output-dir", work / output_dir)
 
 
 def scan_credential(work, name, key=None):
@@ -114,20 +112,6 @@ def table_rows(text):
     return rows
 
 
-def unescape(value):
-    return re.sub(r"\\([\\`*_{}\[\]()#+\-.!|<>@~])", r"\1", value)
-
-
-FINGERPRINT_CELL = re.compile(r"(?:[0-9a-f]{12,64}|[0-9a-f]{4,}(?:\.\.\.|…)[0-9a-f]{2,}|<[^>]*>|\.\.\.|…)")
-TIMESTAMP = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}")
-
-
-def comparable(row):
-    """A table row without fingerprint, placeholder or timestamp cells, which vary per run or per key."""
-    cells = (unescape(cell) for cell in row)
-    return tuple(cell for cell in cells if not FINGERPRINT_CELL.fullmatch(cell) and not TIMESTAMP.search(cell))
-
-
 def text_blocks(markdown, languages=("text",)):
     pattern = r"^```(?:%s)[ \t]*\n(.*?)^```" % "|".join(map(re.escape, languages))
     return re.findall(pattern, markdown, re.M | re.S)
@@ -155,45 +139,31 @@ def github_anchors(markdown):
     return anchors
 
 
-GATE_SCALAR = re.compile(r'^\s*"(\w+)":\s*("(?:[^"\\]|\\.)*"|-?\d+(?:\.\d+)?|true|false|null),?\s*$')
+def jq_c(value):
+    """A value as `jq -c` prints it."""
+    return json.dumps(value, separators=(",", ":"), ensure_ascii=False)
 
 
-def gate_scalars(text):
-    """`"key": value` lines of a policy JSON block, skipping values that vary per key or are abbreviated."""
-    lines = set()
+def awk_slice(text, start, stop):
+    """The lines `awk '/^START/{p=1} /^STOP/{p=0} p'` prints."""
+    lines, printing = [], False
     for line in text.splitlines():
-        match = GATE_SCALAR.match(line)
-        if match is None:
-            continue
-        key, value = match.groups()
-        if value.startswith('"') and (re.search(r"<|\.\.\.|…", value)
-                                      or (key == "fingerprint" and not re.fullmatch(r'"[0-9a-f]{64}"', value))):
-            continue
-        lines.add((key, value))
+        if line.startswith(start):
+            printing = True
+        if line.startswith(stop):
+            printing = False
+        if printing:
+            lines.append(line)
     return lines
 
 
-def single_line_json(line):
-    """A JSON object or array printed on one line, as `jq -c` writes it; None for anything else."""
-    if not (line.startswith(("{", "[")) and line.endswith(("}", "]"))):
-        return None
-    try:
-        return json.loads(line)
-    except ValueError:
-        return None
+def exit_line(run):
+    return f"exit {run.returncode}"
 
 
-def projection_of(value, document):
-    """Whether value equals document, or keeps a subset of its keys; "<...>" placeholders match anything."""
-    if isinstance(value, str) and re.fullmatch(r"<[^>]*>", value):
-        return True
-    if isinstance(value, dict):
-        return isinstance(document, dict) and all(key in document and projection_of(item, document[key])
-                                                  for key, item in value.items())
-    if isinstance(value, list):
-        return (isinstance(document, list) and len(value) == len(document)
-                and all(projection_of(a, b) for a, b in zip(value, document)))
-    return value == document and type(value) is type(document)
+def block_text(lines):
+    """A guide output block as compared: trailing blank lines dropped, since the guide trims them."""
+    return "\n".join(lines).rstrip("\n")
 
 
 class TriageGuideTests(unittest.TestCase):
@@ -208,7 +178,8 @@ class TriageGuideTests(unittest.TestCase):
         if not (work / "r1" / "report.json").exists():
             raise AssertionError(f"r1 scan wrote no report (exit {cls.r1_run.returncode}): {cls.r1_run.stderr}")
         cls.gate_run = cli("gate", work / "r1" / "report.json", "--exceptions", EXAMPLES / "exceptions.json")
-        cls.remediation_run = cli("remediation", work / "r1" / "report.json", "--format", "markdown")
+        cls.remediation_run = cli("remediation", work / "r1" / "report.json", "--format", "markdown",
+                                  "--output", work / "r1-remediation.md")
         cls.r2_run = scan_r2(work)
         cls.norepo_run = scan_r2(work, repository=False, output_dir="r2-norepo")
         cls.r1 = load(work / "r1" / "report.json")
@@ -224,6 +195,17 @@ class TriageGuideTests(unittest.TestCase):
         cls.summary_run = cli("report", work / "r2" / "report.json", "--template", "executive",
                               *[arg for path in summary for arg in ("--output", path)])
         cls.summary_md = (work / "summary.md").read_text(encoding="utf-8")
+        cls.remediation_md = (work / "r1-remediation.md").read_text(encoding="utf-8")
+        # Step 8: the credential example, first without a key, then with a key generated for this run.
+        cls.keyless_run, path = scan_credential(work, "keyless")
+        cls.keyless = load(path)
+        cls.keyless_fingerprint = accept_first_finding(path, work / "cred" / "keyless-exceptions.json")
+        cls.keyless_gate = cli("gate", path, "--exceptions", work / "cred" / "keyless-exceptions.json")
+        cls.key = secrets.token_hex(32)
+        cls.keyed_run, path = scan_credential(work, "keyed", key=cls.key)
+        cls.keyed = load(path)
+        accept_first_finding(path, work / "cred" / "exceptions.json")
+        cls.keyed_gate = cli("gate", path, "--exceptions", work / "cred" / "exceptions.json", key=cls.key)
 
     def finding(self, report, producer, rule):
         matches = [f for f in report["findings"] if (f["producer"], f["rule"]) == (producer, rule)]
@@ -238,7 +220,11 @@ class TriageGuideTests(unittest.TestCase):
                                   ("remediation", self.remediation_run, 0), ("r2 scan", self.r2_run, 1),
                                   ("r2 without repository", self.norepo_run, 1),
                                   ("technical report", self.technical_run, 0),
-                                  ("executive summary", self.summary_run, 0)):
+                                  ("executive summary", self.summary_run, 0),
+                                  ("keyless credential scan", self.keyless_run, 1),
+                                  ("keyless credential gate", self.keyless_gate, 1),
+                                  ("keyed credential scan", self.keyed_run, 1),
+                                  ("keyed credential gate", self.keyed_gate, 0)):
             with self.subTest(name):
                 self.assertEqual(run.returncode, status, run.stderr)
 
@@ -312,34 +298,26 @@ class TriageGuideTests(unittest.TestCase):
         self.assertIn(demo, [f["fingerprint"] for f in self.r2["comparison"]["unverified"]])
 
     def test_keyless_credential_exception_never_applies(self):
-        with tempfile.TemporaryDirectory() as temp:
-            work = Path(temp)
-            keyless, path = scan_credential(work, "keyless")
-            self.assertEqual(keyless.returncode, 1, keyless.stderr)
-            self.assertIn("warning: Credential identity: 1 credential finding without an identity "
-                          "(CRAB_CREDENTIAL_KEY is not set)", keyless.stderr)
-            self.assertNotIn("placeholder-not-a-real-key", keyless.stderr + path.read_text(encoding="utf-8"))
-            report = load(path)
-            self.assertEqual(report["credential_identity"], {"key": "missing", "unidentified": 1})
-            self.assertEqual([(f["producer"], f["category"]) for f in report["findings"]], [("gitleaks", "secrets")])
-            fingerprint = accept_first_finding(path, work / "cred" / "keyless-exceptions.json")
-            gate = cli("gate", path, "--exceptions", work / "cred" / "keyless-exceptions.json")
-            self.assertEqual(gate.returncode, 1, gate.stderr)
-            policy = json.loads(gate.stdout)
-            self.assertEqual((policy["actionable"], policy["suppressed"]), (1, 0))
-            # The finding with that fingerprint is present, yet the exception is listed as stale.
-            self.assertEqual(policy["stale_exceptions"], [fingerprint])
+        self.assertIn("warning: Credential identity: 1 credential finding without an identity "
+                      "(CRAB_CREDENTIAL_KEY is not set)", self.keyless_run.stderr)
+        report_text = (self.work / "cred" / "keyless.json").read_text(encoding="utf-8")
+        self.assertNotIn("placeholder-not-a-real-key", self.keyless_run.stderr + report_text)
+        self.assertEqual(self.keyless["credential_identity"], {"key": "missing", "unidentified": 1})
+        self.assertEqual([(f["producer"], f["category"]) for f in self.keyless["findings"]],
+                         [("gitleaks", "secrets")])
+        policy = json.loads(self.keyless_gate.stdout)
+        self.assertEqual((policy["actionable"], policy["suppressed"]), (1, 0))
+        # The finding with that fingerprint is present, yet the exception is listed as stale.
+        self.assertEqual(policy["stale_exceptions"], [self.keyless_fingerprint])
+        self.assertEqual([f["fingerprint"] for f in self.keyless["findings"]], [self.keyless_fingerprint])
 
-            key = secrets.token_hex(32)
-            keyed, path = scan_credential(work, "keyed", key=key)
-            self.assertEqual(keyed.returncode, 1, keyed.stderr)
-            self.assertNotIn("credential_identity", load(path))
-            accept_first_finding(path, work / "cred" / "exceptions.json")
-            gate = cli("gate", path, "--exceptions", work / "cred" / "exceptions.json", key=key)
-            self.assertEqual(gate.returncode, 0, gate.stderr)
-            policy = json.loads(gate.stdout)
-            self.assertEqual((policy["passed"], policy["actionable"], policy["suppressed"]), (True, 0, 1))
-            self.assertEqual((policy["expired_exceptions"], policy["stale_exceptions"]), ([], []))
+    def test_keyed_credential_exception_applies(self):
+        self.assertNotIn("credential_identity", self.keyed)
+        self.assertEqual(self.keyed["findings"][0]["credential_identity"], "hmac-sha256-v1")
+        self.assertNotEqual(self.keyed["findings"][0]["fingerprint"], self.keyless_fingerprint)
+        policy = json.loads(self.keyed_gate.stdout)
+        self.assertEqual((policy["passed"], policy["actionable"], policy["suppressed"]), (True, 0, 1))
+        self.assertEqual((policy["expired_exceptions"], policy["stale_exceptions"]), ([], []))
 
     def test_comparison_separates_verified_fix_from_missing_coverage(self):
         comparison = self.r2["comparison"]
@@ -371,17 +349,28 @@ class TriageGuideTests(unittest.TestCase):
             self.assertNotIn(absent, summary)
         fingerprints = {f["fingerprint"][:12] for f in self.r1["findings"]}
         self.assertFalse([value for value in fingerprints if value in summary])
+        # Both templates recommend removing stale exceptions, including the entry whose finding is unverified.
+        # The guide warns against following this blindly; update it when the recommendation changes.
+        for markdown in (summary, self.r2_md):
+            self.assertIn("**Stale exceptions** (2): Remove stale exceptions. They match no current finding.",
+                          section(markdown, "Recommendations"))
 
     def test_technical_report_names_missing_comparable_coverage(self):
         self.assertIn("Coverage is complete.", section(self.r2_md, "Coverage"))
-        rows = {comparable(row) for row in table_rows(section(self.r2_md, "Comparison"))}
-        self.assertIn(("Medium", "Static analysis", "crab/CRAB-PY-001", "client.py:4"), rows)
-        self.assertIn(("High", "Dependencies", "trivy/CRAB-DEMO-001", "package-lock.json"), rows)
-        self.assertIn(("Medium", "Static analysis", "bandit/B323", "client.py:4"), rows)
+        rows = set(table_rows(section(self.r2_md, "Comparison")))
+        for severity, category, producer, rule, location in (
+                ("Medium", "Static analysis", "crab", "CRAB-PY-001", "client.py:4"),
+                ("High", "Dependencies", "trivy", "CRAB-DEMO-001", "package-lock.json"),
+                ("Medium", "Static analysis", "bandit", "B323", "client.py:4")):
+            with self.subTest(rule=rule):
+                self.assertIn((severity, category, f"{producer}/{rule}", location,
+                               self.fingerprint(producer, rule)[:12]), rows)
         html = (self.work / "technical.html").read_text(encoding="utf-8")
         # The HTML report lists the fixed findings and gives only a count of the unverified ones.
         self.assertIn('"rule":"crab/CRAB-PY-001"', html)
         self.assertIn('"unverified":2', html)
+        for unverified in ("trivy/CRAB-DEMO-001", "bandit/B323", "Missing comparable coverage"):
+            self.assertNotIn(unverified, html)
         self.assertIn("<title>CRAB security report: app</title>", html)
 
     @unittest.skipUnless(HAS_DOCX, "python-docx not installed")
@@ -408,7 +397,6 @@ class TriageGuideTests(unittest.TestCase):
         for absent in ("client.py", "package-lock.json", "Missing comparable coverage"):
             self.assertNotIn(absent, joined)
 
-    @unittest.skipUnless(GUIDE.exists(), "docs/guides/security-teams.md is not written yet")
     def test_guide_references_existing_examples(self):
         guide = GUIDE.read_text(encoding="utf-8")
         paths = set(re.findall(r"\$\{?REPO\}?/((?:examples|docs|tests)/[\w./-]*\w)", guide))
@@ -430,97 +418,75 @@ class TriageGuideTests(unittest.TestCase):
                 if anchor and path.suffix == ".md":
                     self.assertIn(anchor, github_anchors(path.read_text(encoding="utf-8")), link)
 
-    @unittest.skipUnless(GUIDE.exists(), "docs/guides/security-teams.md is not written yet")
     def test_guide_text_blocks_match_generated_output(self):
-        blocks = text_blocks(GUIDE.read_text(encoding="utf-8"), ("text", "json"))
-        self.assertTrue(blocks, "the guide has no ```text blocks")
-        outputs = [self.r1_md, self.r2_md, self.norepo_md, self.summary_md, self.remediation_run.stdout]
-        known_rows = {comparable(row) for output in outputs for row in table_rows(output)}
-        metrics = {row[0] for row in table_rows(section(self.summary_md, "Key metrics"))[1:]}
-        comparison_lines = {line for output in outputs for line in output.splitlines()
-                            if line.startswith("Base revision: ")}
-        with tempfile.TemporaryDirectory() as temp:
-            keyless, path = scan_credential(Path(temp), "keyless")
-            warnings = {line for line in keyless.stderr.splitlines() if ": warning: " in line}
-            keyless_report = load(path)
-            accept_first_finding(path, Path(temp) / "exceptions.json")
-            keyless_gate = cli("gate", path, "--exceptions", Path(temp) / "exceptions.json").stdout
-            key = secrets.token_hex(32)
-            _, path = scan_credential(Path(temp), "keyed", key=key)
-            keyed_report = load(path)
-            accept_first_finding(path, Path(temp) / "keyed-exceptions.json")
-            keyed_gate = cli("gate", path, "--exceptions", Path(temp) / "keyed-exceptions.json", key=key).stdout
-        gates = {"r1 gate": self.gate_run.stdout, "keyless credential gate": keyless_gate,
-                 "keyed credential gate": keyed_gate,
-                 "r1 policy": json.dumps(self.r1["policy"], indent=2),
-                 "r2 policy": json.dumps(self.r2["policy"], indent=2)}
-        gate_lines = {name: gate_scalars(text) for name, text in gates.items()}
-        documents = self.json_candidates(keyless_report, keyed_report,
-                                         [json.loads(text) for text in (self.gate_run.stdout, keyless_gate, keyed_gate)])
+        """Every ```text and ```json block of the guide, in order, equals what its commands print."""
+        blocks = [block_text(block.splitlines())
+                  for block in text_blocks(GUIDE.read_text(encoding="utf-8"), ("text", "json"))]
+        expected = [block_text(lines) for lines in self.expected_blocks()]
+        self.assertEqual(len(blocks), len(expected), "the guide's output blocks no longer follow its commands")
+        for index, (block, lines) in enumerate(zip(blocks, expected)):
+            with self.subTest(block=index, first_line=lines.split("\n", 1)[0]):
+                self.assertEqual(block, lines)
 
-        found = {"comparison": 0, "row": 0, "gate": 0, "r1 gate actionable": 0}
-        for block in blocks:
-            for line in block.splitlines():
-                stripped = line.strip()
-                if re.match(r"Base revision: \S+\. New: \d+\. Unchanged: \d+\. Fixed: \d+\. Unverified: \d+\.$",
-                            stripped):
-                    found["comparison"] += 1
-                    with self.subTest(comparison=stripped):
-                        self.assertIn(stripped, comparison_lines)
-                if re.match(r"crab-risk-scan \w+: warning: ", stripped):
-                    with self.subTest(warning=stripped):
-                        self.assertIn(stripped, warnings)
-                value = single_line_json(stripped)
-                if value is not None:
-                    if isinstance(value, dict) and "actionable" in value:
-                        found["gate"] += 1
-                    with self.subTest(json=stripped):
-                        self.assertTrue(any(projection_of(value, document) for document in documents),
-                                        "single-line JSON matches no projection of the generated reports or gates")
-            for row in table_rows(block):
-                cells = comparable(row)
-                severity_row = bool(cells) and (cells[0] in SEVERITIES
-                                                or (len(cells) > 1 and cells[0].isdigit() and cells[1] in SEVERITIES))
-                if severity_row or (cells and cells[0] in metrics):
-                    found["row"] += 1
-                    with self.subTest(row=row):
-                        self.assertTrue(cells in known_rows, "table row not in the generated report.md, "
-                                                             "summary.md or remediation output")
-            scalars = gate_scalars(block)
-            if '"actionable"' in block and scalars:
-                found["gate"] += 1
-                matches = [name for name, lines in gate_lines.items() if scalars <= lines]
-                with self.subTest(gate=sorted(scalars)):
-                    self.assertTrue(matches, f"policy block matches no generated gate output: "
-                                             f"{sorted(scalars - gate_lines['r1 gate'])}")
-                if ("actionable", "5") in scalars:
-                    found["r1 gate actionable"] += 1
-                    with self.subTest(gate="r1"):
-                        self.assertTrue("r1 gate" in matches, "a block with actionable 5 must match the r1 gate")
-        for kind, count in found.items():
-            with self.subTest(kind=kind):
-                self.assertGreater(count, 0, f"no {kind} line found in the guide's text blocks")
+    def expected_blocks(self):
+        """The output of the guide's commands, computed from this run as jq, awk, grep and head print it."""
+        r1, r2 = self.r1, self.r2
+        fields = ("producer", "rule", "kind", "severity", "original_severity", "confidence", "path", "line",
+                  "data_flow")
 
-    def json_candidates(self, keyless, keyed, gates):
-        """Documents a single-line JSON result in the guide (a jq projection) may be taken from."""
-        documents = [self.r1, {"files_scanned": self.r1["files_scanned"]}, keyless["credential_identity"],
-                     {"findings": len(self.r1["findings"]), "groups": len(self.r1["groups"]),
-                      "actionable": self.r1["policy"]["actionable"]},
-                     self.r1["policy"], self.r2["policy"], *gates, *self.r1["imports"]]
-        for finding in self.r1["findings"] + keyless["findings"] + keyed["findings"]:
-            flat = dict(finding)
-            if finding.get("package"):
-                flat["purl"] = finding["package"].get("purl")
-            if finding.get("epss"):
-                flat["epss"] = finding["epss"]["score"]
-            documents.append(flat)
-        for report in (self.r2, self.norepo):
+        def finding_line(finding):
+            value = {key: finding.get(key) for key in fields}
+            value.update(purl=(finding.get("package") or {}).get("purl"), fixed_version=finding.get("fixed_version"),
+                         kev=finding.get("kev"), epss=(finding.get("epss") or {}).get("score"))
+            return jq_c({key: item for key, item in value.items() if item is not None})
+
+        def comparison_line(report):
             comparison = report["comparison"]
-            documents.append({"new": comparison["new"], "unchanged": comparison["unchanged"],
-                              **{key: [f"{f['producer']}/{f['rule']}" for f in comparison[key]]
-                                 for key in ("fixed", "unverified")}})
-        documents.extend(group["observations"] for group in self.r1["groups"])
-        return documents
+            return jq_c({"new": comparison["new"], "unchanged": comparison["unchanged"],
+                         **{key: [f"{f['producer']}/{f['rule']}" for f in comparison[key]]
+                            for key in ("fixed", "unverified")}})
+
+        policy = r1["policy"]
+        demo = self.fingerprint("trivy", "CRAB-DEMO-001")
+        entry = next(e for e in load(EXAMPLES / "exceptions.json")["exceptions"] if e["fingerprint"] == demo)
+        keyless_gate = json.loads(self.keyless_gate.stdout)
+        keyed_finding = self.keyed["findings"][0]
+        return [
+            # 2. Scan the base revision
+            [exit_line(self.r1_run)],
+            # 3. Read three kinds of finding
+            [finding_line(finding) for finding in r1["findings"]],
+            # 4. Check what the scan covered
+            [jq_c({key: entry.get(key) for key in ("input", "producer", "origin", "status", "producer_version")})
+             for entry in r1["imports"]] + [jq_c({"files_scanned": r1["files_scanned"]})],
+            # 5. Prioritize
+            awk_slice(self.r1_md, "## Prioritized findings", "## Recommendations")
+            + [jq_c({key: policy[key] for key in ("actionable", "include_review", "violations")})],
+            [exit_line(self.remediation_run)]
+            + [line for line in self.remediation_md.splitlines()
+               if re.match(r"(## |### |- |Dependency paths)", line)],
+            # 6. Deduplicate without losing observations
+            [jq_c({"findings": len(r1["findings"]), "groups": len(r1["groups"]), "actionable": policy["actionable"]})]
+            + [jq_c(group["observations"]) for group in r1["groups"] if len(group["observations"]) > 1],
+            # 7. Review exceptions and their expiry: the quoted entry, then the gate
+            json.dumps(entry, indent=2).splitlines(),
+            self.gate_run.stdout.splitlines() + [exit_line(self.gate_run)],
+            # 8. Review credential exceptions
+            self.keyless_run.stderr.splitlines() + [exit_line(self.keyless_run), jq_c(self.keyless["credential_identity"]),
+                                                    jq_c({key: keyless_gate[key] for key in
+                                                          ("actionable", "suppressed", "stale_exceptions")}),
+                                                    exit_line(self.keyless_gate)],
+            [exit_line(self.keyed_run),
+             jq_c({"fingerprint": "<fingerprint>", "credential_identity": keyed_finding["credential_identity"]})]
+            + self.keyed_gate.stdout.splitlines() + [exit_line(self.keyed_gate)],
+            # 9. Apply the fix and compare scans
+            [exit_line(self.r2_run)] + awk_slice(self.r2_md, "## Comparison", "## Prioritized findings"),
+            awk_slice(self.r2_md, "## Expired and stale exceptions", "## Errors"),
+            [exit_line(self.norepo_run), comparison_line(r2), comparison_line(self.norepo)],
+            # 10. Export a technical report and a management summary
+            [exit_line(self.technical_run), exit_line(self.summary_run), self.summary_md.splitlines()[0]]
+            + awk_slice(self.summary_md, "## Key metrics", "## Top risks"),
+        ]
 
 if __name__ == "__main__":
     unittest.main()

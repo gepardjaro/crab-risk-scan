@@ -151,7 +151,7 @@ For dependency work, render the worklist, which groups advisories by package and
 ```bash
 crab-risk-scan remediation "$WORK/r1/report.json" --format markdown --output "$WORK/r1-remediation.md"
 echo "exit $?"
-grep -E '^(## |### |- )' "$WORK/r1-remediation.md"
+grep -E '^(## |### |- |Dependency paths)' "$WORK/r1-remediation.md"
 ```
 
 ```text
@@ -159,14 +159,18 @@ exit 0
 - Policy violation: severity (6)
 - Policy violation: kev (1)
 ## package-lock.json: crab-demo-leaf 1.0.0 (npm)
+Dependency paths: not supplied.
 ### Manual review: no single recorded version
 - No fixed version recorded.
 ## package-lock.json: crab-demo-root 2.0.0 (npm)
+Dependency paths: not supplied.
 ### Manual review: 2.0.1
 - Trivy may have recorded only the first of several release lines.
 ```
 
-Exit 0 means the export succeeded, not that the policy passed. Neither advisory becomes an automatic upgrade: one has no fix, and Trivy's single fixed version cannot establish the release line ([worklist results](../reporting.md#dependency-remediation-worklist)). Remediation deadlines and SLA tracking ([#41](https://github.com/jarhu/crab-risk-scan/issues/41)) are not available at the verified revision.
+Exit 0 means the export succeeded, not that the policy passed. Neither advisory becomes an automatic upgrade: one has no fix, and Trivy's single fixed version cannot establish the release line ([worklist results](../reporting.md#dependency-remediation-worklist)). The worklist sorts packages by manifest and package, not by KEV or severity, so take the order of work from the prioritized table above.
+
+`Dependency paths: not supplied.` means the command received no inventory for that manifest. Add `--inventory package-lock.json BOM.json` with a CycloneDX inventory of that manifest and revision, and the worklist lists how the installed package is reached. CRAB cannot check that the BOM belongs to the manifest, and a path never verifies that a parent upgrade fixes the advisory ([dependency remediation worklist](../reporting.md#dependency-remediation-worklist)). Remediation deadlines and SLA tracking ([#41](https://github.com/jarhu/crab-risk-scan/issues/41)) are not available at the verified revision.
 
 ### 6. Deduplicate without losing observations
 
@@ -185,8 +189,8 @@ The multi-member group holds `crab/CRAB-PY-001` and `bandit/B323`: two producers
 | Unit | What it is | Where |
 |---|---|---|
 | Observation | One producer's finding with one fingerprint. Gates, exceptions, comparisons and per-finding exports count observations. | `findings[]` |
-| Correlation group | Observations of one issue: equivalent rules on the same file and complete byte extent, or the same package, version and scope with equal advisory IDs or aliases. The group carries the highest member severity. | `groups[]` |
-| Remediation action | One package change per manifest, with the advisories it addresses and the observations behind them | `crab-risk-scan remediation` |
+| Correlation group | Observations of one issue: the TLS pair `crab/CRAB-PY-001` and `bandit/B323` on the same byte extent (the only source pair CRAB correlates), or the same package URL and version in the same manifest or image with equal advisory IDs or aliases. The group carries the highest member severity. | `groups[]` |
+| Remediation action | One package in one manifest, with one or more proposed changes, the advisories each addresses and the observations behind them | `crab-risk-scan remediation` |
 
 ### 7. Review exceptions and their expiry
 
@@ -263,7 +267,7 @@ exit 1
 
 ### 8. Review credential exceptions
 
-Credential findings (all `secrets` findings and Bandit B105, B106 and B107) accept exceptions only when the scan had the project's `CRAB_CREDENTIAL_KEY` and could read the flagged lines ([credential identity](../integrations.md#credential-identity)). Use a directory that holds only a placeholder credential, so the gate depends on that finding alone. First without a key:
+Credential findings (all `secrets` findings and Bandit B105, B106 and B107) accept exceptions only when the scan had a credential key (`CRAB_CREDENTIAL_KEY`) and could read the flagged lines ([credential identity](../integrations.md#credential-identity)). Use a directory that holds only a placeholder credential, so the gate depends on that finding alone. First without a key:
 
 ```bash
 mkdir -p "$WORK/cred/app"
@@ -327,7 +331,7 @@ exit 0
 
 `<fingerprint>` differs on every run, because the keyed fingerprint is an HMAC over the flagged line with the generated key. The scan still exits 1 because it ran without the exception; the gate with the exception passes. A keyed fingerprint changes with the key, so:
 
-- Keep one key per project in a secret store and give it to every scanner of that project, including CI runners and server workers ([CI usage](../ci.md#usage), [workers](../server.md#workers)). Never commit it or reuse a published one.
+- Use one key for every scanner of a project and keep it in a secret store ([CI usage](../ci.md#usage)). Never commit it or reuse a published one. On the self-hosted server, all workers of a deployment share one key and apply it to every project they serve, so every CI runner that uploads to any project on that server needs that key too. Separate keys per project need separate server deployments ([workers](../server.md#workers)).
 - After a key is lost or rotated, review the credential exceptions again and take a new baseline. A comparison between scans with different keys can list a credential that is still present as fixed ([#195](https://github.com/jarhu/crab-risk-scan/issues/195)).
 - A placeholder or test value needs the same review as a real credential: a pattern match does not validate a credential, and an exception does not rotate one.
 
@@ -377,14 +381,15 @@ Three findings are absent from r2, but only one is a verified fix. CRAB's built-
 | A missing finding stays unverified when | In this example |
 |---|---|
 | Its producer was a saved-report import | `bandit/B323`, `trivy/CRAB-DEMO-001` |
-| An engine run is not `complete` on both sides, its version or rule pack differs, or the head covers fewer targets | Not shown |
-| The head report has errors from that producer, or an error without a producer or path | Not shown |
+| An engine run is not `complete` on both sides, its version or rule pack differs, the head covers fewer targets, or the producer has more than one import on either side. `trivy-image` results compare only through the image comparison. | Not shown |
+| The head report has errors from that producer, or an error without a producer or path. An error with a path but no producer blocks the built-in checks. | Not shown |
 | The scan has no repository URL, or the repository URL or target directory name differs from the base | The counterexample below |
 | A built-in parser family was skipped or only partly evaluated, the CRAB version differs, or a policy disabled the rule | Not shown |
 | It is a credential finding without a credential identity | Step 8 |
-| It is a license, container image or rendered Compose finding without comparable evidence for that scope | Not shown |
+| It is a license policy finding, a Docker Bench result or an image-reference finding (`CRAB-IMGREF-*`): these are never verified | Not shown |
+| It is a container image or rendered Compose finding without comparable image or Compose evidence | Not shown |
 
-Real engine runs with `complete` status, the same version and rule pack, and no errors can produce `fixed` for their findings. The other way round, a `fixed` entry for a credential is only as good as the key: a changed or missing key can produce a false fix ([#195](https://github.com/jarhu/crab-risk-scan/issues/195)).
+Real engine runs with `complete` status, one import per producer on each side, the same version and rule pack, and no errors can produce `fixed` for their findings. The other way round, a `fixed` entry for a credential is only as good as the key: a changed or missing key can produce a false fix ([#195](https://github.com/jarhu/crab-risk-scan/issues/195)).
 
 The reviewed exceptions now read differently:
 
@@ -407,15 +412,17 @@ Stale exceptions match no finding in this report:
 - fcbcef47297348e289eebd023a0299f0b43e5b9115d4ec302228086f0fa5ba00
 ```
 
-The `not_affected` entry for `CRAB-DEMO-001` is now stale because the head Trivy report no longer lists the advisory. Keep it until a comparable scan verifies the change; the comparison above says the absence is unverified.
+The `not_affected` entry for `CRAB-DEMO-001` is now stale because the head Trivy report no longer lists the advisory. Keep it until a comparable scan verifies the change; the comparison above says the absence is unverified. The Recommendations of the Markdown, HTML and DOCX reports nevertheless say "Remove stale exceptions. They match no current finding." Check the comparison first, and keep an entry whose finding is listed as unverified.
 
-The repository URL matters. Scan the same tree without `--repository` and compare both results:
+The repository URL matters. Repeat the scan with the same inputs but without `--repository`, and compare both results:
 
 ```bash
 crab-risk-scan scan "$WORK/app" --engines none --revision r2 --branch main \
   --bandit "$REPO/examples/triage/bandit-head.json" \
   --opengrep "$REPO/examples/triage/opengrep.json" \
   --trivy "$REPO/examples/triage/trivy-head.json" \
+  --kev "$REPO/examples/triage/kev.json" --epss "$REPO/examples/triage/epss.csv" \
+  --exceptions "$REPO/examples/triage/exceptions.json" \
   --new-since "$WORK/r1/report.json" --output "$WORK/r2-norepo.json"
 echo "exit $?"
 for r in "$WORK/r2/report.json" "$WORK/r2-norepo.json"; do
@@ -479,9 +486,9 @@ Give engineers the Markdown or DOCX technical report, or the JSON, when they nee
 
 | Output | The reader can conclude | The reader cannot conclude |
 |---|---|---|
-| Management summary (executive Markdown, HTML or DOCX) | Posture, open counts by severity, KEV and malicious counts, the stored policy result, how many findings are new since the base, the top risks by area and counts of expired and stale exceptions | Which findings were fixed or remain unverified, where any finding is, which exception applies, or whether coverage was real: `3 of 3 inputs complete` counts parsed saved reports. With incomplete coverage the posture is a lower bound. |
+| Management summary (executive Markdown, HTML or DOCX) | Posture, the open total and the critical-and-high count, KEV and malicious counts, the stored policy result, how many findings are new since the base, the top risks by area and counts of expired and stale exceptions | Counts for each severity (in the technical report), which findings were fixed or remain unverified, where any finding is, which exception applies, or whether coverage was real: `3 of 3 inputs complete` counts parsed saved reports. With incomplete coverage the posture is a lower bound. Its "Remove stale exceptions" recommendation does not mean the findings were fixed ([step 9](#9-apply-the-fix-and-compare-scans)). |
 | Technical report (Markdown, DOCX, HTML) | Each open finding with location, rule, kind and fingerprint, the comparison, coverage per input, applied, expired and stale exceptions, and errors | Confidence (JSON and WebUI only), data-flow steps (JSON and SARIF only), and in HTML which absences are unverified |
-| JSON report, WebUI, SARIF and VEX | The JSON report has every field, including `confidence`, `data_flow`, `inputs`, groups and the full policy result. The WebUI finding drawer shows confidence and history but not the data flow; SARIF carries the data flow as `codeFlows`, and VEX the exception decisions for dependency findings. | Reachability ([#43](https://github.com/jarhu/crab-risk-scan/issues/43)), manifest paths ([#42](https://github.com/jarhu/crab-risk-scan/issues/42)) and remediation deadlines ([#41](https://github.com/jarhu/crab-risk-scan/issues/41)), which are not available at the verified revision |
+| JSON report, WebUI, SARIF and VEX | The JSON report has every field, including `confidence`, `data_flow`, `inputs`, groups and the full policy result. The WebUI finding drawer shows confidence and history but not the data flow; SARIF carries the data flow as `codeFlows`, and VEX the exception decisions for dependency findings. | Reachability of Python advisories ([#43](https://github.com/jarhu/crab-risk-scan/issues/43)), manifest-to-package paths derived automatically ([#42](https://github.com/jarhu/crab-risk-scan/issues/42)) and remediation deadlines ([#41](https://github.com/jarhu/crab-risk-scan/issues/41)), which are not available at the verified revision |
 
 No output on its own establishes that an absent finding was fixed. Only a `fixed` entry from a comparison against a trusted base, with comparable coverage, does.
 
@@ -494,7 +501,7 @@ The server keeps each project's scans, findings, exceptions and history. Maintai
 - A maintainer records an exception in the WebUI finding drawer or with `PUT /projects/{key}/exceptions/{fingerprint}`, which needs a signed-in session, not an API token. The server sets `reviewer` to the signed-in user ([exceptions](../api.md#exceptions)).
 - Give a justification only with `not_affected`. At the verified revision the API also accepts one for `accepted` and `false_positive`, but the exported file then makes `crab-risk-scan gate` exit 2 with `invalid_exceptions`.
 - The API accepts an exception for a credential finding without a credential identity, but it never applies. Check `exception_eligible` on the finding item ([scans](../api.md#scans)); the WebUI shows "Exceptions do not apply" instead of the triage form ([finding history](../webui.md#finding-history)). The scan summary can still count such a finding as suppressed ([#104](https://github.com/jarhu/crab-risk-scan/issues/104)).
-- Workers need the project's `CRAB_CREDENTIAL_KEY`, the same key as CI ([workers](../server.md#workers)).
+- All workers of a deployment share one `CRAB_CREDENTIAL_KEY` for every project, and CI runners that upload to the server need the same key ([workers](../server.md#workers), [step 8](#8-review-credential-exceptions)).
 - `GET /projects/{key}/exceptions/export` downloads an exceptions v2 file for CI, as in step 7.
 
 ### Compare scans and read history
@@ -505,7 +512,7 @@ The server keeps each project's scans, findings, exceptions and history. Maintai
 
 ### Scan-time gate and current triage
 
-A scan's stored `policy` and status record the gate at scan time, and the server never re-gates them. Summary counts, findings, dashboards and report downloads (`GET /scans/{id}/report?format=docx&template=executive`, or the WebUI "DOCX technical" and "DOCX executive" buttons) use the current exceptions. To act on the current decisions in a pipeline, export the exceptions and run `crab-risk-scan gate` on the report ([triage and reports](../server.md#triage-and-reports)).
+A scan's stored `policy` and status record the gate at scan time, and the server never re-gates them. Summary counts, findings, dashboards and report downloads (`GET /scans/{id}/report?format=docx&template=executive`, or the WebUI "DOCX technical" and "DOCX executive" buttons) use the current exceptions. To act on the current decisions in a pipeline, export the exceptions and run `crab-risk-scan gate` on the report ([triage and reports](../server.md#triage-and-reports)). The export holds only the exceptions recorded on the server, and `gate --exceptions` ignores those embedded in the report, so record any decision embedded in an uploaded report on the server too before you rely on the export. A scan run by a server worker never receives the project's exceptions or a policy file, so its stored `policy` ignores even the exceptions that existed at scan time.
 
 ## Qualify an exact build
 
@@ -518,15 +525,15 @@ To decide whether an exact CRAB build is fit to run, read the release evidence f
 | Every base finding is `unverified` and every finding `new` | The scan has no repository URL, or the URL or target directory name differs from the base. Rescan with the same `--repository` and directory name. |
 | A finding disappeared but is `unverified` | Its producer lacks comparable coverage: a saved report, an incomplete engine run, a version change or errors. See [step 9](#9-apply-the-fix-and-compare-scans). |
 | An exception does not suppress | It expired, the flagged lines or path changed the fingerprint, or it targets a credential finding scanned without the key or with another key |
-| A stale exception after a fix | Not proof of the fix. Confirm with a comparison before you delete it. |
+| A stale exception after a fix, or a report recommends "Remove stale exceptions" | Not proof of the fix. Check the comparison against a trusted base: delete the entry when its finding is `fixed`, keep it while the finding is `unverified`, and review a finding that reappears with a new fingerprint again. |
 | The server counts a finding as suppressed, but it is open | A credential finding without an identity ([#104](https://github.com/jarhu/crab-risk-scan/issues/104)). Check `exception_eligible`. |
 | The base report came from the branch under review | Do not use it: the code under review can hide its own findings. Take the base from a protected source ([trusted baselines](../ci.md#trusted-baselines)). |
 | The technical and management reports look the same | One call with `--template executive` applied it to every Markdown, HTML and DOCX output. Use separate calls. |
 | A report says coverage is complete although only saved reports were imported | Both summaries count `imported` as complete. Read the Origin column. |
-| `gate` on a server export exits 2 with `invalid_exceptions` | An exported `accepted` or `false_positive` exception carries a justification. Remove it on the server and export again. |
+| `gate` on a server export exits 2 with `invalid_exceptions` | An exported `accepted` or `false_positive` exception carries a justification. Save the exception again on the server without a justification, or change its status to `not_affected`, then export again. |
 | Remediation deadlines and SLA | Not available at the verified revision ([#41](https://github.com/jarhu/crab-risk-scan/issues/41)) |
-| Reachability of a vulnerable dependency | Not available at the verified revision ([#43](https://github.com/jarhu/crab-risk-scan/issues/43)) |
-| Dependency paths from each manifest | Not available at the verified revision ([#42](https://github.com/jarhu/crab-risk-scan/issues/42)) |
+| Reachability of a vulnerable dependency | Not available at the verified revision. [#43](https://github.com/jarhu/crab-risk-scan/issues/43) tracks Python advisories only; no open issue covers other ecosystems. |
+| Dependency paths from each manifest | `crab-risk-scan remediation --inventory MANIFEST BOM.json` lists installed paths from a CycloneDX inventory you supply ([step 5](#5-prioritize)). Automatic paths in the JSON report and the finding detail are not available at the verified revision ([#42](https://github.com/jarhu/crab-risk-scan/issues/42)). |
 | Report Analysis of existing findings | Not available at the verified revision ([#60](https://github.com/jarhu/crab-risk-scan/issues/60)) |
 
 [Reporting](../reporting.md) · [Integrations and policy](../integrations.md) · [Detection rules](../detection-rules.md) · [Coverage](../coverage.md) · [CI runner](../ci.md) · [Server reference](../server.md) · [API reference](../api.md) · [WebUI](../webui.md) · [Roadmap and migrations](../roadmap.md)
