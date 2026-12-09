@@ -228,13 +228,13 @@ crab_api alice "$API/jobs/$JOB" | jq '{status, attempts, worker, scan_id, error}
 {
   "status": "succeeded",
   "attempts": 1,
-  "worker": "07167ec5aa94",
+  "worker": "21f6a3f15996",
   "scan_id": 1,
   "error": null
 }
 ```
 
-The loop waits at most ten minutes and also ends on `failed` or `cancelled`, with the reason in `error`. The verified job took about 30 seconds. Without `options.engines`, the worker runs every installed engine that applies (`auto`). A path outside the project's scan path is refused before any job exists:
+The loop waits at most ten minutes and also ends on `failed` or `cancelled`, with the reason in `error`. The verified job took about 35 seconds. Without `options.engines`, the worker runs every installed engine that applies (`auto`). A path outside the project's scan path is refused before any job exists:
 
 ```bash
 crab_api alice --data '{"source": {"type": "path", "path": "/scan"}}' "$API/projects/demo/jobs"
@@ -256,9 +256,9 @@ docker compose logs --no-log-prefix worker
 
 ```text
 {
-  "name": "07167ec5aa94",
+  "name": "21f6a3f15996",
   "active": true,
-  "last_seen_at": "2026-12-09T15:17:28Z",
+  "last_seen_at": "2026-12-09T15:48:18Z",
   "current_job": null,
   "capabilities": {
     "git": false
@@ -266,11 +266,11 @@ docker compose logs --no-log-prefix worker
 }
 SERVICE   STATUS
 api       Up About a minute (healthy)
-worker    Up 34 seconds
+worker    Up 38 seconds
 worker: warning: --allow-insecure-server is set; the worker token travels unencrypted over plain http
-worker 07167ec5aa94: polling http://api:8080 (git disabled)
-worker 07167ec5aa94: claimed job 1 for project demo
-worker 07167ec5aa94: job 1 completed as scan 1
+worker 21f6a3f15996: polling http://api:8080 (git disabled)
+worker 21f6a3f15996: claimed job 1 for project demo
+worker 21f6a3f15996: job 1 completed as scan 1
 ```
 
 The warning is expected: the token crosses only the internal `workers` network. A worker asks for work every 10 seconds, and `active` means that it did so within the last `CRAB_LEASE_SECONDS` (300 by default, at least 60). The name is the container's host name, so a recreated worker appears under a new name, and the old one stays listed as active until that time has passed. The `api` service has a Docker health check; the worker has none, so use this list and its log. Neither shows that the engines and databases work: the scan's coverage does.
@@ -376,7 +376,7 @@ The server speaks plain HTTP. Terminate TLS in a reverse proxy, forward to `127.
 docker network inspect crab_frontend --format '{{(index .IPAM.Config 0).Gateway}}'
 ```
 
-In the verified run this printed `172.19.0.1`; on another runner it was `172.18.0.1`, because Docker picks a free subnet when it creates the network. Trust that address for `X-Forwarded-For`: add `FORWARDED_ALLOW_IPS=ADDRESS` to `.env`, and create `compose.override.yaml` with this service:
+In the verified run this printed `172.20.0.1`, and in earlier runs `172.18.0.1` and `172.19.0.1`: Docker picks a free subnet when it creates the network. Trust that address for `X-Forwarded-For`: add `FORWARDED_ALLOW_IPS=ADDRESS` to `.env`, and create `compose.override.yaml` with this service:
 
 ```yaml
 services:
@@ -417,14 +417,19 @@ unset PGPW
 
 Database backups contain password hashes, token digests, every stored report and SBOM, and the source paths and messages of every finding. Encrypt them and keep copies away from the Docker host. `.env`, `compose.override.yaml`, the credential key and the checked-out revision belong in your configuration and secret stores. The vulnerability cache needs no backup.
 
-### SQLite
-
-Back up while the server runs. The command copies a consistent snapshot through SQLite's backup interface inside the `api` container and streams it to the host, so no copy stays in the data volume:
+Both procedures write to a private directory on the host and name each backup by its time in UTC. Set the variables in every new shell before you back up; to restore an older backup, set `STAMP` to its time instead:
 
 ```bash
 BACKUP_DIR=$HOME/crab-backups
 umask 077; mkdir -p "$BACKUP_DIR"
 STAMP=$(date -u +%Y%m%dT%H%M%SZ)
+```
+
+### SQLite
+
+Back up while the server runs. The command copies a consistent snapshot through SQLite's backup interface inside the `api` container and streams it to the host, so no copy stays in the data volume:
+
+```bash
 docker compose exec -T api python -c '
 import shutil, sqlite3, sys, tempfile
 with tempfile.NamedTemporaryFile(dir="/var/lib/crab", suffix=".backup") as copy:
@@ -503,7 +508,7 @@ The one-off container runs as the `crab` user, so the database keeps its owner. 
 
 ### PostgreSQL
 
-With the PostgreSQL profile, `pg_dump` writes a compressed archive of the whole database while the server runs:
+With the PostgreSQL profile, `pg_dump` writes a compressed archive of the whole database to `BACKUP_DIR` while the server runs:
 
 ```bash
 docker compose exec -T db pg_dump -U crab -d crab -Fc < /dev/null > "$BACKUP_DIR/crab-$STAMP.dump"
@@ -535,7 +540,7 @@ git fetch --tags origin
 git diff --stat "$(git rev-parse HEAD)" NEW_REVISION -- compose.yaml deployments crab_risk_scan/engines.lock.json
 ```
 
-Replace `NEW_REVISION` with the tag or commit you reviewed. Then:
+Replace `NEW_REVISION` with the tag or commit you reviewed. The next commands need `BACKUP_DIR` from [back up and restore](#back-up-and-restore), and the helper functions from [step 8](#8-provision-project-access) with an administrator session:
 
 ```bash
 git rev-parse HEAD > "$BACKUP_DIR/previous-revision"
