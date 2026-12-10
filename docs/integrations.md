@@ -156,7 +156,7 @@ Incomplete entries add their reason to `container_coverage.image-config` and a `
 
 The CI summary adds `Image platforms: N scanned, M skipped, K incomplete` and one line per entry: `Image platform PLATFORM (input N): scanned DIGEST of index DIGEST; findings X` or `Image platform PLATFORM (input N): STATUS (REASON)`, where X counts the unsuppressed findings of that child. The technical Markdown report adds an Image platforms table after Coverage. HTML, DOCX, SARIF and CSV do not list platforms; join a finding's `image_digest` to `image_archives[].platform`. Index annotations, `os.version` and `os.features` are never copied into a report.
 
-With one archive and at most one platform, `--image-sbom` scopes Syft and package links to that image, and `--output-dir` writes `sbom.cdx.json`. Image configuration labels, which Syft copies into CycloneDX metadata as `syft:image:labels:*` properties, are removed like tags. Ordinary `--sbom` still inventories the checkout. Image secret scanning is tracked in [#76](https://github.com/jarhu/crab-risk-scan/issues/76) and appears as `unsupported`. Repository Gitleaks findings provide no evidence about image layers.
+With one archive and at most one platform, `--image-sbom` scopes Syft and package links to that image, and `--output-dir` writes `sbom.cdx.json`. Image configuration labels, which Syft copies into CycloneDX metadata as `syft:image:labels:*` properties, are removed like tags. Ordinary `--sbom` still inventories the checkout. Image secret coverage appears as `unsupported` unless `--image-secrets` is passed; see [offline image secret review](#offline-image-secret-review-76). Repository Gitleaks findings provide no evidence about image layers.
 
 ### Per-image SBOM inventories (#87)
 

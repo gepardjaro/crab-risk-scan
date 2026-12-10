@@ -158,13 +158,19 @@ def relink(inventory, findings):
         component["observations"] = sorted(set(component["observations"]))
 
 
+def _parsed(purl, version):
+    """The package identity of a PURL. The join already matched on purl_key, which prefers the PURL's own
+    version, so a recorded version that spells it differently (a Debian epoch) does not hide the qualifiers."""
+    return purl_identity(purl, version) or purl_identity(purl, None)
+
+
 def _identity(purl, version):
-    return purl_identity(purl, version) or ("raw", purl)
+    return _parsed(purl, version) or ("raw", purl)
 
 
 def _tiebreak(identities, finding):
     """The candidate identities whose allowlisted qualifiers agree with the finding's on every name both carry."""
-    parsed = purl_identity(finding.get("purl"), finding.get("version"))
+    parsed = _parsed(finding.get("purl"), finding.get("version"))
     if parsed is None:
         return identities
     wanted = {name: value for name, value in parsed[1] if name in TIEBREAK_QUALIFIERS}
@@ -258,7 +264,8 @@ def validate_image_inventories(report):
         if not isinstance(components, list):
             raise ValueError("invalid image inventory")
         for component in components:
-            if (not isinstance(component, dict) or not isinstance(component.get("name"), str)
+            if (not isinstance(component, dict) or "version" not in component or "purl" not in component
+                    or not isinstance(component.get("name"), str)
                     or not _text_or_none(component.get("version")) or not _text_or_none(component.get("purl"))
                     or not isinstance(component.get("licenses"), list)
                     or not all(isinstance(value, str) for value in component["licenses"])
