@@ -92,6 +92,25 @@ def unicode_text(value):
     return True
 
 
+def unicode_data(value):
+    """True when every string and object key in the decoded JSON `value` passes `unicode_text`, so a
+    \\ud800 escape anywhere in a request body is caught. Iterative, so deep nesting cannot overflow."""
+    stack = [value]
+    while stack:
+        item = stack.pop()
+        if isinstance(item, str):
+            if not unicode_text(item):
+                return False
+        elif isinstance(item, dict):
+            for key, child in item.items():
+                if isinstance(key, str) and not unicode_text(key):
+                    return False
+                stack.append(child)
+        elif isinstance(item, list):
+            stack.extend(item)
+    return True
+
+
 def check_document_size(name, document, limit):
     """Reject documents over `limit` bytes or holding lone surrogates. `name` is a server literal, so the
     message never echoes input; the document is encoded once for both checks."""
@@ -141,7 +160,7 @@ def validate_ci(ci):
 
 
 def http_url(value, schemes=("http", "https")):
-    if not isinstance(value, str) or len(value) > 2048:
+    if not isinstance(value, str) or len(value) > 2048 or not unicode_text(value):
         return False
     try:
         parts = urlsplit(value)
@@ -528,6 +547,8 @@ def export_exceptions(rows):
 def checked_path(path, label):
     if not isinstance(path, str) or not path or len(path) > 4096 or "\x00" in path:
         raise ApiError(422, f"{label} must be a non-empty string")
+    if not unicode_text(path):
+        raise ApiError(422, f"{label} must be valid Unicode")
     if unc_or_device(path):
         raise ApiError(422, f"{label} must not be a UNC or device path")
     if not os.path.isabs(path):
@@ -610,6 +631,8 @@ def validate_source(source, settings, *, scan_path=None, confined=False):
         if set(source) - {"type", "url", "ref"}:
             raise ApiError(422, "git sources accept only type, url and ref")
         url = source.get("url")
+        if isinstance(url, str) and not unicode_text(url):
+            raise ApiError(422, "source.url must be valid Unicode")
         if not http_url(url):
             raise ApiError(422, "source.url must be an http or https URL")
         parts = urlsplit(url)

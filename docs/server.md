@@ -77,7 +77,7 @@ For PostgreSQL, set `POSTGRES_PASSWORD` and `CRAB_DATABASE_URL=postgresql+psycop
 | OpenAPI document and Swagger UI | | `CRAB_API_DOCS=1` | disabled |
 | Credential identity key | | `CRAB_CREDENTIAL_KEY` (64 hex characters), in the worker and scan environment only. The API server never reads it. See [Workers](#workers). | unset: credential findings cannot be excepted or matched across scans |
 
-Uploads accept up to 32 MiB per report and per SBOM. Larger documents receive 413; documents containing a lone surrogate escape receive 422.
+Uploads accept up to 32 MiB per report and per SBOM. Larger documents receive 413. Uploaded documents and any other JSON request body containing a lone surrogate escape receive 422.
 
 `CRAB_GIT_HOSTS` entries match the URL host exactly and case-insensitively. An entry without a port matches only the scheme's default port (443 or 80). Literal loopback, link-local, unspecified, multicast and reserved addresses are rejected even when listed. Existing schedules are checked again at every run.
 

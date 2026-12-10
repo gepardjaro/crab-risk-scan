@@ -3,21 +3,17 @@ from datetime import timedelta
 
 from fastapi import APIRouter, Depends, Query, Request, Response
 from fastapi.concurrency import run_in_threadpool
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import Field
 from sqlalchemy import select
 
 from . import posture, service
-from .api_projects import body_limit, read_json
+from .api_projects import Body, body_limit, read_json
 from .auth import Paging, Principal, get_db, get_principal, load_project, require_admin, require_worker, visible_projects
 from .db import Job, Project, Scan, Worker, utcnow
 from .service import ApiError, iso
 
 router = APIRouter()
 JOB_STATUSES = ("queued", "running", "succeeded", "failed", "cancelled")
-
-
-class Body(BaseModel):
-    model_config = ConfigDict(extra="forbid")
 
 
 class ClaimBody(Body):

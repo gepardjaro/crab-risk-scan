@@ -6,7 +6,7 @@ from datetime import timezone
 from fastapi import APIRouter, Depends, Query, Request, Response
 from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 from sqlalchemy import delete, select
 
 from . import history, posture, service, remediation_deadlines
@@ -19,10 +19,19 @@ from .service import ApiError, iso
 router = APIRouter()
 PROJECT_KEY = re.compile(r"[a-z0-9][a-z0-9._-]{0,63}")
 MIB = 1024 * 1024
+BODY_UNICODE = "request body contains a lone surrogate escape, which is not valid Unicode"
 
 
 class Body(BaseModel):
     model_config = ConfigDict(extra="forbid")
+
+    @model_validator(mode="before")
+    @classmethod
+    def unicode_only(cls, data):
+        """Refuse lone surrogates in any value or key before field validation; the message quotes nothing."""
+        if not service.unicode_data(data):
+            raise ApiError(422, BODY_UNICODE)
+        return data
 
 
 class ProjectCreate(Body):

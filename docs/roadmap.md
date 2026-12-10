@@ -95,6 +95,8 @@ uses a filesystem alias so workers can compare it to the resolved scan directory
 
 Job and schedule `options.engines` are checked against the engine registry (#160): unknown names, keywords mixed with names and `trivy-image` now answer 422 instead of creating a job that always failed, and the returned value is normalized (`osv` becomes `osv-scanner`).
 
+Request bodies with lone surrogate escapes such as `\ud800`, in a value or a field name, now answer 422 `request body contains a lone surrogate escape, which is not valid Unicode` (#224). Previously they answered 500, or stored a job or schedule whose source could not be rendered, which broke job lists and git-capable worker claims. FastAPI's 422 lists no longer carry `input` or `ctx`; clients should read `loc` and `msg`. There is no schema or CLI change. Jobs and schedules stored before the upgrade with such a source are not repaired: cancel the job, and delete or fix the schedule.
+
 ### Upgrading to posture scans
 
 The server database moves to schema 4 on first start, which adds the nullable `scans.posture` column and the `ix_scans_project_posture` index. Stop every older API instance before starting this release: a release with schema 3 refuses to start on a schema-4 database. Existing scans are decided from the coverage stored with them, oldest first, by the schedule loop and by the next upload of the project; with `--no-scheduler`, scans stored before schema 3 also wait for history processing, which history requests trigger. Until a project's scans are decided its dashboard shows its newest scan, as before.
