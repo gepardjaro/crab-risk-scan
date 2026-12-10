@@ -10,7 +10,7 @@ try:
     from crab_risk_scan.server import history, posture
     from crab_risk_scan.server.db import (Finding, FindingHistory, HistoryStream, Job, Scan, initialize,
                                           schema_version, utcnow)
-    from test_server import ServerCase, fixture
+    from test_server import BUILD_FINGERPRINT, ServerCase, fixture, with_dockerfile_build
 except ImportError as exc:  # the server extra is optional
     raise unittest.SkipTest(f"server extra not installed: {exc.name}")
 
@@ -130,6 +130,14 @@ class LifecycleTests(HistoryCase):
         entry = self.entry(SECRET)
         self.assertEqual((entry["identity"], entry["status"]), ("tracking", "unverified"))
         self.assertEqual([e["event"] for e in entry["events"]], ["detected", "missing"])
+
+    def test_opt_in_dockerfile_build_finding_needs_the_check_in_the_head(self):
+        self.send(with_dockerfile_build(report("r1"), finding=True, ran=True), at=moment(1))
+        self.send(with_dockerfile_build(report("r2"), finding=False, ran=False), at=moment(2))
+        self.assertEqual(self.entry(BUILD_FINGERPRINT)["status"], "unverified")
+        resolved = self.send(with_dockerfile_build(report("r3"), finding=False, ran=True), at=moment(3))["id"]
+        entry = self.entry(BUILD_FINGERPRINT)
+        self.assertEqual((entry["status"], entry["resolved"]["scan_id"]), ("resolved", resolved))
 
     def test_stable_credential_resolves(self):
         self.send(report("r1"), at=moment(1))

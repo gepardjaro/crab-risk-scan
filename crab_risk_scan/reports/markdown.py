@@ -286,6 +286,13 @@ def posture_lines(model):
     return [f"**Posture: {posture['label']}.** {posture['description']}", ""]
 
 
+def platform_lines(model):
+    rows = [[esc(row["input"]), esc(row["platform"]), esc(row["status"]), esc(row["reason"]),
+             esc(row["image_digest"]), esc(row["index_digest"]),
+             "" if row["findings"] is None else str(row["findings"])] for row in model["platforms"]]
+    return table(["Input", "Platform", "Status", "Reason", "Image digest", "Index digest", "Findings"], rows)
+
+
 def technical(report, generated_at=None):
     model = summary.build(report, generated_at)
     lines = [f"# CRAB security report: {esc(report['target'])}", ""]
@@ -293,6 +300,8 @@ def technical(report, generated_at=None):
     lines += policy_lines(model)
     lines += ["## Summary", ""] + posture_lines(model) + severity_lines(model) + category_lines(model)
     lines += ["## Coverage", ""] + coverage_lines(model)
+    if model["platforms"]:
+        lines += ["## Image platforms", ""] + platform_lines(model)
     if "ownership" in report:
         lines += ["## Ownership", ""] + ownership_lines(report)
     lines += ["## Comparison", ""] + comparison_lines(model)

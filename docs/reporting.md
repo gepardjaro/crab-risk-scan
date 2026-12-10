@@ -14,8 +14,8 @@ For a tested walkthrough from an incoming report to a reviewed disposition, with
 | docx | `*.docx` | Word document; needs the `docx` extra | technical, executive, custom `.docx` |
 | codequality | `*.codequality.json`, `gl-code-quality-report.json` | GitLab Code Quality JSON | none |
 | vex | `*.vex.json` | CycloneDX 1.6 VEX for dependency and container vulnerabilities | none |
-| CycloneDX SBOM | `*.cdx.json` | Inventory generated with `--sbom` | none |
-| SPDX SBOM | `*.spdx.json` | Inventory generated with `--sbom` | none |
+| CycloneDX SBOM | `*.cdx.json` | Inventory generated with `--sbom` or `--image-sbom`; `sbom-image-<digest>.cdx.json` per image with [per-image `--image-sbom`](integrations.md#per-image-sbom-inventories-87) | none |
+| SPDX SBOM | `*.spdx.json` | Inventory generated with `--sbom` or `--image-sbom`; `sbom-image-<digest>.spdx.json` per image with per-image `--image-sbom` | none |
 
 The report renderers are deterministic for the same report, template and generation time. The CLI supplies the current render time for Markdown, HTML, DOCX and VEX. Without a time, DOCX core properties and archive entries use 1980-01-01. Raw Syft inventories are not guaranteed to be byte-identical across scans: CycloneDX serial numbers, timestamps and root IDs, and SPDX namespaces and creation times, can vary.
 
@@ -54,7 +54,7 @@ The executive HTML embeds only the summary data it shows, with no finding locati
 
 | Template | Markdown and HTML | DOCX |
 |---|---|---|
-| technical | Metadata, policy banner, severity and category tables, coverage, comparison, prioritized findings, recommendations, findings by category, exceptions, expired and stale exceptions, errors, inventory and licenses | Cover, executive summary, scope and coverage, policy, findings by severity, detailed findings, exceptions, methodology appendix |
+| technical | Metadata, policy banner, severity and category tables, coverage, image platforms (Markdown only, when the scan used `--image-platform`), comparison, prioritized findings, recommendations, findings by category, exceptions, expired and stale exceptions, errors, inventory and licenses | Cover, executive summary, scope and coverage, policy, findings by severity, detailed findings, exceptions, methodology appendix |
 | executive | Posture, key metrics, top 10 risks, recommendations, policy | The same, with a cover block |
 
 `render` rejects an executive template for machine formats and a `.docx` template for anything but DOCX. With several outputs, `write_outputs` applies the template only to the formats that support it.
@@ -120,6 +120,18 @@ The region is line 1. A `logicalLocations` entry names the package and its purl,
 | GitLab SARIF ingestion (Ultimate) | Ingests the finding with the synthetic path. The package segment keeps identities distinct, because GitLab builds finding identity from file, start line and end line. |
 | GitLab Code Quality | Excludes them; Code Quality needs a file in the merge request |
 
+## Image inventories
+
+With [per-image `--image-sbom`](integrations.md#per-image-sbom-inventories-87), each complete `image_inventories` row holds the components of one image's CycloneDX document, and findings are linked within that image only.
+
+- **Scope.** A finding is linked only to components of the row whose `image_digest` equals its own. The same package in two images gives two findings, each linked to its own image's component; a finding is never linked to another image.
+- **Join.** Components and findings join on the package URL without qualifiers or subpath, plus the version. When the candidates are one package identity, every candidate is linked without comparing qualifiers, as for the checkout inventory. When they are several (the same package in several arch variants), only the `arch`, `type` and `classifier` qualifiers may break the tie, comparing names both sides carry. This also holds when the recorded version spells the PURL's version differently, as a Debian epoch does (`1:1.2.13` for `@1.2.13?epoch=1`). `distro` is never compared: Trivy writes `distro=debian-12.4` where Syft writes `distro=debian-12`.
+- **No candidate left.** When the tie-break rules out every candidate, for example an `arch=arm64` finding against `amd64` and `i386` components, the finding is not linked and counts in `correlation.unmatched`; no component lists it.
+- **Ambiguity.** A tie that remains is not linked: the finding's `inventory_components` stays empty, its fingerprint is listed in the row's `ambiguous_findings` and in `ambiguous_observations` of every candidate component, and it counts in `correlation.ambiguous`. `correlation` also counts `matched` and `unmatched` findings of that image; license findings are not counted.
+- **Licenses.** A policy with `licenses` produces license findings for each image inventory, with the image digest in the fingerprint as for the single-image SBOM, so existing exceptions keep matching. `gate` with the same policy recomputes the same findings and links.
+
+`remediation --images` groups image package advisories across images and shows each image's join status ([image packages](#image-packages)). `gate`, `report` and `remediation` refuse a saved report whose `image_inventories` rows are malformed, with `invalid image inventory` and exit 2. The technical Markdown, HTML, DOCX, CSV and SARIF reports do not list image inventories; the JSON report and the CI summary do.
+
 ## Dependency remediation worklist
 
 Render a saved report offline, without running a scanner or resolving a package. Stage the `remediation` extra before going offline (`python -m pip install '.[remediation]'` from this checkout). The scanner image includes it.
@@ -132,7 +144,7 @@ crab-risk-scan remediation report.json --format markdown \
 
 `--format json` (default) writes the [remediation v1 document](../crab_risk_scan/schemas/remediation-v1.schema.json); `markdown` writes a readable worklist. Both validate the input against the bundled report schema before exporting. Use stdout or choose `--output` distinct from the report and every input inventory. Exit `0` means the export succeeded, **not** that the policy passed; exit `2` means an input or output failed. The worklist preserves the stored policy separately from coverage: a skipped applicable engine can make coverage incomplete even when the policy passed and no scan error was recorded.
 
-Start with a manifest and an installed package. Equivalent versioned package URLs share one work item, even if producers spell the package or ecosystem differently. Qualifiers, subpaths and installed versions can distinguish packages. Within each scope CRAB correlates advisory IDs and aliases, then groups identities with the same reported fix and review reasons. Each observation keeps its reported package, fingerprint, correlation group, input numbers, severity and suppression. License policy findings, container images and findings without a package or manifest are outside this worklist.
+Start with a manifest and an installed package. Equivalent versioned package URLs share one work item, even if producers spell the package or ecosystem differently. Qualifiers, subpaths and installed versions can distinguish packages. Within each scope CRAB correlates advisory IDs and aliases, then groups identities with the same reported fix and review reasons. Each observation keeps its reported package, fingerprint, correlation group, input numbers, severity and suppression. License policy findings and findings without a package or manifest are outside this worklist. Container image package advisories appear only with `--images`, in their own section ([image packages](#image-packages)).
 
 | Worklist result | What to do |
 |---|---|
@@ -146,6 +158,21 @@ Start with a manifest and an installed package. Equivalent versioned package URL
 A finding joins a graph component through the package URL recorded in the report, in any ecosystem. Importers record one for npm, yarn, pnpm, pip, PyPI, Poetry, Cargo and crates.io packages even when the producer omits it; any other finding without a recorded package URL is `unmatched_component`.
 
 Cycles are skipped. The exporter keeps up to eight simple paths of at most 32 components per package. A graph may contain at most 8,192 components and 32,768 edges and occupy at most 16 MiB. Traversal stops after 65,536 edge visits or 8,192 emitted path nodes per inventory; `truncated` means more paths may exist. Duplicate component or graph-node references and oversized inputs fail the export rather than merging graphs. Preserve the supplied BOM alongside the source report for inspection.
+
+### Image packages
+
+`--images` adds `image_packages` to the JSON document and a "Container image packages" section to the Markdown worklist. It answers which images and platforms of the report contain an affected package release:
+
+```sh
+crab-risk-scan remediation report.json --images --format markdown --output work.md
+```
+
+- **Selection.** Vulnerability findings of a package inside an identified image (`category` `container`, with `package` and `image_digest`), such as Trivy findings of a local image archive. License policy findings of an image inventory are not included.
+- **Grouping.** One entry per package release across all images of the report. Package URLs are compared as in the manifest worklist, except that the `arch` and `distro` qualifiers are ignored: the same deb, apk or rpm release in an amd64 and an arm64 image, or with Trivy's `distro=debian-12.4` and `debian-12.5`, is one entry. Other qualifiers, subpaths and versions still distinguish packages, and a finding without a valid package URL is grouped only with identical package records. Separate builds of one release for each architecture are therefore one entry. `distro` is ignored whole, not normalized, so the same package name and version in two different distribution releases (apk `distro=3.18.4` and `distro=3.19.1`) is also one entry, although the two are separate builds: each image row keeps its own package URL, and fixed versions that differ between them make the change `manual_review` (`conflicting_fixed_versions`). The entry's `package` is one representative package record of the group.
+- **`images`.** One row per image and recorded package URL, sorted by image digest: `image_digest`, `platform` (from `image_inventories`, else `image_archives`, else `null`), `index_digest` when the image was selected from an index, the image's own `purl`, and `inventory`, how that image's findings join its [image inventory](#image-inventories): `matched`, `ambiguous_component`, `unmatched_component`, or `not_supplied` when the image has no complete inventory. The status is recomputed from the inventory's components with the image inventory join rules; the `inventory_components` links and `ambiguous_findings` stored in a saved report are not used, so an edited link cannot report a match. A single-image SBOM (`inventory` with `image_digest`) counts as that image's inventory and is judged the same way: it links a finding to every component with the same base package URL and version, but when those span several package identities that the `arch`, `type` and `classifier` qualifiers cannot separate, the finding is `ambiguous_component`, not `matched`, as a per-image inventory row would give for the same image.
+- **`changes`.** The same change buckets as the manifest worklist, computed over the findings of every image of the entry; each finding row adds its `image_digest`. Trivy keeps only the first fixed release line, so Trivy image fixes are always `manual_review` with `trivy_release_line_unknown` ([#149](https://github.com/jarhu/crab-risk-scan/issues/149)).
+
+Containment in an image is not a dependency path: image entries have no `dependency_paths` or `parent_upgrade`. Without `--images` the document has no `image_packages` key and does not change. `remediation_version` stays 1; older strict validators of the remediation schema reject `image_packages` and `image_digest` in finding rows.
 
 ### Dependency paths in scan reports
 
@@ -359,7 +386,7 @@ Ratings come from the CVSS score and vector (`CVSSv4`, `CVSSv31`, `CVSSv3`, `CVS
 
 ## Credential identity
 
-Credential findings (category `secrets`, and Bandit B105, B106 and B107) get a `credential_identity` only when the scan has a valid `CRAB_CREDENTIAL_KEY` and can read the flagged source lines. Without one, no exception suppresses the finding and baselines never match it. When a scan produces credential findings without an identity, or `CRAB_CREDENTIAL_KEY` is set but is not exactly 64 hexadecimal characters, the report gains an optional top-level `credential_identity` object:
+Credential findings (category `secrets`, Bandit B105, B106 and B107, and `crab/CRAB-BUILD-002`) get a `credential_identity` only when the scan has a valid `CRAB_CREDENTIAL_KEY` and can read the flagged source lines. Without one, no exception suppresses the finding and baselines never match it. When a scan produces credential findings without an identity, or `CRAB_CREDENTIAL_KEY` is set but is not exactly 64 hexadecimal characters, the report gains an optional top-level `credential_identity` object:
 
 | Field | Value |
 |---|---|

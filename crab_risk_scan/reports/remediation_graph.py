@@ -6,9 +6,8 @@ import re
 import stat
 from collections import defaultdict
 from pathlib import Path
-from urllib.parse import unquote_to_bytes
 
-from ..evidence import array, mapping, package_url, purl_key, reject_constant, text
+from ..evidence import array, mapping, package_url, purl_identity, purl_key, reject_constant, text
 
 MAX_NODES = 8192
 MAX_EDGES = 32768
@@ -21,26 +20,8 @@ MAX_GRAPH_BYTES = 16 * 1024 * 1024
 MAX_REPORT_PATH_BYTES = 8 * 1024 * 1024
 
 
-def _key(purl, version):
-    if not purl:
-        return None
-    # Retain qualifiers and subpaths: two distributions with the same base PURL need not match.
-    base, _, suffix = purl.partition("#")
-    base, _, qualifiers = base.partition("?")
-    normalized = purl_key(base, version)
-    if not normalized or (version and not normalized.endswith("@" + version)):
-        return None
-    pairs = []
-    seen = set()
-    if qualifiers:
-        for field in qualifiers.split("&"):
-            name, sep, value = field.partition("=")
-            name = name.lower()
-            if not name or not sep or not value or name in seen:
-                return None
-            seen.add(name)
-            pairs.append((name, unquote_to_bytes(value)))
-    return normalized, tuple(sorted(pairs)), tuple(map(unquote_to_bytes, suffix.split("/")))
+# Retain qualifiers and subpaths: two distributions with the same base PURL need not match.
+_key = purl_identity
 
 
 def _recorded_key(package):
@@ -59,6 +40,28 @@ def package_scope(package):
     # Never invent a PURL for an opaque observation or let conflicting fields join a valid PURL.
     return ("opaque", package["ecosystem"], package["name"], package["version"],
             package["purl"] is not None, package["purl"] or "")
+
+
+# Qualifiers that differ between images of one package release: the platform's architecture, and the
+# distribution point release that producers spell differently (Trivy `debian-12.4`, Syft `debian-12`).
+# `distro` is dropped whole, never normalized: the same name and version in two distribution releases
+# (apk `distro=3.18.4` and `3.19.1`) is one scope on purpose. Each image row keeps its own package URL, and
+# fixes that differ between the releases fall to manual review (conflicting_fixed_versions).
+CROSS_IMAGE_QUALIFIERS = frozenset({"arch", "distro"})
+
+
+def image_scope(package):
+    """The scope that groups one package release across images and platforms.
+
+    Like package_scope, but a valid package URL drops its `arch` and `distro` qualifiers, so the same deb,
+    apk or rpm release in an amd64 and an arm64 image is one scope. Every other qualifier and the subpath
+    still distinguish packages; an opaque package keeps its exact package_scope."""
+    key = _recorded_key(package)
+    if key:
+        normalized, qualifiers, subpath = key
+        return ("purl", package["version"], normalized,
+                tuple(pair for pair in qualifiers if pair[0] not in CROSS_IMAGE_QUALIFIERS), subpath)
+    return package_scope(package)
 
 
 def _node(value, limit=256):
@@ -200,6 +203,12 @@ def eligible(hit):
     """A manifest-scoped dependency advisory: the findings that dependency paths describe."""
     return (hit.get("category") == "sca" and hit.get("kind") == "vulnerability" and bool(hit.get("manifest"))
             and bool(hit.get("package")) and not hit.get("image_digest") and hit.get("risk_type") != "license")
+
+
+def image_eligible(hit):
+    """An image package advisory: a vulnerability finding of a package inside one identified image."""
+    return (hit.get("category") == "container" and hit.get("kind") == "vulnerability" and bool(hit.get("package"))
+            and bool(hit.get("image_digest")) and hit.get("risk_type") != "license")
 
 
 def representative(hits):

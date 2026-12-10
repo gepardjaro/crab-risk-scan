@@ -3,7 +3,7 @@ import re
 from pathlib import Path
 from urllib.parse import urlsplit, urlunsplit
 
-from . import __version__
+from . import __version__, dockerfile_build
 from .adapters import ADAPTERS, trivy
 from .jinja import MESSAGES as JINJA_CONTEXTS
 from .image_provenance import classify, merge_evidence
@@ -27,6 +27,7 @@ BUILTIN_CWE.update({"CRAB-COMPOSE-" + rule: [cwe] for rule, cwe in (
     ("005", "CWE-668"), ("006", "CWE-668"), ("007", "CWE-668"), ("008", "CWE-732"), ("009", "CWE-693"),
     ("010", "CWE-250"), ("011", "CWE-1327"), ("012", "CWE-250"), ("013", "CWE-693"), ("014", "CWE-770"),
     ("015", "CWE-770"))})
+BUILTIN_CWE.update(dockerfile_build.CWE)
 STATUSES = {"complete", "partial", "failed", "skipped"}
 
 
@@ -64,7 +65,7 @@ def builtin(local, root, sources):
             module = "Sniffer"
         elif "image_digest" in hit or "runtime_assessment" in hit:
             module = "Exoskeleton"
-        elif hit["rule"] == "CRAB-CTR-001" or hit["rule"].startswith(("CRAB-COMPOSE-", "CRAB-IMGREF-")):
+        elif hit["rule"] == "CRAB-CTR-001" or hit["rule"].startswith(("CRAB-COMPOSE-", "CRAB-IMGREF-", "CRAB-BUILD-")):
             module = "Burrow"
         else:
             module = "Claws"
@@ -93,6 +94,8 @@ def builtin(local, root, sources):
             entry.update(image_reference=hit["image_reference"],
                          _identity=[hit["reference_context"], hit["image_reference"]["reason"],
                                     hit["resolved_reference"]])
+        elif "dockerfile_build" in hit:
+            entry.update(dockerfile_build=hit["dockerfile_build"], _identity=list(hit["identity"]))
         elif "resource" in hit:
             entry.update(framework="compose", resource=hit["resource"], _identity=hit["resource"])
         if hit["rule"] in BUILTIN_CWE:
@@ -253,6 +256,7 @@ def collect(local, *, root, inputs=(), run_manifest=None, revision=None, branch=
     for hit in observations:
         if hit.get("image_reference") and hit["rule"] == "CRAB-IMGREF-001" and (related := checkov.get((hit["path"], hit["line"]))):
             hit["image_reference"]["related_checkov"] = sorted(set(related))
+    dockerfile_build.relate(observations)
     for hit in observations:
         if "inputs" in hit:
             hit["inputs"] = sorted(set(hit["inputs"]))
@@ -264,7 +268,8 @@ def collect(local, *, root, inputs=(), run_manifest=None, revision=None, branch=
     for key in ("container_coverage", "parser_coverage"):
         if key in local:
             report[key] = local[key]
-    for key in ("image_targets", "image_archives", "rendered_compose", "runtime_assessments"):
+    for key in ("image_targets", "image_archives", "image_platforms", "image_inventories", "rendered_compose",
+                "runtime_assessments"):
         if key in local:
             report[key] = local[key]
     if note := credential_identity_summary(observations):

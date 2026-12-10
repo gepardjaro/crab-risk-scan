@@ -1,13 +1,13 @@
 # Report Analysis
 
-Report Analysis is an optional step after a scan. It asks a model provider to review saved findings against the scanned source. Each reviewed finding gets an advisory verdict: true positive, false positive or inconclusive. `analysis preview` shows exactly what a provider would receive, `analysis run` sends it only with your consent and writes the verdicts to a separate file, and `analysis show` lists the report's findings with those verdicts and can hide model-assessed false positives. Only the offline `replay` provider ships, so nothing is sent to a model provider yet.
+Report Analysis is an optional step after a scan. It asks a model provider to review saved findings against the scanned source. Each reviewed finding gets an advisory verdict: true positive, false positive or inconclusive. `analysis preview` shows exactly what a provider would receive, `analysis run` sends it only with your consent and writes the verdicts to a separate file, and `analysis show` lists the report's findings with those verdicts and can hide model-assessed false positives. The `openai`, `anthropic` and `gemini` providers send the consented payload to the OpenAI, Anthropic and Google Gemini APIs with your API key; the offline `replay` provider sends nothing.
 
 Report Analysis is **not** part of a scan and does not change one:
 
 - `scan`, `ci`, `report` and `gate` never load a provider, read a provider configuration or contact a model.
 - The schema-3 report, its severities, suppressions, exceptions and policy result stay unchanged. Analysis results are written to a separate [analysis v1 document](../crab_risk_scan/schemas/analysis-v1.schema.json).
 - A model verdict is not a human triage decision. Record accepted risks and false positives as [exceptions](../README.md#policy-and-exceptions) as before.
-- Only the offline `replay` provider exists. It returns recorded responses for tests and demonstrations and is not a model (see [Providers](#providers)). Remote providers are tracked in [#61](https://github.com/jarhu/crab-risk-scan/issues/61) to [#66](https://github.com/jarhu/crab-risk-scan/issues/66).
+- The `openai`, `anthropic` and `gemini` providers are metered API usage of your own account. The offline `replay` provider returns recorded responses for tests and demonstrations and is not a model. See [Providers](#providers). LiteLLM, OpenRouter and ChatGPT sign-in are tracked in [#64](https://github.com/jarhu/crab-risk-scan/issues/64) to [#66](https://github.com/jarhu/crab-risk-scan/issues/66).
 
 ## Before you start
 
@@ -17,17 +17,17 @@ Report Analysis is **not** part of a scan and does not change one:
 4. Write a provider configuration **outside the checkout**. A configuration or replay file inside `--source` is refused, because repository content must not choose the provider or its answers.
 
 ```json
-{"version": 1, "provider": "replay", "model": "synthetic", "options": {"responses": "/abs/path/replay.json"}}
+{"version": 1, "provider": "openai", "model": "MODEL", "options": {}}
 ```
 
 | Key | Meaning |
 |---|---|
 | `version` | `1` |
-| `provider` | A registered provider name. Only `replay` exists today. |
-| `model` | Model identifier shown in the preview and bound into the payload digest |
-| `options` | Provider-specific options. Unknown keys are refused. `replay` takes only `responses`, an absolute local path. |
+| `provider` | `openai`, `anthropic`, `gemini` or `replay` |
+| `model` | Model identifier shown in the preview and bound into the payload digest. It is sent to the provider as given; `gemini` also accepts a `models/` prefix. |
+| `options` | Provider-specific options. Unknown keys are refused. `replay` takes only `responses`, an absolute local path. The remote providers take the optional `api_key_env` and `max_output_tokens` (see [Providers](#providers)). |
 
-The replay responses file maps finding fingerprints to a response string, `{"error": TOKEN, "fatal": BOOL}` or `{"incomplete": TEXT}`. Each provider validates its own options and resolves its own credentials. The core does not read API keys.
+The replay provider needs `{"responses": "/abs/path/replay.json"}`. Its responses file maps finding fingerprints to a response string, `{"error": TOKEN, "fatal": BOOL}` or `{"incomplete": TEXT}`. Each provider validates its own options and resolves its own credentials. The core does not read API keys; a remote provider reads its key from the environment only for `analysis run`, so a preview needs none.
 
 ## Preview the payload
 
@@ -47,9 +47,9 @@ crab-risk-scan analysis preview report.json --source ./checkout --provider-confi
 
 The command validates the report against the bundled schema 3, checks the revision and every selected finding, and writes the full payload to `--output`. The output must be a **new** file in an existing directory outside `--source`. It is created with mode 0600 on POSIX; on Windows it inherits the directory's ACL. Choose a new path for each preview.
 
-stdout carries a JSON summary: the provider (`name`, `kind`, `origin`, `model`, `billing`), the revision check, whether an unknown revision was accepted (`unknown_revision_accepted`), the report fields sent, how many requests use a rule reference (`rule_reference_used`), the selection, per finding its fingerprint, rule, status, reason, source check and excerpt locations (`path:start-end role integrity redactions=N`), and the fingerprints left out by `--max-findings` (`over_limit`). It ends with `payload_sha256` and the `output` path. The summary never contains source or report text. stderr carries only fixed messages and counts. Exit `0` means the preview was written, **not** that any finding is a true or false positive. Exit `2` means an input, the configuration or the output was refused.
+stdout carries a JSON summary: the provider (`name`, `kind`, `origin`, `model`, `billing`), for a remote provider its request settings (`provider_settings`: the key variable `api_key_env` and `max_output_tokens`, never the key), the revision check, whether an unknown revision was accepted (`unknown_revision_accepted`), the report fields sent, how many requests use a rule reference (`rule_reference_used`), the selection, per finding its fingerprint, rule, status, reason, source check and excerpt locations (`path:start-end role integrity redactions=N`), and the fingerprints left out by `--max-findings` (`over_limit`). It ends with `payload_sha256` and the `output` path. The summary never contains source or report text. stderr carries only fixed messages and counts. Exit `0` means the preview was written, **not** that any finding is a true or false positive. Exit `2` means an input, the configuration or the output was refused.
 
-`payload_sha256` covers the provider description, the prompt version, the instructions, the list of fields sent and every request in order. A change to any of them gives a new digest. `analysis run` requires this digest as consent before sending anything (see [Run with consent](#run-with-consent)).
+`payload_sha256` covers the provider description, the provider's request settings when it has any, the prompt version, the instructions, the list of fields sent and every request in order. A change to any of them gives a new digest. Credentials are not covered: the settings name the key variable, not the key, so a different key in the same variable keeps the consent and is billed instead. `analysis run` requires this digest as consent before sending anything (see [Run with consent](#run-with-consent)).
 
 **The preview file contains redacted source excerpts.** Treat it like `--keep-raw` output: keep it private and do not publish it as a CI artifact.
 
@@ -70,13 +70,13 @@ crab-risk-scan analysis run report.json --source ./checkout --provider-config ..
 
 The command repeats every check of the preview and recomputes the payload. It refuses with exit `2`, before any provider call and without writing a file, when:
 
-- `--consent` is not the recomputed `payload_sha256`: `--consent does not match the payload digest; run analysis preview again and review it`. The digest covers exactly what is sent (see above). A change that alters a request or the provider description, such as other excerpts, a changed finding field that is sent, or selection options that pick other findings, gives a new digest, so preview again and review the new payload. A change that leaves every request the same keeps the digest: report fields that are not sent (such as `target`), `checkout_match` versus `asserted_match`, selection options that pick the same findings, and a different replay responses file. Consent is required even when no finding would be sent.
-- the provider is of kind `remote` and the network policy is `offline`, or does not allow the provider's origin for the `analysis` purpose. No remote provider ships yet; the check is in place for [#61](https://github.com/jarhu/crab-risk-scan/issues/61) to [#66](https://github.com/jarhu/crab-risk-scan/issues/66).
+- `--consent` is not the recomputed `payload_sha256`: `--consent does not match the payload digest; run analysis preview again and review it`. The digest covers exactly what is sent (see above). A change that alters a request, the provider description or the provider's request settings, such as other excerpts, a changed finding field that is sent, selection options that pick other findings, or another `max_output_tokens` or `api_key_env`, gives a new digest, so preview again and review the new payload. A change that leaves every request the same keeps the digest: report fields that are not sent (such as `target`), `checkout_match` versus `asserted_match`, selection options that pick the same findings, and a different replay responses file. Consent is required even when no finding would be sent.
+- the provider is of kind `remote` and the network policy is `offline`, or does not allow the provider's origin for the `analysis` purpose.
 - `--output` is not a new file in an existing directory outside `--source`. It is checked before anything is sent, so a provider is never asked for answers that cannot be written.
 
-Findings are then sent one per request, in report order, without follow-up requests. A provider error that the provider marks as fatal, such as an exhausted quota, stops the run: every finding not yet sent is recorded as `failed` with the same reason. The document is validated against analysis v1 and written to `--output` as a new file with mode 0600 on POSIX; on Windows it inherits the directory's ACL.
+Findings are then sent one per request, in report order, without follow-up requests. A remote provider retries only a refusal that the server sends before generating anything (HTTP 429 for a rate limit, 503 or 529 for an overload, 408 for a request timeout), at most twice, with the same bytes, after the server's `Retry-After` or 2 and 8 seconds. Other server errors, a timeout or a dropped connection are never retried, because the metered request may already have run. A provider error that the provider marks as fatal, such as an exhausted quota, stops the run: every finding not yet sent is recorded as `failed` with the same reason. The document is validated against analysis v1 and written to `--output` as a new file with mode 0600 on POSIX; on Windows it inherits the directory's ACL.
 
-stdout carries a JSON summary: `provider`, `payload_sha256`, `counts` (`true_positive`, `false_positive`, `inconclusive`, `failed` and `not_submitted`), per result the `fingerprint`, `rule`, `status`, `verdict` and `reason`, and the `output` path. stderr ends with `N findings sent, F failed, K not submitted; model-assessed verdicts are advisory`, where `N` counts the findings actually passed to the provider; after a fatal error it is lower than the number planned. Neither stream carries model text, source or report text. Exit `0` means no result failed. Exit `2` means an input was refused or at least one result failed; the document is still written when results failed. `analysis run` never exits `1`, because it does not evaluate the policy.
+stdout carries a JSON summary: `provider`, `payload_sha256`, `counts` (`true_positive`, `false_positive`, `inconclusive`, `failed` and `not_submitted`), per result the `fingerprint`, `rule`, `status`, `verdict` and `reason`, and the `output` path. Before the first request, stderr repeats the provider's notes on billing and data use (`provider: ...`, also printed by the preview); after the run it adds one line of fixed guidance per failure reason the provider knows, such as where to check a quota. stderr ends with `N findings sent, F failed, K not submitted; model-assessed verdicts are advisory`, where `N` counts the findings actually passed to the provider; after a fatal error it is lower than the number planned. Neither stream carries model text, source or report text. Exit `0` means no result failed. Exit `2` means an input was refused or at least one result failed; the document is still written when results failed. `analysis run` never exits `1`, because it does not evaluate the policy.
 
 The replay responses file is not part of the payload: it holds answers, not data sent to a provider. The same consent therefore covers a different responses file for the same configuration.
 
@@ -108,7 +108,7 @@ Independently of the revision, each finding is submitted only when its flagged l
 | `fingerprint_verified` | The flagged span matches the report | Submitted, subject to the revision check and the payload limit |
 | `changed` | The span differs or lies past the end of the file | `source_changed` |
 | `missing` | The file is absent, unreadable, not a safe repository path, inside `.git`, `.hg` or `.svn` (in any letter case), or reached through a symlinked directory | `source_missing` |
-| `not_verifiable` | The fingerprint is not derived from source lines (packages, images, rendered Compose, runtime checks, credentials) or the scan could not read them either | `source_not_verifiable` |
+| `not_verifiable` | The fingerprint is not derived from source lines (packages, images, rendered Compose, runtime checks, credentials), depends on a Dockerfile `ARG`/`ENV` name the report omits (`CRAB-BUILD-001`), or the scan could not read them either | `source_not_verifiable` |
 | `no_location` | The finding has no path or line | `no_source_location` |
 
 Only the flagged span is verified. Context, data-flow and caller lines are labelled with their **integrity**: `fingerprint` for the verified span, `revision` for other lines when the revision matched, and `none` otherwise. Edits outside the flagged span are not detected.
@@ -187,8 +187,8 @@ A provider answer must be one JSON object of at most 64 KiB, optionally inside o
 
 | Failed reason | Meaning |
 |---|---|
-| `provider_<token>` | The provider reported an error token, for example `provider_http_500`. The replay provider returns the recorded token, and `provider_no_response` for a finding without a recorded answer. |
-| `provider_incomplete` | The provider returned a truncated answer |
+| `provider_<token>` | The provider reported an error token. The remote providers use the tokens in [Provider errors](#provider-errors). The replay provider returns the recorded token, and `provider_no_response` for a finding without a recorded answer. |
+| `provider_incomplete` | The provider returned no complete answer: it was cut off at the output limit, or Gemini returned no candidate |
 | `provider_error` | The provider failed unexpectedly or reported an unusable error token |
 | `invalid_response` | The answer could not be parsed |
 
@@ -239,15 +239,62 @@ Residual risk: instructions hidden in the flagged code or its context can still 
 
 ## Providers
 
-A provider subclasses `crab_risk_scan.analysis.providers.Provider` and adds itself to `REGISTRY`:
+| Provider | API and origin | Key variable | Billing and data use |
+|---|---|---|---|
+| `openai` | OpenAI [Responses API](https://developers.openai.com/api/reference/resources/responses/methods/create), `https://api.openai.com` | `OPENAI_API_KEY` | **Metered OpenAI API usage**, billed per input and output token (reasoning tokens included) to the organization and project of the key. CRAB sends `store: false`. OpenAI does not train on API data by default; abuse-monitoring logs can keep prompts and responses for up to 30 days ([your data](https://developers.openai.com/api/docs/guides/your-data)). |
+| `anthropic` | Anthropic [Messages API](https://platform.claude.com/docs/en/api/messages/create), `https://api.anthropic.com`, API version `2026-10-21` | `ANTHROPIC_API_KEY` | **Metered Claude API usage**, billed per input and output token (thinking tokens included) to the Claude Console organization and workspace of the key ([pricing](https://platform.claude.com/docs/en/about-claude/pricing)). Anthropic deletes API inputs and outputs within 30 days, except under a zero-data-retention agreement, for policy enforcement or by law, and does not train on them without permission ([data retention](https://platform.claude.com/docs/en/manage-claude/api-and-data-retention)). |
+| `gemini` | Google [Gemini Developer API](https://aistudio.google.com/api-reference/generate-content/generate-content) `generateContent`, `https://generativelanguage.googleapis.com` | `GEMINI_API_KEY` | Counts against the Google Cloud project of the key: free-tier quota, or billed per token (thinking tokens included) on a paid tier ([billing](https://aistudio.google.com/docs/billing)). **On the free tier, outside the EEA, Switzerland and the UK, Google may use prompts and responses to improve its products, and humans may review them** ([terms](https://aistudio.google.com/docs/terms)): do not send confidential code with a free-tier key. CRAB sends `store: false` to opt out of request logging. |
+| `replay` | None: recorded responses | None | `none` |
+
+All three remote providers report `billing: metered`, and the preview and the run print their billing and data-use notes before anything is sent.
+
+To set one up:
+
+1. Create an API key in the provider's console (the OpenAI platform, the Claude Console or Google AI Studio) and set any spend limit you need there.
+2. Put the key in the environment of the `analysis run` process, in the variable above or in the variable that `api_key_env` names. CRAB accepts a key of printable ASCII characters without spaces. The key never appears in the configuration, the preview, the analysis document or diagnostics; the preview shows only the variable's name.
+3. Write the configuration outside the checkout with the provider name and a model your key may use, for example `{"version": 1, "provider": "anthropic", "model": "MODEL", "options": {}}`.
+4. Under a restricted [network policy](network.md), allow the provider origin for the `analysis` purpose, for example `{"origin": "https://api.anthropic.com", "purposes": ["analysis"]}`.
+
+| Remote option | Effect |
+|---|---|
+| `api_key_env` | The environment variable that holds the API key, instead of the provider's default |
+| `max_output_tokens` | The output token cap per finding, 1 to 1,000,000, and at least 16 for `openai` (default 16384). Reasoning and thinking tokens count against it, so a low cap leads to `provider_incomplete`. |
+
+Each request asks for structured JSON output in the response contract of the instructions: strict JSON-schema output on OpenAI (optional fields may be null), `output_config.format` on Anthropic and a response schema on Gemini. The answer is still checked as described in [How answers are checked](#how-answers-are-checked). No sampling parameters are sent. Requests use only the standard library: no vendor SDK is installed.
+
+### Provider errors
+
+| Reason | Cause | Effect |
+|---|---|---|
+| `provider_authentication` | The key is missing at the provider, invalid or revoked | Fatal: the run stops |
+| `provider_permission` | The key, project, account or region may not use the model, or Gemini restricted the account under its usage policy | Fatal |
+| `provider_quota_exhausted` | Billing problem, credits used up, a spend limit or cap, insufficient quota, an Anthropic API usage limit, or a Gemini daily or monthly quota | Fatal |
+| `provider_model_not_found` | The model does not exist for this key | Fatal |
+| `provider_rate_limited`, `provider_unavailable` | A rate limit or an overload that persisted through two retries, a server that asked to wait longer than 60 seconds or not to retry, or an OpenAI response that failed on a rate limit after it started | Fatal |
+| `provider_network_policy` | The network policy refused the connection | Fatal |
+| `provider_blocked` | A refusal, safety block or content filter of the provider, such as an Anthropic refusal of category `cyber` or a Gemini `SAFETY` block | Only this finding fails |
+| `provider_incomplete` | The answer was cut off, for example at `max_output_tokens`, or Gemini returned no candidate | Only this finding fails |
+| `provider_timeout`, `provider_connection` | No answer within `--timeout`, or the connection failed; never retried | Only this finding fails |
+| `provider_server_error` | The provider reported a server error: HTTP 500, 502 or 504 (such as an Anthropic `api_error` or `timeout_error`), or an OpenAI response that failed with `server_error`. Never retried, because the request may already have been processed. | Only this finding fails |
+| `provider_request_too_large`, `provider_invalid_request` | The provider rejected the request, for example for its context window | Only this finding fails |
+| `provider_invalid_response` | The provider's reply was not the expected format, for example a redirect, which is never followed | Only this finding fails |
+
+A failed analysis is not a false positive: the finding stays open in the report and in every gate. A fatal error stops sending, so a stopped run costs at most one more request than the last successful one, plus its retries.
+
+### Provider interface
+
+A provider subclasses `crab_risk_scan.analysis.providers.Provider`. In-process providers are listed in `REGISTRY`; remote ones live in `crab_risk_scan.analysis.remote`, are listed in `REMOTE` and are imported only when a configuration names them.
 
 | Member | Contract |
 |---|---|
 | `from_config(options, *, model, policy, environ, config_dir, untrusted)` | Validate the `options` of the configuration, resolve credentials from `environ` and refuse files inside `untrusted` (the checkout). `policy` is the loaded network policy, or None for `preview`. |
 | `describe()` | `name`, `kind` (`remote`, `local` or `replay`), `origin`, `model` and `billing` (`none`, `metered`, `subscription` or `unknown`). It is shown by the preview and bound into the payload digest. |
+| `settings()` | Request settings outside `describe()` that consent must cover, such as the key variable and the output token cap: JSON values, never a secret. The preview shows them as `provider_settings` and the digest includes them when present. Default: none. |
+| `notes()` | Fixed lines on billing and data use that the preview and the run print. They are not part of the digest. |
+| `advice(token)` | One fixed line of guidance for a `provider_<token>` failure, or None |
 | `complete(request)` | Receive one `ProviderRequest` (system text, enveloped evidence, timeout, maximum answer size, and the finding's fingerprint as a local key that must not be sent) and return a `ProviderResult` (text, `incomplete`, optional `usage`), or raise `ProviderError(token, fatal)` |
 
-Only `replay` ships. Remote providers and their credential handling are tracked in [#61](https://github.com/jarhu/crab-risk-scan/issues/61) to [#66](https://github.com/jarhu/crab-risk-scan/issues/66); they are to check every connection against the network policy for the `analysis` purpose. The `billing` field tells the operator, before consenting, whether a run may cost money.
+Remote providers check every connection against the network policy for the `analysis` purpose. The `billing` field tells the operator, before consenting, whether a run may cost money.
 
 ## Limitations
 
@@ -257,3 +304,4 @@ Only `replay` ships. Remote providers and their credential handling are tracked 
 - The consent digest covers what is sent, not the recorded answers of the replay provider.
 - There are no follow-up requests: a model cannot ask for more files in the same run.
 - The server, the WebUI and the HTML and Word reports do not show analyses yet.
+- Provider safety systems can refuse security content (`provider_blocked`); review those findings yourself.

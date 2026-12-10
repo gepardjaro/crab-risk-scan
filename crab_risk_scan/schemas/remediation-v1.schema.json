@@ -8,7 +8,8 @@
     "remediation_version": {"const": 1}, "target": {"type": "string"},
     "revision": {"$ref": "report-v3.schema.json#/$defs/nullableIdentifier"},
     "policy": {"$ref": "report-v3.schema.json#/$defs/policy"}, "incomplete": {"type": "boolean"},
-    "packages": {"type": "array", "items": {"$ref": "#/$defs/packageWork"}}
+    "packages": {"type": "array", "items": {"$ref": "#/$defs/packageWork"}},
+    "image_packages": {"type": "array", "items": {"$ref": "#/$defs/imageWork"}}
   },
   "$defs": {
     "packageWork": {
@@ -17,6 +18,22 @@
       "properties": {
         "manifest": {"type": "string", "minLength": 1}, "package": {"$ref": "report-v3.schema.json#/$defs/package"},
         "parent_upgrade": {"const": "not_verified"}, "dependency_paths": {"$ref": "#/$defs/paths"},
+        "changes": {"type": "array", "minItems": 1, "items": {"$ref": "#/$defs/change"}}
+      }
+    },
+    "imageWork": {
+      "type": "object", "additionalProperties": false, "required": ["package", "images", "changes"],
+      "properties": {
+        "package": {"$ref": "report-v3.schema.json#/$defs/package"},
+        "images": {"type": "array", "minItems": 1, "items": {
+          "type": "object", "additionalProperties": false, "required": ["image_digest", "platform", "purl", "inventory"],
+          "properties": {
+            "image_digest": {"$ref": "report-v3.schema.json#/$defs/imageDigest"},
+            "index_digest": {"$ref": "report-v3.schema.json#/$defs/imageDigest"},
+            "platform": {"type": ["string", "null"], "maxLength": 100},
+            "purl": {"type": ["string", "null"], "maxLength": 1100},
+            "inventory": {"enum": ["matched", "ambiguous_component", "unmatched_component", "not_supplied"]}
+          }}},
         "changes": {"type": "array", "minItems": 1, "items": {"$ref": "#/$defs/change"}}
       }
     },
@@ -58,6 +75,7 @@
         "severity": {"$ref": "report-v3.schema.json#/$defs/level"}, "original_severity": {"$ref": "report-v3.schema.json#/$defs/identifier"},
         "path": {"type": ["string", "null"]}, "suppressed": {"type": "boolean"}, "new": {"type": "boolean"},
         "inputs": {"type": "array", "items": {"type": "integer", "minimum": 1}},
+        "image_digest": {"$ref": "report-v3.schema.json#/$defs/imageDigest"},
         "fixed_version": {"$ref": "report-v3.schema.json#/$defs/identifier"}
       }
     }
