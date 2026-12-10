@@ -66,7 +66,13 @@ class UnitTests(unittest.TestCase):
         lookalikes = ["ARG TOKEN_FILE", "ARG PASSWORD_PATH", "ARG PUBLIC_KEY", "ARG GPG_KEY", "ARG AWS_ACCESS_KEY_ID",
                       "ENV TOKENIZERS_PARALLELISM=false", "ENV PATH=/x:$PATH", f"ARG PWSH_SHA256_AMD64={HEX}",
                       "ARG SECRETS_ENABLED=true", "ENV TOKEN_EXPIRY_SECONDS=3600", "ENV SECRET_MANAGER=vault",
-                      "ARG API_TOKEN=false", "ENV PWD /app", "ARG SECRET_KEY_BASE_URL=https://x"]
+                      "ARG API_TOKEN=false", "ENV PWD /app", "ARG SECRET_KEY_BASE_URL=https://x",
+                      # Configuration of a credential, with a numeric or word value.
+                      "ENV TOKEN_REFRESH_INTERVAL=60", "ENV PASSWORD_HASH_ROUNDS=10", "ENV TOKEN_AUDIENCE=api",
+                      "ENV PASSWORD_POLICY=strict", "ENV SECRET_ROTATION_DAYS=30", "ENV PASSWORD_REQUIRED=1",
+                      "ARG PBKDF2_PASSWORD_ITERATIONS=600000", "ENV PASSWORD_MIN_LENGTH=12",
+                      "ENV TOKEN_ALGORITHM=RS256", "ENV TOKEN_FORMAT=jwt", "ENV API_KEY_SIZE=32",
+                      "ENV TOKEN_LIFETIME_HOURS=2", "ENV SECRET_COUNT=3", "ENV TOKEN_SCOPE=read"]
         for line in lookalikes:
             with self.subTest(line=line):
                 self.assertEqual(hits(f"FROM a\n{line}\n"), ([], []))
@@ -93,7 +99,12 @@ class UnitTests(unittest.TestCase):
         for run in (f"curl -fsSL {url} | sh", f"wget -qO- {url} | sudo -E bash -s -- x", f"curl {url} | python3",
                     f"bash <(curl -s {url})", f'sh -c "$(curl -fsSL {url})"', f'eval "$(wget -qO- {url})"',
                     f'["sh", "-c", "curl {url} | sh"]', f"if true; then curl {url} | sh; fi",
-                    f"curl {url} 2>&1 | /bin/bash", f"curl {url} |& sh"):
+                    f"curl {url} 2>&1 | /bin/bash", f"curl {url} |& sh",
+                    # Path-qualified and argument-taking wrappers before the command word.
+                    f"curl -fsSL {url} | /usr/bin/env bash", f"curl -fsSL {url} | /usr/bin/sudo bash",
+                    f"/usr/bin/env curl -fsSL {url} | sh", f"timeout 60 curl -fsSL {url} | sh",
+                    f"timeout -s KILL -k 5 60 curl {url} | sh", f"nice -n 10 curl {url} | sh",
+                    f"stdbuf -oL curl {url} | nice -5 bash", f"/usr/bin/time curl {url} | /usr/bin/nohup sh"):
             with self.subTest(run=run):
                 found, _ = hits(f"FROM a\nRUN {run}\n")
                 self.assertEqual(found, [("CRAB-BUILD-003", {"signal": "pipe_to_shell", "instruction": "RUN",
@@ -128,6 +139,8 @@ class UnitTests(unittest.TestCase):
         self.assertEqual(hits("FROM a\nRUN curl -O ftp://example.invalid/f\n")[0][0][1]["source"], "ftp")
         self.assertEqual(rules(f"FROM a\nRUN for x in 1; do curl -o f {url}; done\n"), ["CRAB-BUILD-004"])
         self.assertEqual(rules("FROM a\nRUN echo u | xargs -n 1 curl -O\n"), ["CRAB-BUILD-004"])
+        self.assertEqual(rules("FROM a\nRUN echo u | /usr/bin/xargs -n 1 curl -O\n"), ["CRAB-BUILD-004"])
+        self.assertEqual(rules(f"FROM a\nRUN timeout 60 curl -fsSLo f {url} && tar xf f\n"), ["CRAB-BUILD-004"])
         self.assertEqual(rules(f"FROM a\nRUN V=$(curl -s {url})\n"), ["CRAB-BUILD-004"])
         self.assertEqual(rules("FROM a\nRUN curl --version\n"), [])
         # Verification counts only inside the same RUN instruction (documented limit).
@@ -202,6 +215,15 @@ class UnitTests(unittest.TestCase):
                 started = time.monotonic()
                 inspect(text)
                 self.assertLess(time.monotonic() - started, 5)
+
+    def test_deeply_nested_brackets_are_shell_form(self):
+        # The JSON scanner exhausts the recursion limit; Docker reads unparsable JSON as shell form, and the
+        # instruction must not discard the file's other findings.
+        for keyword in ("RUN", "ADD", "COPY"):
+            with self.subTest(keyword=keyword):
+                text = f"FROM a\nARG NPM_TOKEN\n{keyword} " + "[" * 20000 + " /x\n"
+                self.assertEqual(rules(text), ["CRAB-BUILD-001"])
+                self.assertEqual(hits(text)[1], [])
 
     def test_unevaluated_rules(self):
         everything = {"crab/CRAB-BUILD-001", "crab/CRAB-BUILD-002", "crab/CRAB-BUILD-003", "crab/CRAB-BUILD-004"}

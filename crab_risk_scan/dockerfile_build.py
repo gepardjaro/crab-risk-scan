@@ -51,7 +51,11 @@ _SECRET_PAIRS = frozenset({("api", "key"), ("access", "key"), ("secret", "key"),
 _NOT_SECRET_LAST = frozenset({"file", "path", "dir", "url", "uri", "endpoint", "host", "name", "id", "user",
                               "username", "type", "length", "ttl", "enabled", "disabled", "enable", "disable",
                               "expiry", "expires", "seconds", "timeout", "manager", "provider", "issuer", "version",
-                              "mode", "backend", "store", "header", "location", "ref"})
+                              "mode", "backend", "store", "header", "location", "ref",
+                              # Configuration of a credential, not the credential itself.
+                              "interval", "rounds", "iterations", "cost", "audience", "policy", "required", "days",
+                              "hours", "minutes", "count", "size", "algorithm", "format", "limit", "lifetime",
+                              "duration", "retries", "scope", "scopes"})
 # Shell analysis: a linear split on literal operators, then whole-token comparisons.
 _NORMALIZE = re.compile(r"\$\(|<\(|>&|<&|&>|[(){}`]")
 _OPERATORS = re.compile(r"(\|\||&&|\|&|[;&|\n])")
@@ -63,6 +67,9 @@ _PREFIXES = frozenset({"then", "do", "else", "elif", "if", "while", "until", "!"
                        "(", "{", "$(", "`"})
 _SUDO_ARGS = frozenset({"-u", "-g", "-C", "-D", "-h", "-p", "-r", "-t", "-U", "-T"})
 _XARGS_ARGS = frozenset({"-I", "-i", "-n", "-P", "-d", "-L", "-l", "-s", "-a", "-E", "-e"})
+# Wrappers that run their operand as a command: (options that take a separate argument, leading operands to skip).
+_WRAPPERS = {"sudo": (_SUDO_ARGS, 0), "xargs": (_XARGS_ARGS, 0), "nice": (frozenset({"-n"}), 0),
+             "stdbuf": (frozenset({"-i", "-o", "-e"}), 0), "timeout": (frozenset({"-s", "-k"}), 1)}
 _ASSIGNMENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=")
 _SHELL_C = re.compile(r"-[A-Za-z]*c")
 _SHA2SUM = frozenset({"sha224sum", "sha256sum", "sha384sum", "sha512sum", "b2sum"})
@@ -150,7 +157,8 @@ def _exec_form(text):
         return None
     try:
         value = json.loads(stripped)
-    except ValueError:
+    except (ValueError, RecursionError):
+        # Deep nesting exhausts the JSON scanner; Docker treats unparsable JSON as shell form.
         return None
     if isinstance(value, list) and all(isinstance(item, str) for item in value):
         return value
@@ -326,16 +334,20 @@ def _command(tokens):
     index, shell, substituted, xargs = 0, False, False, False
     while index < len(tokens):
         token = tokens[index]
-        if token in _PREFIXES:
+        base = posixpath.basename(token) if "/" in token else token
+        if token in _PREFIXES or base in _PREFIXES:
             substituted = substituted or (shell and token in ("$(", "`"))
             index += 1
             continue
-        if token == "sudo":
+        if base in _WRAPPERS:
+            takes_argument, operands = _WRAPPERS[base]
+            xargs = xargs or base == "xargs"
             index += 1
             while index < len(tokens) and tokens[index].startswith("-"):
-                index += 2 if tokens[index] in _SUDO_ARGS else 1
+                index += 2 if tokens[index] in takes_argument else 1
+            index += operands
             continue
-        if token == "env":
+        if base == "env":
             index += 1
             while index < len(tokens) and (tokens[index].startswith("-") or _ASSIGNMENT.match(tokens[index])):
                 index += 1
@@ -343,13 +355,6 @@ def _command(tokens):
         if _ASSIGNMENT.match(token):
             index += 1
             continue
-        if token == "xargs":
-            xargs = True
-            index += 1
-            while index < len(tokens) and tokens[index].startswith("-"):
-                index += 2 if tokens[index] in _XARGS_ARGS else 1
-            continue
-        base = posixpath.basename(token)
         if base in _SHELLS and index + 1 < len(tokens) and len(tokens[index + 1]) <= 16 \
                 and _SHELL_C.fullmatch(tokens[index + 1]):
             shell = True
