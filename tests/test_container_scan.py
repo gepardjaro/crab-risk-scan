@@ -303,6 +303,28 @@ class ContainerScanTests(unittest.TestCase):
             self.assertTrue(hits[0]["inventory_components"])
             self.assertEqual(report["image_archives"][0]["packages"], "complete")
 
+    @unittest.skipUnless(os.getenv("CRAB_ENGINE_DIR") and os.getenv("CRAB_CACHE_DIR"), "requires Trivy DB and Syft")
+    def test_offline_per_image_inventories(self):
+        """#87: one real Syft inventory per platform, each linked only to its own image's advisories."""
+        from test_image_platforms import multi_platform_layout
+
+        digests = multi_platform_layout(self.archive, real_packages=True, missing=False)
+        for report in self.commands(1, "--image-archive", self.archive, "--image-platform", "all", "--image-sbom",
+                                    "--image-sbom-format", "spdx-json", engines="trivy-image"):
+            self.assertNotIn("inventory", report)
+            rows = {row["image_digest"]: row for row in report["image_inventories"]}
+            self.assertEqual(sorted(rows), sorted([digests["amd64"], digests["arm64"]]))
+            for digest, row in rows.items():
+                self.assertEqual((row["status"], row["index_digest"]), ("complete", digests["index"]))
+                self.assertTrue(row["tool"]["version"])
+                own = {position for position, item in enumerate(row["components"])
+                       if any(hit["image_digest"] == digest for hit in report["findings"]
+                              if hit["fingerprint"] in item["observations"])}
+                hit, = [h for h in report["findings"] if h["rule"] == "CVE-2018-18074" and h["image_digest"] == digest]
+                self.assertTrue(hit["inventory_components"])
+                self.assertLessEqual(set(hit["inventory_components"]), own)
+            self.assertTrue((self.work / "scan" / f"sbom-image-{digests['amd64'][7:]}.spdx.json").exists())
+
     def test_multi_platform_index_scan_and_ci(self):
         from test_image_platforms import multi_platform_layout
 
