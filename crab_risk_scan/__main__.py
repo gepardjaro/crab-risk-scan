@@ -43,10 +43,14 @@ def run_scan(args):
         return fail("scan", exc)
     try:
         result = pipeline.execute(options)
-    except ValueError as exc:
-        # Refused input. Like `ci`, echo only a plain ValueError's fixed message;
-        # subclasses may carry input-derived text.
-        return fail("scan", runner.plain(str(exc) if type(exc) is ValueError else type(exc).__name__))
+    except (OSError, ValueError) as exc:
+        # Like `ci`, echo only a plain ValueError's fixed message: subclasses may carry
+        # input-derived text and an OSError a path, so only their class name is shown.
+        status = fail("scan", runner.plain(str(exc) if type(exc) is ValueError else type(exc).__name__))
+        if raw_error := getattr(exc, "raw_error", None):
+            # --keep-raw also copies a failed scan's raw reports; report a refused copy as on success.
+            fail("scan", f"cannot keep raw reports: {runner.plain(raw_error)}")
+        return status
     try:
         pipeline.write_scan_outputs(result, args)
     except (OSError, ValueError) as exc:

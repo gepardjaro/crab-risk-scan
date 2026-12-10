@@ -695,8 +695,10 @@ def execute(options):
     Raises netpolicy.PolicyError or PolicyDenied (both ValueError) before any engine starts when
     the network policy is invalid or refuses an online scan. Raises plain ValueError with a fixed message,
     before any engine starts, for --image-secrets or --image-lifecycle without a local archive and for an
-    invalid or untrusted lifecycle or image reference policy file. Callers show only a plain ValueError's
-    message to users."""
+    invalid or untrusted lifecycle or image reference policy file. May also raise OSError, for example when
+    the temporary filesystem is full; with keep_raw, an exception raised while engines, archives, SBOMs or
+    collection run carries `raw_error` (a rawreports token or None). Callers show only a plain ValueError's
+    message to users, and only the class name of an OSError."""
     if options.image_secrets and not options.image_archive:
         raise ValueError("--image-secrets requires at least one local image archive")
     if options.image_lifecycle is not None:
