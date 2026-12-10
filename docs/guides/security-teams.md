@@ -267,7 +267,7 @@ exit 1
 
 ### 8. Review credential exceptions
 
-Credential findings (all `secrets` findings and Bandit B105, B106 and B107) accept exceptions only when the scan had a credential key (`CRAB_CREDENTIAL_KEY`) and could read the flagged lines ([credential identity](../integrations.md#credential-identity)). Use a directory that holds only a placeholder credential, so the gate depends on that finding alone. First without a key:
+Credential findings (all `secrets` findings, Bandit B105, B106 and B107, and `crab/CRAB-BUILD-002`) accept exceptions only when the scan had a credential key (`CRAB_CREDENTIAL_KEY`) and could read the flagged lines ([credential identity](../integrations.md#credential-identity)). Use a directory that holds only a placeholder credential, so the gate depends on that finding alone. First without a key:
 
 ```bash
 mkdir -p "$WORK/cred/app"

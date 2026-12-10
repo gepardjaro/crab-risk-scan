@@ -386,7 +386,7 @@ Ratings come from the CVSS score and vector (`CVSSv4`, `CVSSv31`, `CVSSv3`, `CVS
 
 ## Credential identity
 
-Credential findings (category `secrets`, and Bandit B105, B106 and B107) get a `credential_identity` only when the scan has a valid `CRAB_CREDENTIAL_KEY` and can read the flagged source lines. Without one, no exception suppresses the finding and baselines never match it. When a scan produces credential findings without an identity, or `CRAB_CREDENTIAL_KEY` is set but is not exactly 64 hexadecimal characters, the report gains an optional top-level `credential_identity` object:
+Credential findings (category `secrets`, Bandit B105, B106 and B107, and `crab/CRAB-BUILD-002`) get a `credential_identity` only when the scan has a valid `CRAB_CREDENTIAL_KEY` and can read the flagged source lines. Without one, no exception suppresses the finding and baselines never match it. When a scan produces credential findings without an identity, or `CRAB_CREDENTIAL_KEY` is set but is not exactly 64 hexadecimal characters, the report gains an optional top-level `credential_identity` object:
 
 | Field | Value |
 |---|---|
