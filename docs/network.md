@@ -1,6 +1,6 @@
 # Network policy
 
-CRAB opens network connections for a few operations: connected-mode uploads, workers, engine installation and database updates. A network policy restricts them to listed HTTPS destinations, or refuses them all. Without a policy, behaviour is unchanged.
+CRAB opens network connections for a few operations: connected-mode uploads, workers, engine installation, database updates and Report Analysis with a remote provider. A network policy restricts them to listed HTTPS destinations, or refuses them all. Without a policy, behaviour is unchanged.
 
 | Purpose | Operation | Connection |
 |---|---|---|
@@ -9,7 +9,7 @@ CRAB opens network connections for a few operations: connected-mode uploads, wor
 | `git` | `worker --allow-git` | Git fetch of a job's source |
 | `engines` | `engines install` | Release assets and Checkov's upstream wheel, SHA-256 verified |
 | `databases` | `db update` | OSV database archives |
-| `analysis` | none yet | Reserved for remote Report Analysis providers ([#61](https://github.com/jarhu/crab-risk-scan/issues/61) to [#66](https://github.com/jarhu/crab-risk-scan/issues/66)). `analysis run` ships only the offline replay provider and opens no connection; it already loads the network policy and refuses a remote provider under an offline policy, or when the policy does not allow its origin, before any request. |
+| `analysis` | `analysis run` | [Report Analysis](analysis.md#providers) requests to the configured remote provider (`https://api.openai.com`, `https://api.anthropic.com` or `https://generativelanguage.googleapis.com`), with its API key. `analysis run` refuses a remote provider under an offline policy, or when the policy does not allow its origin, before any request. Requests carry a key and a body, so redirects are never followed. The replay provider opens no connection. |
 
 Engines open their own connections: `--online` scans, the Trivy database update and pip. CRAB cannot see where they connect, so a policy refuses them unless it sets `engine_network` to `allow` (see [engine traffic](#engine-traffic-and-isolation)).
 
@@ -52,7 +52,7 @@ An origin is `https://host[:port]`, without path, query, fragment, credentials o
 |---|---|
 | System policy: `/etc/crab-risk-scan/network-policy.json` on POSIX, `%ProgramData%\crab-risk-scan\network-policy.json` on Windows | The operator's policy. CRAB reads the Windows location through the known-folder API, not from the environment. CRAB checks the whole path as given, not only the file it resolves to; see [path checks](#path-checks). |
 | `CRAB_NETWORK_POLICY=FILE` | An extra restriction |
-| `--network-policy FILE` on `scan`, `ci`, `worker`, `engines install` and `db update` (repeatable) | An extra restriction |
+| `--network-policy FILE` on `scan`, `ci`, `worker`, `engines install`, `db update` and `analysis run` (repeatable) | An extra restriction |
 
 A transfer must be allowed by every loaded policy. If any policy is offline, the result is offline. `engine_network` is `allow` only if every restricted policy says so, and `ca_file` comes only from the system policy. A policy that a checkout, a script or a CI variable supplies can therefore refuse more, never less. The system policy cannot be relocated by flags or environment variables.
 
@@ -75,6 +75,7 @@ The system policy and its `ca_file` are checked along the path as written, compo
 | `engines install` | Every download and every redirect hop must be allowed for `engines`. GitHub release downloads redirect to `objects.githubusercontent.com` or `release-assets.githubusercontent.com`. Bandit and Checkov are installed by pip, which counts as engine traffic. They install only with `engine_network: allow`, and then pip reads no configuration file and no `PIP_*` variable and uses `https://pypi.org/simple`. A refused pip engine keeps its existing installation. |
 | `db update` | OSV archives must be allowed for `databases`. The Trivy update runs only with `engine_network: allow`. |
 | `scan --online`, `ci --online` | Refused with exit 2 before any engine starts, unless `engine_network` is `allow` |
+| `analysis run` | A remote provider's origin must be allowed for `analysis`; otherwise the run exits 2 before any request. The provider checks every request against the policy again, and never follows a redirect. |
 
 Under a policy, CRAB's own connections follow these rules:
 

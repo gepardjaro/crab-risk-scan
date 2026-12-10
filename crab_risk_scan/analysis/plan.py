@@ -2,9 +2,9 @@
 
 prepare() gates every finding on the revision check and a fresh fingerprint recheck, pre-decides the
 not_submitted results and builds the evidence of the rest, up to the selection's max_findings requests.
-payload_sha256 is the digest the operator consents to: it covers the provider identity, the prompt
-version, the instructions, the fields sent and every request, so a change to any of them needs a new
-consent.
+payload_sha256 is the digest the operator consents to: it covers the provider identity and request settings,
+the prompt version, the instructions, the fields sent and every request, so a change to any of them needs a
+new consent.
 """
 from dataclasses import dataclass, field
 import hashlib
@@ -24,6 +24,7 @@ class Plan:
     items: list  # per selected finding, report order: {"finding", "result"} or {"finding", "request", "evidence"}
     payload_sha256: str
     over_limit: list = field(default_factory=list)  # refs of submittable findings left unreviewed by max_findings
+    settings: dict = field(default_factory=dict)  # provider.settings(), bound into payload_sha256 when present
 
     @property
     def submitted(self):
@@ -38,8 +39,10 @@ class Plan:
         """The full preview document. Each request shows the system text and the evidence object exactly as
         a provider would receive them; only the per-request nonce delimiters around the evidence are added
         at run time. `finding` and `source_check` are local bookkeeping and are not sent."""
-        return {"preview_version": 1, "prompt_version": prompt.PROMPT_VERSION, "provider": self.provider,
-                "subject": self.subject, "selection": self.selection, "fields": list(prompt.FIELDS),
+        document = {"preview_version": 1, "prompt_version": prompt.PROMPT_VERSION, "provider": self.provider}
+        if self.settings:
+            document["provider_settings"] = self.settings
+        return {**document, "subject": self.subject, "selection": self.selection, "fields": list(prompt.FIELDS),
                 "payload_sha256": self.payload_sha256,
                 "requests": [{"finding": item["finding"], **item["evidence"],
                               "system": prompt.system(item["request"]["rule_reference"]),
@@ -57,11 +60,15 @@ def bind(report, root, asserted=None, accept_unknown=False):
             "report_sha256": canonical_digest(report), "findings_sha256": findings_digest(report)}
 
 
-def digest(provider, requests):
-    """payload_sha256: provider.describe(), prompt version, instructions, FIELDS and the requests in order."""
-    return canonical_digest({"provider": provider, "prompt_version": prompt.PROMPT_VERSION,
-                             "instructions_sha256": hashlib.sha256(prompt.INSTRUCTIONS.encode("utf-8")).hexdigest(),
-                             "fields": list(prompt.FIELDS), "requests": requests})
+def digest(provider, requests, settings=None):
+    """payload_sha256: provider.describe(), the provider's request settings when it has any, prompt version,
+    instructions, FIELDS and the requests in order."""
+    document = {"provider": provider, "prompt_version": prompt.PROMPT_VERSION,
+                "instructions_sha256": hashlib.sha256(prompt.INSTRUCTIONS.encode("utf-8")).hexdigest(),
+                "fields": list(prompt.FIELDS), "requests": requests}
+    if settings:
+        document["provider_settings"] = settings
+    return canonical_digest(document)
 
 
 def prepare(report, root, subject, provider, selection, *, sources=None):
@@ -95,4 +102,5 @@ def prepare(report, root, subject, provider, selection, *, sources=None):
     requests = [{"finding": item["finding"], **item["request"]} for item in items if "request" in item]
     # `selected` counts the findings that have a request or a result, as analysis-v1 records them.
     chosen = {**selection.summary(), "selected": len(items)}
-    return Plan(subject, described, chosen, items, digest(described, requests), over_limit)
+    settings = provider.settings()
+    return Plan(subject, described, chosen, items, digest(described, requests, settings), over_limit, settings)
