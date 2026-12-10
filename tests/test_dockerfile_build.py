@@ -434,6 +434,26 @@ class CliTests(unittest.TestCase):
         # Without a credential key the literal credential has no stable identity to verify.
         self.assertEqual([f["rule"] for f in head["comparison"]["unverified"]], ["CRAB-BUILD-002"])
 
+    def test_analysis_source_check_recomputes_the_identity(self):
+        from crab_risk_scan.analysis import subject
+        self.use("failing")
+        long_name = "A_" + "x" * 200 + "_TOKEN"
+        with (self.root / "Dockerfile").open("a") as handle:
+            handle.write(f"ARG {long_name}\n")
+        report = self.scan(1, FLAG, env=env_without_key())
+        lines = subject.CheckoutLines(self.root)
+        states = {(f["rule"], f["line"]): subject.source_check(f, lines, report["findings"])
+                  for f in report["findings"]}
+        self.assertEqual(states, {("CRAB-BUILD-001", 4): "fingerprint_verified",
+                                  ("CRAB-BUILD-002", 5): "not_verifiable",
+                                  ("CRAB-BUILD-004", 7): "fingerprint_verified",
+                                  ("CRAB-BUILD-003", 10): "fingerprint_verified",
+                                  ("CRAB-BUILD-001", 14): "not_verifiable"})
+        (self.root / "Dockerfile").write_text((self.root / "Dockerfile").read_text().replace("NPM_TOKEN", "NPM_PASSWORD"))
+        declared = next(f for f in report["findings"] if f["line"] == 4)
+        self.assertEqual(subject.source_check(declared, subject.CheckoutLines(self.root), report["findings"]),
+                         "changed")
+
     def test_repository_dockerfiles_are_clean(self):
         target = self.folder / "docker"
         shutil.copytree(ROOT / "deployments/docker", target)

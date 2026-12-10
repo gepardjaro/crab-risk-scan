@@ -569,6 +569,17 @@ def relate(observations):
             evidence["related"] = sorted(related)
 
 
+def identity(evidence):
+    """The fingerprint identity of a finding's `dockerfile_build` evidence, or None when the report omits the
+    declared name (an unusual name is hashed but never written to the report)."""
+    if not isinstance(evidence, dict) or not isinstance(evidence.get("signal"), str):
+        return None
+    if evidence["signal"] == "secret_declaration":
+        name = evidence.get("name")
+        return ("secret_declaration", name) if isinstance(name, str) else None
+    return (evidence["signal"],)
+
+
 def unevaluated_rules(head):
     """CRAB-BUILD rules whose absence from `head` does not show that a base finding was fixed."""
     coverage = head.get("container_coverage") if isinstance(head, dict) else None
