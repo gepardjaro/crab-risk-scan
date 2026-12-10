@@ -207,6 +207,9 @@ class OutputTests(Folder):
             (ValueError("##[error]bad\nnext"), "crab-risk-scan scan: error: # #[error]bad?next\n"),
             # A subclass may carry input-derived text, so only its class name is shown.
             (Detail("private_canary"), "crab-risk-scan scan: error: Detail\n"),
+            # An OSError may carry a path, so only its class name is shown, as `ci` does (#225).
+            (OSError("private_canary"), "crab-risk-scan scan: error: OSError\n"),
+            (PermissionError("private_canary"), "crab-risk-scan scan: error: PermissionError\n"),
         ]
         for error, expected in cases:
             with self.subTest(error=type(error).__name__):

@@ -948,7 +948,10 @@ def execute(options):
     before any engine starts, for --image-secrets, --image-lifecycle or --image-platform without a local
     archive, for inconsistent image platform requests and for an invalid or untrusted lifecycle or image
     reference policy file, and for image_sbom_formats without image_sbom and an archive or combined with
-    sbom_formats or inventory. Callers show only a plain ValueError's message to users."""
+    sbom_formats or inventory. May also raise OSError, for example when the temporary filesystem is full;
+    with keep_raw, an exception raised while engines, archives, SBOMs or collection run carries `raw_error`
+    (a rawreports token or None). Callers show only a plain ValueError's message to users, and only the
+    class name of an OSError."""
     if options.image_secrets and not options.image_archive:
         raise ValueError("--image-secrets requires at least one local image archive")
     image_state = None
