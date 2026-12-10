@@ -3,11 +3,12 @@ from contextlib import contextmanager
 from datetime import timedelta
 
 from fastapi import APIRouter, Depends, Query, Request, Response
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import Field
 from sqlalchemy import delete, func, select
 from sqlalchemy.exc import IntegrityError
 
 from .. import __version__
+from .api_projects import Body
 from .auth import (SCOPES, Paging, Principal, get_db, get_principal, load_project, project_role, require_admin,
                    require_session)
 from .db import ApiToken, LoginFailure, Membership, Project, SessionToken, User, utcnow
@@ -18,10 +19,6 @@ from .service import ApiError, iso
 HASH_WAIT_SECONDS = 5
 
 router = APIRouter()
-
-
-class Body(BaseModel):
-    model_config = ConfigDict(extra="forbid")
 
 
 class LoginBody(Body):

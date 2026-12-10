@@ -5,6 +5,7 @@ from contextlib import asynccontextmanager
 
 import anyio
 from fastapi import FastAPI, Request
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
@@ -15,7 +16,7 @@ from .config import Settings
 from .db import User, initialize, make_engine
 from .scheduler import Scheduler
 from .security import generated_password, hash_password, normalize_username, validate_password
-from .service import ApiError
+from .service import ApiError, unicode_text
 
 API_PREFIX = "/api/v1"
 BODY_PARSE_SLOTS = 2
@@ -85,6 +86,17 @@ def create_app(settings=None):
         if exc.status == 401:
             headers.setdefault("WWW-Authenticate", "Bearer")
         return JSONResponse({"detail": exc.detail}, status_code=exc.status, headers=headers)
+
+    def text(part):
+        return "?" if isinstance(part, str) and not unicode_text(part) else part
+
+    @app.exception_handler(RequestValidationError)
+    async def validation_error(request: Request, exc: RequestValidationError):
+        # FastAPI's default handler echoes `input`, which can be a password, text UTF-8 cannot encode, NaN or
+        # raw bytes; the last three turned the 422 into a 500. Keep type, loc and msg; drop input and ctx.
+        detail = [{"type": error.get("type", "value_error"), "loc": [text(part) for part in error.get("loc", ())],
+                   "msg": text(str(error.get("msg", "")))} for error in exc.errors()]
+        return JSONResponse({"detail": detail}, status_code=422)
 
     @app.middleware("http")
     async def security_headers(request: Request, call_next):
