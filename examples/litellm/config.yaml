@@ -1,0 +1,31 @@
+# Self-hosted LiteLLM Proxy (AI Gateway) for CRAB Report Analysis.
+#
+# CRAB sends findings only to this gateway, with a LiteLLM virtual key and the alias `crab-analysis`. The gateway
+# holds the upstream credentials and decides which deployment serves the alias.
+#
+# Start (pin the image to a version you have reviewed instead of `latest`):
+#   docker run --rm -p 127.0.0.1:4000:4000 -v "$PWD/config.yaml:/app/config.yaml:ro" \
+#     -e LITELLM_MASTER_KEY -e DATABASE_URL -e OPENAI_API_KEY \
+#     docker.litellm.ai/berriai/litellm:latest --config /app/config.yaml
+# Virtual keys need the PostgreSQL database named by DATABASE_URL (postgresql://user:password@host:5432/litellm).
+
+model_list:
+  # The alias CRAB uses (`--model crab-analysis`). The upstream model must support JSON-schema structured output.
+  - model_name: crab-analysis
+    litellm_params:
+      model: openai/gpt-6.2-sol
+      api_key: os.environ/OPENAI_API_KEY
+
+  # Alternative: keep findings on your own hardware with a local Ollama model.
+  # - model_name: crab-analysis
+  #   litellm_params:
+  #     model: ollama_chat/llama3.1
+  #     api_base: http://127.0.0.1:11434
+
+general_settings:
+  # Only requests with the master key or a virtual key created from it are accepted.
+  master_key: os.environ/LITELLM_MASTER_KEY
+
+litellm_settings:
+  # Fail instead of silently dropping request parameters (such as the verdict schema) that a deployment ignores.
+  drop_params: false
