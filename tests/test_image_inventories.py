@@ -24,7 +24,9 @@ from crab_risk_scan.pipeline import ScanOptions
 
 try:
     from test_reports import validate
-except ImportError:  # The production scanner image omits the development validator.
+except (ImportError, OSError):
+    # The production scanner image omits the development validator, and its
+    # test mount has no repository checkout for test_reports to read the schema from.
     def validate(report):
         return report
 
