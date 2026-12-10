@@ -40,6 +40,29 @@ def fingerprint(rule):
     return next(f["fingerprint"] for f in fixture()["findings"] if f["rule"] == rule)
 
 
+BUILD_FINGERPRINT = "b" * 64
+
+
+def with_dockerfile_build(document, *, finding, ran):
+    """A report with a CRAB-BUILD-004 finding and/or a `dockerfile-build` scope (#88)."""
+    def scope(status="complete", findings=0, reasons=()):
+        return {"status": status, "targets": int(status != "skipped"), "findings": findings, "reasons": list(reasons)}
+    document["container_coverage"] = {"dockerfile": scope(), "compose": scope("skipped", reasons=["not_applicable"]),
+                                      "image-config": scope("skipped", reasons=["no_image_archive"])}
+    if ran:
+        document["container_coverage"]["dockerfile-build"] = scope(findings=int(finding))
+    if finding:
+        document["findings"].append({
+            "fingerprint": BUILD_FINGERPRINT, "producer": "crab", "producer_version": "0.3.0",
+            "rule_pack": "pinch-v1", "module": "Burrow", "category": "iac", "kind": "review",
+            "rule": "CRAB-BUILD-004", "severity": "low", "original_severity": "low",
+            "message": "Verify the remote input with ADD --checksum, a commit pin, or a checksum/signature check "
+                       "in the same RUN.", "path": "Dockerfile", "line": 7, "cwe": ["CWE-494"],
+            "suppressed": False, "new": False,
+            "dockerfile_build": {"signal": "remote_add", "instruction": "ADD", "stage": 0, "source": "https"}})
+    return document
+
+
 class ServerCase(unittest.TestCase):
     """A fresh SQLite-backed app per test with a signed-in administrator."""
 
@@ -620,6 +643,15 @@ class FindingTests(ServerCase):
         self.project("other", "Other")
         foreign = self.upload("other")["id"]
         self.assertEqual(self.call("GET", f"/scans/{head_id}/compare?base={foreign}").status_code, 422)
+
+    def test_compare_requires_the_head_to_run_dockerfile_build_checks(self):
+        base_id = self.upload(report=with_dockerfile_build(fixture(), finding=True, ran=True))["id"]
+        unflagged = self.upload(report=with_dockerfile_build(fixture(), finding=False, ran=False))["id"]
+        result = self.ok("GET", f"/scans/{unflagged}/compare?base={base_id}")
+        self.assertEqual(([f["fingerprint"] for f in result["unverified"]], result["fixed"]), ([BUILD_FINGERPRINT], []))
+        flagged = self.upload(report=with_dockerfile_build(fixture(), finding=False, ran=True))["id"]
+        result = self.ok("GET", f"/scans/{flagged}/compare?base={base_id}")
+        self.assertEqual(([f["fingerprint"] for f in result["fixed"]], result["unverified"]), ([BUILD_FINGERPRINT], []))
 
     def test_compare_requires_the_same_target_and_repository(self):
         base_id = self.upload()["id"]
