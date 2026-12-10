@@ -42,6 +42,25 @@ def package_scope(package):
             package["purl"] is not None, package["purl"] or "")
 
 
+# Qualifiers that differ between images of one package release: the platform's architecture, and the
+# distribution point release that producers spell differently (Trivy `debian-12.4`, Syft `debian-12`).
+CROSS_IMAGE_QUALIFIERS = frozenset({"arch", "distro"})
+
+
+def image_scope(package):
+    """The scope that groups one package release across images and platforms.
+
+    Like package_scope, but a valid package URL drops its `arch` and `distro` qualifiers, so the same deb,
+    apk or rpm release in an amd64 and an arm64 image is one scope. Every other qualifier and the subpath
+    still distinguish packages; an opaque package keeps its exact package_scope."""
+    key = _recorded_key(package)
+    if key:
+        normalized, qualifiers, subpath = key
+        return ("purl", package["version"], normalized,
+                tuple(pair for pair in qualifiers if pair[0] not in CROSS_IMAGE_QUALIFIERS), subpath)
+    return package_scope(package)
+
+
 def _node(value, limit=256):
     """A string copied into path nodes. Lone surrogates cannot be encoded as UTF-8 by report consumers."""
     text(value, limit)
@@ -181,6 +200,12 @@ def eligible(hit):
     """A manifest-scoped dependency advisory: the findings that dependency paths describe."""
     return (hit.get("category") == "sca" and hit.get("kind") == "vulnerability" and bool(hit.get("manifest"))
             and bool(hit.get("package")) and not hit.get("image_digest") and hit.get("risk_type") != "license")
+
+
+def image_eligible(hit):
+    """An image package advisory: a vulnerability finding of a package inside one identified image."""
+    return (hit.get("category") == "container" and hit.get("kind") == "vulnerability" and bool(hit.get("package"))
+            and bool(hit.get("image_digest")) and hit.get("risk_type") != "license")
 
 
 def representative(hits):

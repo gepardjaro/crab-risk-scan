@@ -141,6 +141,9 @@ class ReadmeWalkthroughTests(unittest.TestCase):
             self.assertEqual(run.returncode, 0, run.stderr)
             for flag in ("--dependency-graph", "--advisory-symbols", "--image-platform", "--image-sbom-format"):
                 self.assertIn(flag, run.stdout, f"{command} {flag}")
+        run = crab("remediation", "--help")
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertIn("--images", run.stdout)
 
 
 if __name__ == "__main__":

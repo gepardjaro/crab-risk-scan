@@ -6,7 +6,7 @@ from ..adapters import semver_key
 from ..evidence import load_json, relative_path
 from ..reporting import OSV_FIX_EVIDENCE_SUFFIX
 from .markdown import esc, table
-from .remediation_graph import DependencyGraph, evidence, representative, scoped
+from .remediation_graph import DependencyGraph, evidence, image_eligible, image_scope, representative, scoped
 from .summary import coverage_complete
 
 
@@ -68,7 +68,8 @@ def _changes(hits, group_ids, osv_fix_evidence):
                 reasons.add("malicious_package")
             ids.update([hit["rule"], *hit.get("aliases", ())])
             row = {k: hit[k] for k in ("fingerprint", "producer", "rule", "severity", "original_severity",
-                                       "suppressed", "path", "fixed_version", "new", "package") if k in hit}
+                                       "suppressed", "path", "fixed_version", "new", "package", "image_digest")
+                   if k in hit}
             row.update(group_id=group_ids.get(hit["fingerprint"]), aliases=sorted(hit.get("aliases", ())),
                        inputs=sorted(hit.get("inputs", ())))
             findings.append(row)
@@ -84,7 +85,7 @@ def _changes(hits, group_ids, osv_fix_evidence):
             for (version, reasons), advisories in sorted(buckets.items())]
 
 
-def worklist(report, inventories):
+def worklist(report, inventories, *, images=False):
     osv_fix_evidence = report["tool"]["version"].endswith(OSV_FIX_EVIDENCE_SUFFIX)
     known_manifests = {hit["manifest"] for hit in report["findings"] if hit.get("manifest")}
     scopes = scoped(report["findings"])
@@ -111,8 +112,73 @@ def worklist(report, inventories):
             packages.append({"manifest": manifest, "package": pkg,
                              "dependency_paths": graph.paths(pkg) if graph else evidence("not_supplied"),
                              "parent_upgrade": "not_verified", "changes": _changes(hits, group_ids, osv_fix_evidence)})
-    return {"remediation_version": 1, "target": report["target"], "revision": report["revision"],
-            "policy": report["policy"], "incomplete": not coverage_complete(report), "packages": packages}
+    doc = {"remediation_version": 1, "target": report["target"], "revision": report["revision"],
+           "policy": report["policy"], "incomplete": not coverage_complete(report), "packages": packages}
+    if images:
+        doc["image_packages"] = image_packages(report, group_ids, osv_fix_evidence)
+    return doc
+
+
+# When findings of one image and package URL disagree, the least certain join is reported.
+_INVENTORY_PRECEDENCE = ("ambiguous_component", "unmatched_component", "matched")
+
+
+def _image_places(report):
+    """image digest -> the image_inventories row, else the first image_archives row, of that image."""
+    places = {}
+    for row in report.get("image_archives", ()):
+        if "image_digest" in row:
+            places.setdefault(row["image_digest"], row)
+    for row in report.get("image_inventories", ()):
+        places[row["image_digest"]] = row
+    return places
+
+
+def _supplied_inventories(report):
+    """image digest -> fingerprints its inventory records as ambiguous, for every image with an inventory."""
+    supplied = {row["image_digest"]: set(row["ambiguous_findings"])
+                for row in report.get("image_inventories", ()) if row["status"] == "complete"}
+    legacy = (report.get("inventory") or {}).get("image_digest")
+    if legacy:
+        # The single-image SBOM links every candidate component and records no ambiguity.
+        supplied.setdefault(legacy, set())
+    return supplied
+
+
+def image_packages(report, group_ids, osv_fix_evidence):
+    """Image package advisories grouped by package release across images and platforms.
+
+    `arch` and `distro` qualifiers do not split a group (remediation_graph.image_scope); each image entry
+    keeps the package URL that image's findings record and how they joined that image's inventory."""
+    scopes = defaultdict(list)
+    for hit in report["findings"]:
+        if image_eligible(hit):
+            scopes[image_scope(hit["package"])].append(hit)
+    places, supplied = _image_places(report), _supplied_inventories(report)
+    work = []
+    for scope in sorted(scopes):
+        hits = scopes[scope]
+        statuses = defaultdict(set)
+        for hit in hits:
+            digest = hit["image_digest"]
+            if digest not in supplied:
+                status = "not_supplied"
+            elif hit["fingerprint"] in supplied[digest]:
+                status = "ambiguous_component"
+            else:
+                status = "matched" if hit.get("inventory_components") else "unmatched_component"
+            statuses[(digest, hit["package"]["purl"])].add(status)
+        images = []
+        for (digest, purl), found in sorted(statuses.items(), key=lambda item: (item[0][0], item[0][1] or "")):
+            place = places.get(digest, {})
+            entry = {"image_digest": digest, "platform": place.get("platform")}
+            if place.get("index_digest"):
+                entry["index_digest"] = place["index_digest"]
+            entry.update(purl=purl, inventory=next((s for s in _INVENTORY_PRECEDENCE if s in found), "not_supplied"))
+            images.append(entry)
+        work.append({"package": representative(hits), "images": images,
+                     "changes": _changes(hits, group_ids, osv_fix_evidence)})
+    return work
 
 
 def markdown(doc):
@@ -137,16 +203,39 @@ def markdown(doc):
                       for n in path)
             lines.append("- " + " → ".join(labels))
         for change in entry["changes"]:
-            label = "Manual review" if change["reasons"] else "Known fixed package version"
-            lines.extend(["", f"### {label}: {esc(change['reported_version']) or 'no single recorded version'}", ""])
-            for reason in change["reasons"]:
-                lines.append("- " + REASONS[reason] + ".")
-            for advisory in change["advisories"]:
-                lines.extend(["", "Advisory: " + ", ".join(map(esc, advisory["ids"])), ""])
-                rows = ((esc(f["producer"] + "/" + f["rule"]), esc(f["severity"]) + " / " + esc(f["original_severity"]),
-                         "yes" if f["suppressed"] else "no", esc(f.get("fixed_version")) or "—", esc(f["path"]),
-                         esc(f["fingerprint"]), esc(f["group_id"]), ", ".join(map(esc, f["inputs"])))
-                        for f in advisory["findings"])
-                lines.extend(table(["Finding", "Severity / producer", "Suppressed", "Recorded fix", "Location",
-                                    "Fingerprint", "Correlation group", "Report inputs"], rows))
+            lines.extend(_change_lines(change, "###"))
+    if "image_packages" in doc:
+        lines.extend(["", "## Container image packages", "",
+                      "Each package release is grouped across images and platforms; `arch` and `distro` qualifiers "
+                      "do not split it. Containment in an image is not a dependency path."])
+        if not doc["image_packages"]:
+            lines.extend(["", "No container image package advisories in the report."])
+        for entry in doc["image_packages"]:
+            pkg = entry["package"]
+            lines.extend(["", f"### {esc(pkg['name'])} {esc(pkg['version'])} ({esc(pkg['ecosystem'])})", ""])
+            rows = ((esc(image["image_digest"]), esc(image["platform"]) or "not recorded",
+                     esc(image.get("index_digest")) or "—", esc(image["purl"]) or "not recorded",
+                     esc(image["inventory"].replace("_", " ")))
+                    for image in entry["images"])
+            lines.extend(table(["Image", "Platform", "Image index", "Package URL", "Image inventory"], rows)[:-1])
+            for change in entry["changes"]:
+                lines.extend(_change_lines(change, "####", image=True))
     return "\n".join(lines).rstrip() + "\n"
+
+
+def _change_lines(change, heading, *, image=False):
+    label = "Manual review" if change["reasons"] else "Known fixed package version"
+    lines = ["", f"{heading} {label}: {esc(change['reported_version']) or 'no single recorded version'}", ""]
+    for reason in change["reasons"]:
+        lines.append("- " + REASONS[reason] + ".")
+    for advisory in change["advisories"]:
+        lines.extend(["", "Advisory: " + ", ".join(map(esc, advisory["ids"])), ""])
+        rows = ((esc(f["producer"] + "/" + f["rule"]), esc(f["severity"]) + " / " + esc(f["original_severity"]),
+                 "yes" if f["suppressed"] else "no", esc(f.get("fixed_version")) or "—",
+                 esc(f.get("image_digest")) if image else esc(f["path"]),
+                 esc(f["fingerprint"]), esc(f["group_id"]), ", ".join(map(esc, f["inputs"])))
+                for f in advisory["findings"])
+        lines.extend(table(["Finding", "Severity / producer", "Suppressed", "Recorded fix",
+                            "Image" if image else "Location", "Fingerprint", "Correlation group", "Report inputs"],
+                           rows))
+    return lines

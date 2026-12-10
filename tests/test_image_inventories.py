@@ -18,13 +18,18 @@ from test_image_config import _bytes, _layout, _tar, write_image_archive
 from test_image_platforms import multi_platform_layout
 
 from crab_risk_scan import engines, integrity, pipeline, policy, reports, sbom, triage
+from crab_risk_scan.reports import remediation
+from crab_risk_scan.reports.remediation_graph import image_scope, package_scope
 from crab_risk_scan.__main__ import main
 from crab_risk_scan.evidence import fingerprint, purl_identity
 from crab_risk_scan.pipeline import ScanOptions
 
 try:
     from test_reports import validate
+    from test_remediation import VALIDATOR as WORK_VALIDATOR
 except ImportError:  # The production scanner image omits the development validator.
+    WORK_VALIDATOR = None
+
     def validate(report):
         return report
 
@@ -697,6 +702,191 @@ class PlatformTests(Fixture):
             str(self.repo), "--engines", "none", "--image-archive", str(path), "--image-sbom",
             "--image-platform", "all"]))
         self.assertEqual((options.image_sbom_formats, options.sbom_formats), (["cyclonedx-json"], []))
+
+
+# One deb release in both images, each spelled with its own platform's arch and Trivy's distro point release.
+LIBZ = {arch: ("CVE-2099-0007", "os-pkgs", "debian", "libz", "1.2",
+               f"pkg:deb/debian/libz@1.2?arch={arch}&distro=debian-12.4") for arch in ("amd64", "arm64")}
+# An advisory for a package that the amd64 SBOM does not list.
+LIBQUX = ("CVE-2099-0008", "os-pkgs", "debian", "libqux", "0.1",
+          "pkg:deb/debian/libqux@0.1?arch=amd64&distro=debian-12.4")
+
+
+class RemediationTests(Fixture):
+    """remediation --images: image package advisories grouped by package release across images (#87)."""
+
+    def setUp(self):
+        super().setUp()
+        trivy = {"amd64": TRIVY["amd64"] + [LIBZ["amd64"], LIBQUX], "arm64": TRIVY["arm64"] + [LIBZ["arm64"]]}
+        syft = {arch: SYFT[arch] + [("libz", "1.2", f"pkg:deb/debian/libz@1.2?arch={arch}&distro=debian-12", [])]
+                for arch in ("amd64", "arm64")}
+        for table, value in ((TRIVY, trivy), (SYFT, syft)):
+            patcher = mock.patch.dict(table, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def work(self, report, **options):
+        doc = remediation.worklist(report, [], **options)
+        if WORK_VALIDATOR is not None:
+            WORK_VALIDATOR.validate(doc)
+        return doc
+
+    def entries(self, doc):
+        return {(entry["package"]["name"], entry["package"]["version"]): entry for entry in doc["image_packages"]}
+
+    def test_remediation_groups_image_upgrades(self):
+        with self.fakes():
+            report = validate(self.execute().report)
+        amd64, arm64 = self.archives["amd64"][1], self.archives["arm64"][1]
+        doc = self.work(report, images=True)
+        entries = self.entries(doc)
+        self.assertEqual(sorted(entries), [("libbar", "2.0"), ("libbaz", "3.0"), ("libfoo", "1.0"), ("libqux", "0.1"),
+                                           ("libz", "1.2"), ("six", "1.15.0"), ("six", "1.16.0"), ("widget", "1.0.0")])
+        self.assertEqual(len(doc["image_packages"]), len(entries))
+        self.assertEqual(doc["packages"], [])  # image findings stay outside the manifest worklist
+
+        # One package release in two images: one entry, both platforms, one Trivy change for manual review.
+        widget = entries[("widget", "1.0.0")]
+        self.assertEqual(widget["images"], [
+            {"image_digest": amd64, "platform": "linux/amd64", "purl": WIDGET, "inventory": "matched"},
+            {"image_digest": arm64, "platform": "linux/arm64", "purl": WIDGET, "inventory": "matched"}])
+        change, = widget["changes"]
+        self.assertEqual((change["status"], change["reported_version"], change["reasons"]),
+                         ("manual_review", "1.0.1", ["trivy_release_line_unknown"]))
+        advisory, = change["advisories"]
+        self.assertEqual(advisory["ids"], ["CVE-2099-0001"])
+        own = {hit["fingerprint"]: hit["image_digest"] for hit in hits(report, "CVE-2099-0001")}
+        self.assertEqual({f["fingerprint"]: f["image_digest"] for f in advisory["findings"]}, own)
+        self.assertEqual(sorted(own.values()), sorted([amd64, arm64]))
+
+        # Arch-qualified OS package URLs of one release: one entry, each image keeps its own package URL.
+        libz = entries[("libz", "1.2")]
+        self.assertEqual([(image["image_digest"], image["purl"], image["inventory"]) for image in libz["images"]],
+                         sorted([(amd64, LIBZ["amd64"][5], "matched"), (arm64, LIBZ["arm64"][5], "matched")]))
+        self.assertEqual(len(libz["changes"]), 1)
+
+        # Versions differ: two entries. Ambiguous and unmatched joins are reported, never as matched.
+        self.assertEqual([image["image_digest"] for image in entries[("six", "1.15.0")]["images"]], [amd64])
+        self.assertEqual([image["image_digest"] for image in entries[("six", "1.16.0")]["images"]], [arm64])
+        self.assertEqual([image["inventory"] for image in entries[("libfoo", "1.0")]["images"]],
+                         ["ambiguous_component"])
+        self.assertEqual([image["inventory"] for image in entries[("libqux", "0.1")]["images"]],
+                         ["unmatched_component"])
+
+        # Without --images the document has no image section, exactly as before.
+        plain = self.work(report)
+        self.assertNotIn("image_packages", plain)
+        self.assertEqual(plain, {key: value for key, value in doc.items() if key != "image_packages"})
+        self.assertNotIn("Container image packages", remediation.markdown(plain))
+
+        # Saved report through the CLI, in both formats.
+        saved = self.base / "report.json"
+        saved.write_text(json.dumps(report), encoding="utf-8")
+
+        def export(*extra):
+            output = self.base / "work.out"
+            status, stdout, stderr = self.cli("remediation", saved, *extra, "--output", output)
+            self.assertEqual((status, stdout), (0, ""), stderr)
+            self.assertNotIn(CANARY, stderr)
+            return output.read_text(encoding="utf-8")
+
+        self.assertEqual(json.loads(export("--images")), doc)
+        text = export("--images", "--format", "markdown")
+        self.assertIn("## Container image packages", text)
+        self.assertIn(f"| {amd64} | linux/amd64 | — | pkg:deb/debian/libz\\@1.2?arch=amd64&amp;distro=debian-12.4 "
+                      "| matched |", text)
+        self.assertIn("| ambiguous component |", text)
+        self.assertNotIn(CANARY, text)
+        self.assertNotIn("image_packages", json.loads(export()))
+
+    def test_inventory_status_without_or_with_a_legacy_inventory(self):
+        # A failed image inventory leaves that image's findings without inventory evidence.
+        with self.fakes(fail={"arm64"}):
+            report = validate(self.execute().report)
+        widget = self.entries(self.work(report, images=True))[("widget", "1.0.0")]
+        self.assertEqual(sorted((image["platform"], image["inventory"]) for image in widget["images"]),
+                         [("linux/amd64", "matched"), ("linux/arm64", "not_supplied")])
+
+        # Without any SBOM, the platform still comes from image_archives.
+        with self.fakes():
+            report = validate(pipeline.execute(ScanOptions(self.repo, engines="trivy-image", image_archive=self.paths(),
+                                                           cache_dir=self.cache)).report)
+        self.assertNotIn("image_inventories", report)
+        widget = self.entries(self.work(report, images=True))[("widget", "1.0.0")]
+        self.assertEqual(sorted((image["platform"], image["inventory"]) for image in widget["images"]),
+                         [("linux/amd64", "not_supplied"), ("linux/arm64", "not_supplied")])
+
+        # The single-image SBOM (legacy --image-sbom) is that image's inventory; it records no ambiguity.
+        with self.fakes():
+            report = validate(pipeline.execute(ScanOptions(
+                self.repo, engines="trivy-image", image_archive=self.paths("amd64"), image_sbom=True,
+                sbom_formats=["cyclonedx-json"], cache_dir=self.cache)).report)
+        self.assertEqual(report["inventory"]["image_digest"], self.archives["amd64"][1])
+        entries = self.entries(self.work(report, images=True))
+        self.assertEqual([image["inventory"] for image in entries[("widget", "1.0.0")]["images"]], ["matched"])
+        self.assertEqual([image["inventory"] for image in entries[("libqux", "0.1")]["images"]],
+                         ["unmatched_component"])
+
+    def test_index_digest_and_precedence(self):
+        path = self.base / "index.tar"
+        digests = multi_platform_layout(path, missing=False)
+        with self.fakes():
+            report = validate(pipeline.execute(ScanOptions(
+                self.repo, engines="trivy-image", image_archive=[path], image_platforms=["all"], image_sbom=True,
+                image_sbom_formats=["cyclonedx-json"], cache_dir=self.cache)).report)
+        widget = self.entries(self.work(report, images=True))[("widget", "1.0.0")]
+        self.assertEqual([(image["image_digest"], image.get("index_digest")) for image in widget["images"]],
+                         sorted([(digests["amd64"], digests["index"]), (digests["arm64"], digests["index"])]))
+
+        # Two findings of one image and package URL that joined differently: the least certain join is shown.
+        crafted = copy.deepcopy(report)
+        hit = next(h for h in crafted["findings"]
+                   if h["rule"] == "CVE-2099-0001" and h["image_digest"] == digests["amd64"])
+        twin = dict(copy.deepcopy(hit), fingerprint="f" * 64, rule="CVE-2099-0009", inventory_components=[])
+        crafted["findings"].append(twin)
+        row = next(r for r in crafted["image_inventories"] if r["image_digest"] == digests["amd64"])
+        row["ambiguous_findings"] = [twin["fingerprint"]]
+        widget = self.entries(self.work(crafted, images=True))[("widget", "1.0.0")]
+        self.assertEqual([(image["image_digest"], image["inventory"]) for image in widget["images"]],
+                         sorted([(digests["amd64"], "ambiguous_component"), (digests["arm64"], "matched")]))
+
+    def test_markdown_escapes_image_cells(self):
+        with self.fakes():
+            report = validate(self.execute().report)
+        for row in report["image_inventories"] + report["image_archives"]:
+            row["platform"] = "linux/amd64|<b>@x</b>"
+        text = remediation.markdown(self.work(report, images=True))
+        self.assertNotIn("<b>", text)
+        self.assertIn("linux/amd64\\|&lt;b&gt;\\@x&lt;/b&gt;", text)
+        # --images on a report without image package advisories says so.
+        report["findings"] = [hit for hit in report["findings"] if "image_digest" not in hit]
+        doc = self.work(report, images=True)
+        self.assertEqual(doc["image_packages"], [])
+        self.assertIn("## Container image packages", remediation.markdown(doc))
+        self.assertIn("No container image package advisories in the report.", remediation.markdown(doc))
+
+    def test_image_scope(self):
+        def package(purl, version="1.2", ecosystem="debian", name="libz"):
+            return {"ecosystem": ecosystem, "name": name, "version": version, "purl": purl}
+
+        amd64 = package("pkg:deb/debian/libz@1.2?arch=amd64&distro=debian-12.4")
+        arm64 = package("pkg:deb/debian/libz@1.2?distro=debian-12.5&arch=arm64")
+        self.assertNotEqual(package_scope(amd64), package_scope(arm64))
+        self.assertEqual(image_scope(amd64), image_scope(arm64))
+        self.assertEqual(image_scope(amd64), image_scope(package("pkg:deb/debian/libz@1.2")))
+        # Other qualifiers, versions and subpaths still distinguish packages.
+        for other in (package("pkg:deb/debian/libz@1.2?arch=amd64&epoch=1"),
+                      package("pkg:deb/debian/libz@1.3", "1.3"), package("pkg:deb/debian/libz@1.2#lib"),
+                      package("pkg:deb/ubuntu/libz@1.2")):
+            with self.subTest(other=other["purl"]):
+                self.assertNotEqual(image_scope(amd64), image_scope(other))
+        self.assertEqual(image_scope(package("pkg:rpm/redhat/libz@1.2?arch=x86_64&epoch=1", ecosystem="redhat")),
+                         image_scope(package("pkg:rpm/redhat/libz@1.2?arch=aarch64&epoch=1", ecosystem="redhat")))
+        # Without a valid package URL the scope stays exact.
+        for opaque in (package(None), package("pkg:deb/debian/libz@9.9?arch=amd64")):
+            with self.subTest(purl=opaque["purl"]):
+                self.assertEqual(image_scope(opaque), package_scope(opaque))
+                self.assertEqual(image_scope(opaque)[0], "opaque")
 
 
 if __name__ == "__main__":
