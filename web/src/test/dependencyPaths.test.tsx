@@ -66,6 +66,26 @@ describe("finding detail dependency paths", () => {
     expect(within(section()).queryByRole("list")).not.toBeInTheDocument();
   });
 
+  it("explains lockfile statuses without a list", () => {
+    renderDetail({ status: "unsupported_manifest", paths: [] });
+    expect(section()).toHaveTextContent("CRAB derives no dependency graph from this kind of manifest");
+    expect(within(section()).queryByRole("list")).not.toBeInTheDocument();
+  });
+
+  it("says when the lockfile could not be read", () => {
+    renderDetail({ status: "unreadable_manifest", paths: [] });
+    expect(section()).toHaveTextContent("The manifest's lockfile could not be read from the checkout");
+  });
+
+  it("lists lockfile paths with install locations as titles", () => {
+    const root = { ref: ".", name: "app", version: "1.0.0" };
+    const nested = { ref: "node_modules/b/node_modules/widget", name: "widget", version: "2.0.0" };
+    renderDetail({ status: "available", paths: [[root, { ref: "node_modules/b", name: "b", version: "1.0.0" }, nested]] });
+    const item = within(section()).getByRole("listitem");
+    expect(item).toHaveTextContent("app@1.0.0 → b@1.0.0 → widget@2.0.0");
+    expect(within(item).getByText("widget@2.0.0")).toHaveAttribute("title", "node_modules/b/node_modules/widget");
+  });
+
   it("shows an unknown status token as plain text", () => {
     renderDetail({ status: "<b>future_status</b>", paths: [] });
     expect(within(section()).getByText("<b>future_status</b>")).toBeInTheDocument();
