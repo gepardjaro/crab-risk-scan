@@ -169,7 +169,10 @@ REGISTRY = {"replay": ReplayProvider}
 # Remote providers (#61-#66) by name: (module, class), imported on first use.
 REMOTE = {"openai": ("crab_risk_scan.analysis.remote.openai", "OpenAIProvider"),
           "anthropic": ("crab_risk_scan.analysis.remote.anthropic", "AnthropicProvider"),
-          "gemini": ("crab_risk_scan.analysis.remote.gemini", "GeminiProvider")}
+          "gemini": ("crab_risk_scan.analysis.remote.gemini", "GeminiProvider"),
+          "litellm": ("crab_risk_scan.analysis.remote.litellm", "LiteLLMProvider"),
+          "openrouter": ("crab_risk_scan.analysis.remote.openrouter", "OpenRouterProvider"),
+          "chatgpt": ("crab_risk_scan.analysis.remote.chatgpt", "ChatGPTProvider")}
 
 
 def provider_class(name):

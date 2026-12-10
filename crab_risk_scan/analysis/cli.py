@@ -390,3 +390,56 @@ def add_cli(subparsers):
     show.add_argument("--output", type=Path, metavar="FILE",
                       help="write the view atomically instead of printing it; it contains model text")
     show.set_defaults(handler=run_show)
+    _chatgpt(commands)
+
+
+def run_chatgpt(args):
+    """`analysis chatgpt ...`: the handlers live in the chatgpt package, imported only when such a command runs."""
+    from .chatgpt import commands
+    return commands.run(args)
+
+
+def sign_in_timeout(value):
+    try:
+        seconds = int(value)
+    except ValueError:
+        seconds = 0
+    if not 10 <= seconds <= 3600:
+        raise argparse.ArgumentTypeError("expected 10 to 3600 seconds")
+    return seconds
+
+
+def _chatgpt(commands):
+    """`analysis chatgpt sign-in|sign-out|status`: the accounts behind the `chatgpt` provider (#66)."""
+    chatgpt = commands.add_parser(
+        "chatgpt", help="Sign in with ChatGPT to use a ChatGPT plan with the chatgpt analysis provider",
+        description="Manage the ChatGPT accounts that the chatgpt analysis provider uses. Eligible ChatGPT plans "
+                    "pay for those requests instead of metered API billing.")
+    verbs = chatgpt.add_subparsers(dest="chatgpt_command", required=True, metavar="{sign-in,sign-out,status}")
+    sign_in = verbs.add_parser(
+        "sign-in", help="sign in with ChatGPT in the system browser",
+        description="Open the system browser to sign in with ChatGPT and allow CRAB to use your ChatGPT plan. The "
+                    "first sign-in registers CRAB for your account; later sign-ins renew the saved account.")
+    which = sign_in.add_mutually_exclusive_group()
+    which.add_argument("--add-account", action="store_true",
+                       help="register another ChatGPT account or workspace instead of renewing the active one")
+    which.add_argument("--account", metavar="ACCOUNT",
+                       help="sign in again to this saved account (an e-mail or label shown by `status`)")
+    sign_in.add_argument("--reconsent", action="store_true",
+                         help="ask for consent again, for example to enable ChatGPT plan usage after declining it")
+    sign_in.add_argument("--timeout", type=sign_in_timeout, default=300, metavar="SECONDS",
+                         help="how long to wait for the browser sign-in (default 300)")
+    sign_out = verbs.add_parser(
+        "sign-out", help="revoke the saved session and remove its tokens",
+        description="Revoke the renewable session with OpenAI and remove the tokens from this computer. The "
+                    "registration and this computer's host id are kept for a later sign-in.")
+    sign_out.add_argument("--account", metavar="ACCOUNT", help="sign out of this saved account (default: active)")
+    status = verbs.add_parser("status", help="show the saved ChatGPT accounts",
+                              description="Show the saved ChatGPT accounts, the active one, whether ChatGPT plan "
+                                          "usage is enabled and when the access token expires.")
+    status.add_argument("--models", action="store_true",
+                        help="also list the models available to the active account (contacts OpenAI)")
+    for verb in (sign_in, sign_out, status):
+        verb.add_argument("--network-policy", type=Path, action="append", default=[], metavar="FILE",
+                          help="network policy that restricts the connections to OpenAI (repeatable)")
+        verb.set_defaults(handler=run_chatgpt)
