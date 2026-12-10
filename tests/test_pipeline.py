@@ -173,6 +173,49 @@ class OutputTests(Folder):
         self.assertEqual(run.returncode, 2)
         self.assertIn("unknown engine", run.stderr)
 
+    def test_rejected_image_options_exit_2_without_outputs(self):
+        # Deterministic: the default is offline and execute() refuses these before any engine runs.
+        invalid = self.base / "invalid.json"
+        invalid.write_text("[]", encoding="utf-8")
+        archive = self.base / "image.tar"  # never created: the lifecycle file is refused before it is opened
+        cases = [
+            (("--image-secrets",), "--image-secrets requires at least one local image archive"),
+            (("--image-lifecycle", invalid), "--image-lifecycle requires at least one local image archive"),
+            (("--image-archive", archive, "--image-lifecycle", invalid),
+             "invalid lifecycle data (use a trusted file outside the checkout)"),
+            (("--image-reference-policy", invalid),
+             "invalid image reference policy (use a trusted file outside the checkout)"),
+        ]
+        single, out = self.base / "single.json", self.base / "out"
+        for flags, message in cases:
+            with self.subTest(flags=flags[0::2]):
+                run = cli("scan", DEMO, "--engines", "none", *flags, "--output", single, "--output-dir", out)
+                self.assertEqual(run.returncode, 2, run.stderr)
+                self.assertEqual(run.stdout, "")
+                self.assertNotIn("Traceback", run.stderr)
+                self.assertEqual(run.stderr, f"crab-risk-scan scan: error: {message}\n")
+                self.assertFalse(single.exists())
+                self.assertFalse(out.exists())
+
+    def test_execute_error_is_one_plain_line(self):
+        from crab_risk_scan.__main__ import main
+
+        class Detail(ValueError):
+            pass
+
+        cases = [
+            (ValueError("##[error]bad\nnext"), "crab-risk-scan scan: error: # #[error]bad?next\n"),
+            # A subclass may carry input-derived text, so only its class name is shown.
+            (Detail("private_canary"), "crab-risk-scan scan: error: Detail\n"),
+        ]
+        for error, expected in cases:
+            with self.subTest(error=type(error).__name__):
+                stderr = io.StringIO()
+                with mock.patch.object(pipeline, "execute", side_effect=error), contextlib.redirect_stderr(stderr):
+                    self.assertEqual(main(["scan", str(DEMO), "--engines", "none"]), 2)
+                self.assertEqual(stderr.getvalue(), expected)
+                self.assertNotIn("private_canary", stderr.getvalue())
+
     def test_osv_selects_osv_scanner(self):
         # The engine path does not exist, so the selected engine fails whatever is installed on the host.
         target = self.base / "repo"

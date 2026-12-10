@@ -71,6 +71,12 @@ class ServerCase(unittest.TestCase):
         headers = {"Authorization": f"Bearer {token}"} if token else {}
         return self.client.request(method, "/api/v1" + path, headers=headers, **kwargs)
 
+    def raw_post(self, path, body, token=None):
+        """POST `body` as ASCII JSON, so lone surrogates travel as \\udXXX escapes; httpx's json= cannot."""
+        return self.client.post("/api/v1" + path, content=json.dumps(body).encode("ascii"),
+                                headers={"Authorization": f"Bearer {token or self.admin}",
+                                         "content-type": "application/json"})
+
     def ok(self, method, path, token=None, status=200, **kwargs):
         response = self.call(method, path, token, **kwargs)
         self.assertEqual(response.status_code, status, response.text)
@@ -463,6 +469,53 @@ class UploadTests(ServerCase):
         self.assertEqual(raw.status_code, 400)
         self.assertEqual(self.ok("GET", "/projects/demo/scans")["total"], 0)
 
+    def test_lone_surrogates_are_rejected_without_echo(self):
+        # JSON's \ud800 escape decodes to a lone surrogate that UTF-8 cannot encode.
+        report_detail = "report contains a lone surrogate escape, which is not valid Unicode"
+
+        def report_with(change):
+            report = fixture()
+            change(report)
+            return {"report": report}
+
+        cases = {
+            "high surrogate": (report_with(lambda r: r["findings"][0].update(message=CANARY + "\ud800")),
+                               report_detail),
+            "low surrogate": (report_with(lambda r: r["findings"][0].update(path=CANARY + "\udc80")), report_detail),
+            "nested key": (report_with(lambda r: r["findings"][0].update({CANARY + "\ud800": 1})), report_detail),
+            "sbom": ({"report": fixture(), "sbom": {
+                "bomFormat": "CycloneDX", "specVersion": "1.5",
+                "components": [{"type": "library", "name": CANARY + "\udfff"}]}},
+                "sbom contains a lone surrogate escape, which is not valid Unicode"),
+            "ci platform": ({"report": fixture(), "ci": {"platform": CANARY + "\ud800"}},
+                            "ci.platform must be valid Unicode"),
+            "ci run url": ({"report": fixture(), "ci": {"run_url": "https://example.com/run\ud800" + CANARY}},
+                           "ci.run_url must be valid Unicode"),
+            "body key": ({"report": fixture(), CANARY + "\ud800": 1},
+                         "request body field names must be valid Unicode"),
+        }
+        for name, (body, detail) in cases.items():
+            with self.subTest(name):
+                response = self.raw_post("/projects/demo/scans", body)
+                self.assertEqual((response.status_code, response.json()), (422, {"detail": detail}))
+                self.assertNotIn(CANARY, response.text)
+        self.assertEqual(self.ok("GET", "/projects/demo/scans")["total"], 0)
+
+    def test_escaped_surrogate_pair_is_accepted(self):
+        report = fixture()
+        report["findings"][0]["message"] = "x\U0001F600y"
+        response = self.raw_post("/projects/demo/scans", {"report": report})
+        self.assertIn("\\ud83d\\ude00", json.dumps(report))
+        self.assertEqual(response.status_code, 201, response.text)
+        findings = self.ok("GET", f"/scans/{response.json()['id']}/findings")["items"]
+        self.assertIn("x\U0001F600y", [finding["message"] for finding in findings])
+
+    def test_lone_surrogate_helpers(self):
+        with self.assertRaises(service.ApiError) as raised:
+            service.check_document_size("report", {"a": "\ud800"}, 10 ** 6)
+        self.assertEqual(raised.exception.status, 422)
+        self.assertEqual(service.bounded_log("a\udc80"), "a?")
+
     def test_report_larger_than_32_mib_is_rejected(self):
         self.assertEqual(self.settings.upload_limit, 32 * 1024 * 1024)
         report = fixture()
@@ -814,6 +867,38 @@ class JobTests(ServerCase):
         self.assertEqual(queue["total"], 2)
         self.assertEqual(self.ok("GET", "/projects/demo/jobs")["total"], 3)
         self.assertEqual(self.call("GET", "/jobs?status=bogus").status_code, 422)
+
+    def test_complete_rejects_lone_surrogates_and_fails_the_job(self):
+        report = fixture()
+        report["findings"][0]["message"] = CANARY + "\ud800"
+        sbom = {"bomFormat": "CycloneDX", "specVersion": "1.5",
+                "components": [{"type": "library", "name": CANARY + "\udfff"}]}
+        cases = {"report": ({"report": report}, "report"),
+                 "sbom": ({"report": fixture(), "sbom": sbom}, "sbom")}
+        for name, (body, document) in cases.items():
+            with self.subTest(name):
+                job = self.job()
+                self.assertEqual(self.claim()["job"]["id"], job["id"])
+                detail = f"{document} contains a lone surrogate escape, which is not valid Unicode"
+                response = self.raw_post(f"/jobs/{job['id']}/complete", {**body, "worker": "w1"}, self.worker)
+                self.assertEqual((response.status_code, response.json()), (422, {"detail": detail}))
+                self.assertNotIn(CANARY, response.text)
+                stored = self.ok("GET", f"/jobs/{job['id']}")
+                self.assertEqual((stored["status"], stored["error"]),
+                                 ("failed", f"worker returned an unusable report: {detail}"))
+                self.assertNotIn(CANARY, stored["error"])
+                self.assertNotIn(CANARY, stored.get("log") or "")
+        self.assertEqual(self.ok("GET", "/projects/demo/scans")["total"], 0)
+
+    def test_complete_replaces_lone_surrogates_in_the_log(self):
+        job = self.job()
+        self.claim()
+        response = self.raw_post(f"/jobs/{job['id']}/complete",
+                                 {"report": fixture(), "log": "done\ud800", "worker": "w1"}, self.worker)
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertIsInstance(response.json()["scan_id"], int)
+        stored = self.ok("GET", f"/jobs/{job['id']}")
+        self.assertEqual((stored["status"], stored["log"]), ("succeeded", "done?"))
 
     def test_results_for_a_cancelled_job_are_refused_as_cancelled(self):
         job = self.job()

@@ -1,6 +1,7 @@
 """Trusted built-in rules. Each check receives text, never a running application."""
 import ast
 import re
+import warnings
 from dataclasses import dataclass
 
 
@@ -16,7 +17,10 @@ class Hit:
 
 
 def python_tls(source):
-    tree = ast.parse(source)
+    # Invalid escapes warn with the offending source text; warnings must not reach stderr.
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        tree = ast.parse(source)
     for node in ast.walk(tree):
         if not isinstance(node, ast.Call) or not isinstance(node.func, ast.Attribute):
             continue

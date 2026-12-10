@@ -693,7 +693,10 @@ def execute(options):
     """Run built-in checks, engines and imports for one snapshot and evaluate the policy.
 
     Raises netpolicy.PolicyError or PolicyDenied (both ValueError) before any engine starts when
-    the network policy is invalid or refuses an online scan."""
+    the network policy is invalid or refuses an online scan. Raises plain ValueError with a fixed message,
+    before any engine starts, for --image-secrets or --image-lifecycle without a local archive and for an
+    invalid or untrusted lifecycle or image reference policy file. Callers show only a plain ValueError's
+    message to users."""
     if options.image_secrets and not options.image_archive:
         raise ValueError("--image-secrets requires at least one local image archive")
     if options.image_lifecycle is not None:

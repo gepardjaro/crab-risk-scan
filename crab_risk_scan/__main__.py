@@ -41,7 +41,12 @@ def run_scan(args):
         options = pipeline.options_from_args(args)
     except ValueError as exc:
         return fail("scan", exc)
-    result = pipeline.execute(options)
+    try:
+        result = pipeline.execute(options)
+    except ValueError as exc:
+        # Refused input. Like `ci`, echo only a plain ValueError's fixed message;
+        # subclasses may carry input-derived text.
+        return fail("scan", runner.plain(str(exc) if type(exc) is ValueError else type(exc).__name__))
     try:
         pipeline.write_scan_outputs(result, args)
     except (OSError, ValueError) as exc:

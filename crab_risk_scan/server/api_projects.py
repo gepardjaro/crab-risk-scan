@@ -112,6 +112,9 @@ def parse_json(body):
         raise ApiError(400, "request body must be JSON") from None
     if not isinstance(data, dict):
         raise ApiError(422, "request body must be a JSON object")
+    # Checked before any message that names unknown fields, so a lone surrogate key is never echoed.
+    if not all(service.unicode_text(name) for name in data):
+        raise ApiError(422, "request body field names must be valid Unicode")
     return data
 
 

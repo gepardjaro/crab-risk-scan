@@ -1,3 +1,4 @@
+import ast
 import contextlib
 import importlib.util
 import json
@@ -6,11 +7,16 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import warnings
 from pathlib import Path
 from unittest import mock
 
+from crab_risk_scan import rules
+
 ROOT = Path(__file__).resolve().parents[1]
 SCHEMA = ROOT / "crab_risk_scan/schemas/report-v3.schema.json"
+# The file holds "\d private_canary": an invalid escape (SyntaxWarning on 3.12+, DeprecationWarning on 3.11).
+PY_INVALID_ESCAPE = 'import ssl\nPATTERN = "\\d private_canary"\nctx = ssl._create_unverified_context()\n'
 
 
 def validate(report):
@@ -380,6 +386,34 @@ class ScanTests(unittest.TestCase):
         for exc, reason in cases.items():
             self.assertEqual(parser_error(exc), reason)
             self.assertRegex(reason, re.compile(r"^[\w@.+:/~^!-]{1,256}$", re.ASCII))
+
+    def test_python_tls_parses_without_compiler_warnings(self):
+        with warnings.catch_warnings(record=True) as raw:
+            warnings.simplefilter("always")
+            ast.parse(PY_INVALID_ESCAPE)
+        self.assertTrue(raw)  # The fixture really makes the compiler warn.
+        for action in ("always", "error"):
+            with self.subTest(action=action):
+                with warnings.catch_warnings(record=True) as caught:
+                    warnings.simplefilter(action)
+                    hits = [(h.rule, h.line) for h in rules.python_tls(PY_INVALID_ESCAPE)]
+                self.assertEqual(hits, [("CRAB-PY-001", 3)])
+                self.assertEqual(caught, [])
+
+    def test_scanned_python_warnings_stay_off_stderr(self):
+        (self.root / "app.py").write_text(PY_INVALID_ESCAPE, encoding="utf-8")
+        for wflags in (("-W", "default"), ("-W", "error::SyntaxWarning", "-W", "error::DeprecationWarning")):
+            with self.subTest(wflags=wflags):
+                result = subprocess.run([sys.executable, *wflags, "-m", "crab_risk_scan", "scan", str(self.root),
+                                         "--engines", "none"], capture_output=True, text=True, cwd=ROOT)
+                self.assertEqual(result.returncode, 1, result.stderr + result.stdout[:2000])
+                self.assertEqual(result.stderr, "")
+                self.assertNotIn("private_canary", result.stdout + result.stderr)
+                report = json.loads(result.stdout)
+                self.assertEqual(report["files_scanned"], 1)
+                self.assertEqual(report["errors"], [])
+                self.assertEqual([(f["path"], f["rule"], f["line"]) for f in report["findings"]],
+                                 [("app.py", "CRAB-PY-001", 3)])
 
     def test_engine_commands_handle_stop_signals(self):
         from crab_risk_scan import __main__ as cli
