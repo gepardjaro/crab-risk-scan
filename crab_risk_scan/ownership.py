@@ -261,13 +261,14 @@ def _unsafe(info):
     return stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & _REPARSE_POINT
 
 
-def _safe_read(root, relative):
-    """Bytes of `root/relative`, or None when absent. No link or junction is followed at any level."""
+def _safe_read(root, relative, limit=CODEOWNERS_LIMIT):
+    """At most `limit` + 1 bytes of `root/relative`, or None when absent. No link or junction is followed at
+    any level, and the file must be a single-link regular file."""
     parts = relative.split("/")
     try:
         if _PINNED:
-            return _read_pinned(root, parts)
-        return _read_verified(Path(root), parts)
+            return _read_pinned(root, parts, limit)
+        return _read_verified(Path(root), parts, limit)
     except OSError:
         raise OwnershipError("invalid_codeowners", "the CODEOWNERS file could not be read") from None
 
@@ -293,7 +294,7 @@ def _same(a, b):
     return (a.st_dev, a.st_ino) == (b.st_dev, b.st_ino)
 
 
-def _read_pinned(root, parts):
+def _read_pinned(root, parts, limit):
     # POSIX: each parent stays open, so a component swapped for a link after inspection cannot redirect the walk.
     descriptors = []
     try:
@@ -320,7 +321,7 @@ def _read_pinned(root, parts):
                 raise OwnershipError("invalid_codeowners", _UNUSABLE)
             parent = fd
         with os.fdopen(descriptors.pop(), "rb", buffering=0) as stream:
-            return stream.read(CODEOWNERS_LIMIT + 1)
+            return stream.read(limit + 1)
     finally:
         for fd in descriptors:
             os.close(fd)
@@ -352,7 +353,7 @@ def _plain_path(value):
     return value[4:] if value.startswith("\\\\?\\") else value
 
 
-def _read_verified(root, parts):
+def _read_verified(root, parts, limit):
     # Without dir_fd (Windows) names can be swapped between any check and the open, so the opened handle is the
     # boundary: its final path must be exactly the expected file under the resolved root, and it must still be the
     # inspected single-link regular file. The walk before the open only refuses visible links early.
@@ -371,7 +372,13 @@ def _read_verified(root, parts):
         if (not stat.S_ISREG(opened.st_mode) or opened.st_nlink != 1 or not _same(opened, info)
                 or os.path.normcase(_final_path(stream.fileno())) != expected):
             raise OwnershipError("invalid_codeowners", _UNUSABLE)
-        return stream.read(CODEOWNERS_LIMIT + 1)
+        return stream.read(limit + 1)
+
+
+def read_checkout_file(root, relative, limit):
+    """At most `limit` + 1 bytes of the canonical relative path `relative` inside the checkout `root`, or None
+    when absent. Raises ValueError for a link, junction, special or hard-linked file at any level."""
+    return _safe_read(root, relative, limit)
 
 
 def load_codeowners(value, root):
