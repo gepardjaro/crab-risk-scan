@@ -606,8 +606,73 @@ class PlatformScanTests(Fixture):
                 scope = report["container_coverage"]["image-config"]
                 self.assertEqual((scope["status"], scope["reasons"], scope["targets"]),
                                  ("partial", ["image_platform_missing"], 3))
-                self.assertIn({"producer": "crab", "reason": "image_platform_missing", "input": 1}, report["errors"])
+                self.assertIn({"producer": "crab", "reason": "image_platform_missing"}, report["errors"])
                 self.assertEqual(result.exit_code, 2)
+
+    def test_all_without_a_linux_child_is_incomplete(self):
+        """`all` that selects nothing (no Linux child, or no child at all) must not pass as an empty scan."""
+        def windows(files):
+            return [image(files, "oci", "amd64", [packages_layer(("widget", "1.0.0"))], os_name="windows", user=None)]
+
+        def attestation(files):
+            return [image(files, "oci", "unknown", [b"\0" * 1024], os_name="unknown", user=None,
+                          annotations=ATTESTATION)]
+
+        save = self.base / "windows-save.tar"
+        files, manifest_digest = _layout(None, "windows")
+        manifest = json.loads(files["blobs/sha256/" + manifest_digest[7:]])
+        config, layer = manifest["config"]["digest"][7:], manifest["layers"][0]["digest"][7:]
+        entry = {"Config": config + ".json", "RepoTags": ["demo:1"], "Layers": ["a/layer.tar"]}
+        _tar(save, [("manifest.json", _bytes([entry])), (entry["Config"], files["blobs/sha256/" + config]),
+                    ("a/layer.tar", files["blobs/sha256/" + layer])])
+        cases = {"empty": lambda files: [], "windows": windows, "attestation": attestation}
+        for name, build in cases.items():
+            cases[name] = self.index_layout(build, path=self.base / f"{name}.tar")[:2]
+        cases["docker-save"] = save, None
+        for name, (path, index) in cases.items():
+            with self.subTest(case=name):
+                rows = entries(path, ["all"])
+                expected = {"input": 1, "platform": "all", "status": "unavailable", "requested": "all",
+                            "reason": "image_platform_unavailable"}
+                if index:
+                    expected["index_digest"] = index
+                self.assertEqual(rows[-1], expected)
+                self.assertNotIn("scanned", {row["status"] for row in rows})
+                result = run_scan(self, [path], ["all"])
+                report = validate(result.report)
+                scope = report["container_coverage"]["image-config"]
+                self.assertEqual((scope["status"], scope["reasons"]), ("partial", ["image_platform_unavailable"]))
+                self.assertEqual(report["errors"], [{"producer": "crab", "reason": "image_platform_unavailable"}])
+                self.assertIn(expected, report["image_platforms"])
+                self.assertNotIn("image_archives", report)
+                self.assertEqual(result.exit_code, 2)
+                # The legacy path refuses the same input, so neither path passes silently.
+                self.assertEqual(run_scan(self, [path], []).exit_code, 2)
+        # An entry that is already incomplete is reported on its own, with no extra request entry.
+        digests = multi_platform_layout(self.path)
+        rows = entries(self.path, ["all"], selector=digests["index"])
+        self.assertNotIn("all", {row["platform"] for row in rows})
+
+    def test_platform_errors_do_not_name_an_import(self):
+        """errors[].input is an imports[] position; the archive ordinal stays in image_platforms[].input."""
+        multi_platform_layout(self.path)
+        bandit = self.base / "bandit.json"
+        bandit.write_text(json.dumps({"results": [], "errors": []}), encoding="utf-8")
+        result = run_scan(self, [self.path], ["all"], imports=[("bandit", bandit)])
+        report = validate(result.report)
+        self.assertEqual([(row["input"], row["producer"]) for row in report["imports"]], [(1, "bandit")])
+        crab = [error for error in report["errors"] if error.get("producer") == "crab"]
+        self.assertEqual(crab, [{"producer": "crab", "reason": "image_platform_missing"}])
+        self.assertEqual({row["input"] for row in report["image_platforms"]}, {1})
+        self.assertIn("| image\\_platform\\_missing | crab |  |", reports.render(report, "markdown").decode())
+        self.assertEqual(result.exit_code, 2)
+
+    def test_image_select_help_names_the_index_rule(self):
+        parser = argparse.ArgumentParser()
+        pipeline.add_scan_arguments(parser)
+        text, = [action.help for action in parser._actions if "--image-select" in action.option_strings]
+        self.assertEqual("select one OCI manifest digest (or, with --image-platform, an index digest) or a Docker "
+                      "config digest from an archive", text)
 
     def test_multi_archive_requests_are_per_input(self):
         paths = []

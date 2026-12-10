@@ -807,6 +807,10 @@ def _match(children, platforms):
                 child.entry.requested = "all"
             else:
                 child.entry.status, child.entry.reason = "skipped", "image_platform_unsupported"
+        if all(child.entry.status == "skipped" for child in children):
+            # No Linux child (an empty, Windows-only or attestation-only index): nothing was scanned and no
+            # entry is incomplete, so record the request itself as incomplete rather than pass silently.
+            requests.append(PlatformEntry("all", "unavailable", requested="all", reason="image_platform_unavailable"))
         return requests
     for request in platforms:
         hits = [child for child in known if platform_matches(request, child.entry.platform)]

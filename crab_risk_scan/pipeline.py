@@ -410,7 +410,8 @@ def add_scan_arguments(parser):
     parser.add_argument("--image-archive", type=Path, action="append", metavar="PATH",
                         help="local OCI directory, OCI tar or Docker save tar (repeatable)")
     parser.add_argument("--image-select", type=image_reference, metavar="DIGEST",
-                        help="select one OCI index or manifest digest, or a Docker config digest, from an archive")
+                        help="select one OCI manifest digest (or, with --image-platform, an index digest) or a "
+                             "Docker config digest from an archive")
     parser.add_argument("--image-platform", type=image_platform, action="append", default=[],
                         metavar="OS/ARCH[/VARIANT]|all",
                         help="scan these platforms of each image archive's index (repeatable); all = every Linux "
@@ -672,7 +673,9 @@ def _platform_archive(options, work, local, inputs, ordinal, path, budget, lifec
                     _record(scope, 0, [entry.reason], targets=int(entry.status not in ("unavailable", "ambiguous")))
                     if entry.reason not in reasons:
                         reasons.add(entry.reason)
-                        local["errors"].append({"producer": "crab", "reason": entry.reason, "input": ordinal})
+                        # errors[].input names an imports[] position, so the archive ordinal stays in
+                        # image_platforms[].input.
+                        local["errors"].append({"producer": "crab", "reason": entry.reason})
     except ImageArchiveError as exc:
         _failed_archive(options, local, ordinal, exc.reason)
 
