@@ -9,6 +9,7 @@ from .evidence import INVALID, LEVELS, array, load_json, mapping, network_path, 
 from .policy import exit_status, reevaluate
 from .reports import UnsafeOutputError, atomic_write
 from .sbom import SBOM_FORMATS, SbomError, generate
+from .triage import validate_image_inventories
 from .server import cli as server_cli
 
 REPORT_LIMIT = 64 * 1024 * 1024
@@ -67,6 +68,8 @@ def load_report(path):
     for finding in array(report["findings"]):
         if "data_flow" in mapping(finding):
             validate_saved_flow(finding["data_flow"])
+    # Re-evaluation links findings to image inventory rows: refuse rows it could not read.
+    validate_image_inventories(report)
     return report
 
 
@@ -97,7 +100,7 @@ def run_remediation(args):
         report = load_report(args.report)
         if not report_validator().is_valid(report):
             return fail("remediation", "invalid schema-3 report")
-        work = remediation.worklist(report, args.inventory)
+        work = remediation.worklist(report, args.inventory, images=args.images)
         content = remediation.markdown(work) if args.format == "markdown" else json.dumps(work, indent=2) + "\n"
         data = content.encode("utf-8")
     except INVALID:
@@ -225,6 +228,8 @@ def build_parser():
     work.add_argument("--output", type=Path, help="write the worklist atomically instead of printing it")
     work.add_argument("--inventory", nargs=2, action="append", default=[], metavar=("MANIFEST", "BOM.json"),
                       help="add dependency paths from this manifest's local CycloneDX graph (repeatable)")
+    work.add_argument("--images", action="store_true",
+                      help="also group image package advisories by package release across images and platforms")
     work.set_defaults(handler=run_remediation)
 
     gate = sub.add_parser("gate", help="re-evaluate the policy of a saved report; prints the policy result")

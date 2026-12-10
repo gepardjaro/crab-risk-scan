@@ -19,8 +19,9 @@
 #
 # Secrets: tokenVariable and credentialKeyVariable name pipeline secret variables (default CRAB_TOKEN and
 # CRAB_CREDENTIAL_KEY). Without a credential key (64 hexadecimal characters, the same for all scans of a
-# project, including CRAB server workers) credential findings (secrets and Bandit B105, B106, B107) get
-# no credential identity, so exceptions cannot suppress them, offline and connected.
+# project, including CRAB server workers) credential findings (secrets and Bandit B105, B106, B107; this
+# template does not pass --dockerfile-build-checks, whose crab/CRAB-BUILD-002 is also one) get no
+# credential identity, so exceptions cannot suppress them, offline and connected.
 
 parameters:
   - name: path

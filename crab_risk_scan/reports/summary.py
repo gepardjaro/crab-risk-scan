@@ -531,6 +531,20 @@ def metadata(report, generated_at=None):
     }
 
 
+def platform_rows(report):
+    """One row per `image_platforms` entry; scanned rows count the unsuppressed findings of their image."""
+    rows = []
+    for entry in report.get("image_platforms") or ():
+        findings = None
+        if entry.get("status") == "scanned":
+            findings = sum(1 for hit in report.get("findings", [])
+                           if hit.get("image_digest") == entry.get("image_digest") and not hit.get("suppressed"))
+        rows.append({"input": entry.get("input"), "platform": entry.get("platform"), "status": entry.get("status"),
+                     "reason": entry.get("reason"), "image_digest": entry.get("image_digest"),
+                     "index_digest": entry.get("index_digest"), "findings": findings})
+    return rows
+
+
 def build(report, generated_at=None):
     """Everything the renderers share, computed once."""
     return {
@@ -543,6 +557,7 @@ def build(report, generated_at=None):
         "input_count": len(report["imports"]),
         "frameworks": list(framework_rows(report["imports"])),
         "coverage_complete": coverage_complete(report),
+        "platforms": platform_rows(report),
         "posture": posture(report),
         "top": top_risks(report),
         "recommendations": recommendations(report),

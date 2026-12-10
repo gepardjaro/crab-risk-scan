@@ -303,6 +303,75 @@ class ContainerScanTests(unittest.TestCase):
             self.assertTrue(hits[0]["inventory_components"])
             self.assertEqual(report["image_archives"][0]["packages"], "complete")
 
+    @unittest.skipUnless(os.getenv("CRAB_ENGINE_DIR") and os.getenv("CRAB_CACHE_DIR"), "requires Trivy DB and Syft")
+    def test_offline_per_image_inventories(self):
+        """#87: one real Syft inventory per platform, each linked only to its own image's advisories."""
+        from test_image_platforms import multi_platform_layout
+
+        digests = multi_platform_layout(self.archive, real_packages=True, missing=False)
+        for report in self.commands(1, "--image-archive", self.archive, "--image-platform", "all", "--image-sbom",
+                                    "--image-sbom-format", "spdx-json", engines="trivy-image"):
+            self.assertNotIn("inventory", report)
+            rows = {row["image_digest"]: row for row in report["image_inventories"]}
+            self.assertEqual(sorted(rows), sorted([digests["amd64"], digests["arm64"]]))
+            image_of = {hit["fingerprint"]: hit["image_digest"] for hit in report["findings"]}
+            for digest, row in rows.items():
+                self.assertEqual((row["status"], row["index_digest"]), ("complete", digests["index"]))
+                self.assertTrue(row["tool"]["version"])
+                # Every fingerprint a row's components carry belongs to a finding of that row's image.
+                for item in row["components"]:
+                    for fingerprint in item["observations"] + item["ambiguous_observations"]:
+                        self.assertEqual(image_of.get(fingerprint), digest)
+                hit, = [h for h in report["findings"] if h["rule"] == "CVE-2018-18074" and h["image_digest"] == digest]
+                self.assertTrue(hit["inventory_components"])
+                for position in hit["inventory_components"]:
+                    self.assertIn(hit["fingerprint"], row["components"][position]["observations"])
+            # urllib3 is installed only in the arm64 image: its advisories never reach the amd64 row.
+            urllib3 = [hit for hit in report["findings"] if (hit.get("package") or {}).get("name") == "urllib3"]
+            self.assertTrue(urllib3)
+            self.assertEqual({hit["image_digest"] for hit in urllib3}, {digests["arm64"]})
+            self.assertTrue(all(hit["inventory_components"] for hit in urllib3))
+            amd64 = rows[digests["amd64"]]
+            self.assertFalse([item for item in amd64["components"] if item["name"] == "urllib3"])
+            amd64_fingerprints = {fp for item in amd64["components"]
+                                  for fp in item["observations"] + item["ambiguous_observations"]}
+            self.assertFalse(amd64_fingerprints & {hit["fingerprint"] for hit in urllib3})
+            self.assertTrue((self.work / "scan" / f"sbom-image-{digests['amd64'][7:]}.spdx.json").exists())
+
+    def test_multi_platform_index_scan_and_ci(self):
+        from test_image_platforms import multi_platform_layout
+
+        clean = multi_platform_layout(self.archive, missing=False)
+        self.dockerfile.write_text(f"FROM --platform=linux/arm64 app@{clean['index']}\nUSER 1000\n")
+        both = ("--image-archive", self.archive, "--image-platform", "linux/amd64", "--image-platform", "linux/arm64")
+        for report in self.commands(0, *both, "--discover-images"):
+            self.assertEqual([(row["platform"], row["index_digest"]) for row in report["image_archives"]],
+                             [("linux/amd64", clean["index"]), ("linux/arm64/v8", clean["index"])])
+            self.assertEqual([(row["platform"], row["status"]) for row in report["image_platforms"]], [
+                ("linux/amd64", "scanned"), ("linux/arm64/v8", "scanned"), ("windows/amd64", "skipped"),
+                ("unknown/unknown", "skipped")])
+            self.assertEqual(report["image_targets"][0]["image_digest"], clean["arm64"])
+            self.assertEqual(report["container_coverage"]["image-config"]["status"], "complete")
+        full = multi_platform_layout(self.archive, user="")
+        for report in self.commands(2, "--image-archive", self.archive, "--image-platform", "all"):
+            self.assertEqual(sorted(f["image_digest"] for f in report["findings"] if f["rule"] == "CRAB-IMG-001"),
+                             sorted([full["amd64"], full["arm64"]]))
+            self.assertEqual(report["container_coverage"]["image-config"]["reasons"], ["image_platform_missing"])
+        run = subprocess.run([sys.executable, "-m", "crab_risk_scan", "ci", str(self.repo), "--engines", "none",
+                              "--offline", "--output-dir", str(self.work / "summary"), "--image-archive",
+                              str(self.archive), "--image-platform", "all"], capture_output=True, text=True)
+        self.assertEqual(run.returncode, 2)
+        self.assertIn("Image platform linux/arm/v7 (input 1): missing (image_platform_missing)", run.stdout)
+        self.assertIn(f"Image platform linux/amd64 (input 1): scanned {full['amd64']} of index {full['index']}; "
+                      "findings 1", run.stdout)
+        for report in self.commands(2, "--image-archive", self.archive, "--image-platform", "linux/ppc64le"):
+            self.assertEqual(report["container_coverage"]["image-config"]["reasons"], ["image_platform_unavailable"])
+            self.assertNotIn("image_archives", report)
+        # Without --image-platform an index is refused as before.
+        for report in self.commands(2, "--image-archive", self.archive):
+            self.assertEqual(report["image_archives"], [{"input": 1, "error": "image_archive_unsupported"}])
+            self.assertNotIn("image_platforms", report)
+
     def test_platform_mismatch_and_ambiguous_tags(self):
         from test_image_config import _layout, _tar
 

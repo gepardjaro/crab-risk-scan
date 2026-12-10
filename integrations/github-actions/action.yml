@@ -61,7 +61,7 @@ inputs:
     description: CRAB API token with the scan:upload scope. Pass it from a secret.
     default: ""
   credential-key:
-    description: CRAB_CREDENTIAL_KEY for the scan (64 hexadecimal characters; use the same key for all scans of a project, including CRAB server workers). Pass it from a secret. Without it, credential findings (secrets and Bandit B105, B106, B107) get no credential identity, so exceptions cannot suppress them and new-since comparisons cannot match them, offline and connected.
+    description: CRAB_CREDENTIAL_KEY for the scan (64 hexadecimal characters; use the same key for all scans of a project, including CRAB server workers). Pass it from a secret. Without it, credential findings (secrets, Bandit B105, B106, B107, and crab/CRAB-BUILD-002 when args include --dockerfile-build-checks) get no credential identity, so exceptions cannot suppress them and new-since comparisons cannot match them, offline and connected.
     default: ""
   require-upload:
     description: Fail when the upload to the CRAB server fails (true or false).

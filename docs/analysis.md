@@ -108,7 +108,7 @@ Independently of the revision, each finding is submitted only when its flagged l
 | `fingerprint_verified` | The flagged span matches the report | Submitted, subject to the revision check and the payload limit |
 | `changed` | The span differs or lies past the end of the file | `source_changed` |
 | `missing` | The file is absent, unreadable, not a safe repository path, inside `.git`, `.hg` or `.svn` (in any letter case), or reached through a symlinked directory | `source_missing` |
-| `not_verifiable` | The fingerprint is not derived from source lines (packages, images, rendered Compose, runtime checks, credentials) or the scan could not read them either | `source_not_verifiable` |
+| `not_verifiable` | The fingerprint is not derived from source lines (packages, images, rendered Compose, runtime checks, credentials), depends on a Dockerfile `ARG`/`ENV` name the report omits (`CRAB-BUILD-001`), or the scan could not read them either | `source_not_verifiable` |
 | `no_location` | The finding has no path or line | `no_source_location` |
 
 Only the flagged span is verified. Context, data-flow and caller lines are labelled with their **integrity**: `fingerprint` for the verified span, `revision` for other lines when the revision matched, and `none` otherwise. Edits outside the flagged span are not detected.
