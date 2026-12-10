@@ -4,6 +4,7 @@ import importlib.util
 import os
 import stat
 import sys
+from contextlib import closing
 from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime, timezone
 from pathlib import Path
@@ -14,10 +15,10 @@ from . import (engines, integrity, netpolicy, ownership, rawreports, reachabilit
 from .compose import (DEFAULT_ADMIN_PORTS, ComposeSettings, inspect_compose, is_compose, parse_admin_ports,
                       parse_hardening)
 from .evidence import INVALID, LEVELS, flow_path, network_path, token
-from .image_config import prepare_image
+from .image_config import ImageArchiveError, iter_platforms, prepare_image
 from . import image_comparison, image_lifecycle, image_reference_policy, image_secrets
 from .image_provenance import DIGEST as IMAGE_DIGEST, base_evidence
-from .image_targets import Inventory
+from .image_targets import Inventory, parse_platform
 from .jinja import inspect_jinja
 from .pinch import html, mojo, postgres
 from .policy import exit_status
@@ -73,6 +74,8 @@ class ScanOptions:
     mojo_grammar: Path | None = None
     image_archive: Path | list[Path] | None = None
     image_select: str | None = None
+    # Platforms of each archive's image index to scan: ["all"] or os/arch[/variant] values. Empty: one image.
+    image_platforms: list[str] = field(default_factory=list)
     base_image: Path | None = None
     base_image_digest: str | None = None
     discover_images: bool = False
@@ -311,6 +314,42 @@ def image_reference(value):
     return value
 
 
+def image_platform(value):
+    try:
+        return parse_platform(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError("invalid image platform") from None
+
+
+MAX_IMAGE_PLATFORMS = 16
+
+
+def image_platforms(values, *, archives, image_sbom=False, base_image=False):
+    """Validated, deduplicated platform requests in command-line order. Raises ValueError with a fixed message."""
+    requests = []
+    for value in values or []:
+        try:
+            value = parse_platform(value)
+        except ValueError:
+            raise ValueError("invalid image platform") from None
+        if value not in requests:
+            requests.append(value)
+    if not requests:
+        return requests
+    if len(requests) > MAX_IMAGE_PLATFORMS:
+        raise ValueError(f"at most {MAX_IMAGE_PLATFORMS} image platforms are supported")
+    if "all" in requests and len(requests) > 1:
+        raise ValueError("--image-platform all cannot be combined with other platforms")
+    if not archives:
+        raise ValueError("--image-platform requires at least one local image archive")
+    single = requests != ["all"] and len(requests) == 1
+    if image_sbom and not single:
+        raise ValueError("--image-sbom requires one image platform")
+    if base_image and not single:
+        raise ValueError("--base-image requires one image platform")
+    return requests
+
+
 def identifier(value):
     try:
         return token(value)
@@ -371,7 +410,11 @@ def add_scan_arguments(parser):
     parser.add_argument("--image-archive", type=Path, action="append", metavar="PATH",
                         help="local OCI directory, OCI tar or Docker save tar (repeatable)")
     parser.add_argument("--image-select", type=image_reference, metavar="DIGEST",
-                        help="select one OCI manifest or Docker config digest from an archive")
+                        help="select one OCI index or manifest digest, or a Docker config digest, from an archive")
+    parser.add_argument("--image-platform", type=image_platform, action="append", default=[],
+                        metavar="OS/ARCH[/VARIANT]|all",
+                        help="scan these platforms of each image archive's index (repeatable); all = every Linux "
+                             "platform. There is no host default; requests apply to each archive separately")
     parser.add_argument("--base-image", type=Path, metavar="ARCHIVE",
                         help="local trusted base archive for layer attribution (requires --base-image-digest)")
     parser.add_argument("--base-image-digest", metavar="SHA256",
@@ -531,6 +574,8 @@ def options_from_args(args):
         if (args.base_image is None or not args.base_image_digest or not IMAGE_DIGEST.fullmatch(args.base_image_digest)
                 or len(args.image_archive or []) != 1 or args.image):
             raise ValueError("--base-image and --base-image-digest require each other and exactly one local candidate archive")
+    platforms = image_platforms(getattr(args, "image_platform", None), archives=args.image_archive,
+                                image_sbom=args.image_sbom, base_image=args.base_image is not None)
     selection = engines.parse_selection(args.engines, image=args.image or args.image_archive)
     grammar = args.mojo_grammar
     if grammar and (not grammar.is_absolute() or not grammar.is_file()
@@ -554,7 +599,7 @@ def options_from_args(args):
     return ScanOptions(
         directory=directory, engines=selection, imports=list(args.imports), run_manifest=args.run_manifest,
         revision=args.revision, branch=args.branch, repository=args.repository, image=args.image,
-        image_archive=args.image_archive, image_select=args.image_select,
+        image_archive=args.image_archive, image_select=args.image_select, image_platforms=platforms,
         base_image=args.base_image, base_image_digest=args.base_image_digest,
         discover_images=args.discover_images, image_sbom=args.image_sbom,
         image_reference_policy=args.image_reference_policy, image_lifecycle=args.image_lifecycle,
@@ -588,6 +633,115 @@ def load_engine_manifest(path, directory=None, *, conflicts=False):
     return integrity.load(path, platform=engines.current_platform(), target=target)
 
 
+def _failed_archive(options, local, ordinal, error):
+    _record(local["container_coverage"]["image-config"], 0, [error])
+    local["errors"].append({"producer": "crab", "reason": error})
+    failed = {"input": ordinal, "error": error}
+    if options.image_secrets:
+        failed["secret_coverage"] = image_secrets.unavailable(error)
+    local.setdefault("image_archives", []).append(failed)
+
+
+# Platform statuses that leave the requested image coverage incomplete (exit 2).
+INCOMPLETE_PLATFORMS = frozenset({"missing", "unknown", "unsupported", "unavailable", "ambiguous", "failed"})
+
+
+def _platform_archive(options, work, local, inputs, ordinal, path, budget, lifecycle, packages, unique):
+    """Scan the requested platforms of one input, one private export and set of probes at a time."""
+    scope = local["container_coverage"]["image-config"]
+    slot = {}
+
+    def child(k):
+        slot["output"] = work / f"image-{ordinal}-{k}.tar" if packages or options.image_sbom else None
+        slot["probe"] = image_lifecycle.OSProbe() if lifecycle else None
+        slot["secret_probe"] = image_secrets.SecretProbe() if options.image_secrets else None
+        probes = slot["probe"], slot["secret_probe"]
+        return slot["output"], image_secrets.Observers(*probes) if any(probes) else None
+
+    reasons = set()
+    try:
+        with closing(iter_platforms(path, options.image_platforms, selector=options.image_select, limit=budget,
+                                    child=child)) as entries:
+            for entry in entries:
+                local.setdefault("image_platforms", []).append(entry.as_dict(ordinal))
+                if entry.status == "scanned":
+                    _archive_image(options, work, local, inputs, ordinal, entry.image, slot["output"], slot["probe"],
+                                   slot["secret_probe"], lifecycle, packages, unique)
+                elif entry.status in INCOMPLETE_PLATFORMS:
+                    # A request that selects nothing is not an image target of its own.
+                    _record(scope, 0, [entry.reason], targets=int(entry.status not in ("unavailable", "ambiguous")))
+                    if entry.reason not in reasons:
+                        reasons.add(entry.reason)
+                        local["errors"].append({"producer": "crab", "reason": entry.reason, "input": ordinal})
+    except ImageArchiveError as exc:
+        _failed_archive(options, local, ordinal, exc.reason)
+
+
+def _archive_image(options, work, local, inputs, ordinal, image, output, probe, secret_probe, lifecycle, packages,
+                   unique):
+    """Record one verified image: configuration, secrets, lifecycle, base and package results."""
+    scope = local["container_coverage"]["image-config"]
+    key = image.digest, image.platform
+    if key in unique:
+        unique[key].tags.update(image.tags)
+        for previous in local.get("image_archives", []):
+            if previous.get("image_digest") == image.digest and previous.get("platform") == image.platform:
+                previous["repository_names"] = image_comparison.names(unique[key].tags)
+        if output:
+            output.unlink()
+        return
+    unique[key] = image
+    row = {"input": ordinal, "image_digest": image.digest, "identity": image.kind, "platform": image.platform,
+           "configuration": image.reason or "complete", "packages": "skipped", "secrets": "unsupported",
+           "sbom": "skipped"}
+    if image.index_digest:
+        row["index_digest"] = image.index_digest
+    row["repository_names"] = image_comparison.names(image.tags)
+    row["layers"] = list(image.layers)
+    if secret_probe:
+        coverage, findings = secret_probe.finish(image)
+        row["secret_coverage"] = coverage
+        row["secrets"] = "complete" if all(s["status"] == "complete" for s in coverage.values()) else "partial"
+        local["findings"].extend(findings)
+        for reason in sorted({reason for scope in coverage.values() for reason in scope["reasons"]}):
+            local["errors"].append({"producer": "crab", "reason": reason})
+    if lifecycle:
+        row["os_lifecycle"] = image_lifecycle.assess(image, probe, lifecycle)
+        if row["os_lifecycle"]["status"] == "unknown":
+            local["errors"].append({"producer": "crab", "reason": "image_os_lifecycle_unknown"})
+    if options.base_image is not None:
+        base, base_error = prepare_image(options.base_image, selector=options.base_image_digest)
+        row["base"] = base_evidence(image, base, options.base_image_digest)
+        if base_error:
+            row["base"]["reason"] = base_error
+        if row["base"]["status"] != "verified":
+            local["errors"].append({"producer": "crab", "reason": "image_base_unverified"})
+    local.setdefault("image_archives", []).append(row)
+    _record(scope, int(image.root), [image.reason] if image.reason else [])
+    if image.reason:
+        local["errors"].append({"producer": "crab", "reason": image.reason})
+    elif image.root:
+        local["findings"].append({
+            "rule": "CRAB-IMG-001", "severity": "medium", "image_digest": image.digest, "path": None, "line": None,
+            "message": "The Linux image configuration selects root. Configure a non-root runtime USER.",
+        })
+    if packages and image.reason != "image_platform_unsupported":
+        # Never inherit --online or route an archive to a registry or daemon.
+        selection = replace(options, engines="trivy-image", image=image.digest, offline=True)
+        cache = options.cache_dir or engines.default_cache_dir()
+        before = image_comparison.database_identity(cache, options.directory)
+        (producer, report, meta), = engines.run_engines(selection, work, archive=image.archive)
+        if before and meta.get("status") == "complete" and before == image_comparison.database_identity(cache, options.directory):
+            row["advisory_db"] = before
+        # Under auto, an engine that is not installed, or not recorded in a strict manifest, is skipped.
+        if options.engines == "auto" and meta.get("reason") in ("not_installed", "not_in_manifest"):
+            meta["status"] = "skipped"
+        inputs.append((producer, report, dict(meta, archive=image)))
+        row["package_input"] = len(inputs)
+    if output and not options.image_sbom:
+        output.unlink()
+
+
 def _archives(options, work, local, images, inputs):
     scope = local["container_coverage"]["image-config"]
     paths = options.image_archive or []
@@ -601,6 +755,11 @@ def _archives(options, work, local, images, inputs):
         local["errors"].append({"producer": "crab", "reason": "work_dir_inside_target"})
         paths = []
     for ordinal, path in enumerate(paths, 1):
+        if options.image_platforms:
+            # Later inputs keep at least one image_archives row each.
+            budget = 16 - len(local.get("image_archives", [])) - (len(paths) - ordinal)
+            _platform_archive(options, work, local, inputs, ordinal, path, budget, lifecycle, packages, unique)
+            continue
         output = work / f"image-{ordinal}.tar" if packages or options.image_sbom else None
         probe = image_lifecycle.OSProbe() if lifecycle else None
         secret_probe = image_secrets.SecretProbe() if options.image_secrets else None
@@ -609,70 +768,10 @@ def _archives(options, work, local, images, inputs):
         if error:
             if output:
                 output.unlink(missing_ok=True)
-            _record(scope, 0, [error])
-            local["errors"].append({"producer": "crab", "reason": error})
-            failed = {"input": ordinal, "error": error}
-            if options.image_secrets:
-                failed["secret_coverage"] = image_secrets.unavailable(error)
-            local.setdefault("image_archives", []).append(failed)
+            _failed_archive(options, local, ordinal, error)
             continue
-        key = image.digest, image.platform
-        if key in unique:
-            unique[key].tags.update(image.tags)
-            for previous in local.get("image_archives", []):
-                if previous.get("image_digest") == image.digest and previous.get("platform") == image.platform:
-                    previous["repository_names"] = image_comparison.names(unique[key].tags)
-            if output:
-                output.unlink()
-            continue
-        unique[key] = image
-        row = {"input": ordinal, "image_digest": image.digest, "identity": image.kind, "platform": image.platform,
-               "configuration": image.reason or "complete", "packages": "skipped", "secrets": "unsupported",
-               "sbom": "skipped"}
-        row["repository_names"] = image_comparison.names(image.tags)
-        row["layers"] = list(image.layers)
-        if secret_probe:
-            coverage, findings = secret_probe.finish(image)
-            row["secret_coverage"] = coverage
-            row["secrets"] = "complete" if all(s["status"] == "complete" for s in coverage.values()) else "partial"
-            local["findings"].extend(findings)
-            for reason in sorted({reason for scope in coverage.values() for reason in scope["reasons"]}):
-                local["errors"].append({"producer": "crab", "reason": reason})
-        if lifecycle:
-            row["os_lifecycle"] = image_lifecycle.assess(image, probe, lifecycle)
-            if row["os_lifecycle"]["status"] == "unknown":
-                local["errors"].append({"producer": "crab", "reason": "image_os_lifecycle_unknown"})
-        if options.base_image is not None:
-            base, base_error = prepare_image(options.base_image, selector=options.base_image_digest)
-            row["base"] = base_evidence(image, base, options.base_image_digest)
-            if base_error:
-                row["base"]["reason"] = base_error
-            if row["base"]["status"] != "verified":
-                local["errors"].append({"producer": "crab", "reason": "image_base_unverified"})
-        local.setdefault("image_archives", []).append(row)
-        _record(scope, int(image.root), [image.reason] if image.reason else [])
-        if image.reason:
-            local["errors"].append({"producer": "crab", "reason": image.reason})
-        elif image.root:
-            local["findings"].append({
-                "rule": "CRAB-IMG-001", "severity": "medium", "image_digest": image.digest, "path": None, "line": None,
-                "message": "The Linux image configuration selects root. Configure a non-root runtime USER.",
-            })
-        if packages and image.reason != "image_platform_unsupported":
-            # Never inherit --online or route an archive to a registry or daemon.
-            selection = replace(options, engines="trivy-image", image=image.digest, offline=True)
-            cache = options.cache_dir or engines.default_cache_dir()
-            before = image_comparison.database_identity(cache, options.directory)
-            (producer, report, meta), = engines.run_engines(selection, work, archive=image.archive)
-            if before and meta.get("status") == "complete" and before == image_comparison.database_identity(cache, options.directory):
-                row["advisory_db"] = before
-            # Under auto, an engine that is not installed, or not recorded in a strict manifest, is skipped.
-            if options.engines == "auto" and meta.get("reason") in ("not_installed", "not_in_manifest"):
-                meta["status"] = "skipped"
-            inputs.append((producer, report, dict(meta, archive=image)))
-            row["package_input"] = len(inputs)
-        if output and not options.image_sbom:
-            output.unlink()
+        _archive_image(options, work, local, inputs, ordinal, image, output, probe, secret_probe, lifecycle,
+                       packages, unique)
     if scope["targets"] == 1 and unique:
         scope["image_digest"] = next(iter(unique.values())).digest
     targets = images.resolve(unique.values())
@@ -694,11 +793,16 @@ def execute(options):
 
     Raises netpolicy.PolicyError or PolicyDenied (both ValueError) before any engine starts when
     the network policy is invalid or refuses an online scan. Raises plain ValueError with a fixed message,
-    before any engine starts, for --image-secrets or --image-lifecycle without a local archive and for an
-    invalid or untrusted lifecycle or image reference policy file. Callers show only a plain ValueError's
+    before any engine starts, for --image-secrets, --image-lifecycle or --image-platform without a local
+    archive, for inconsistent image platform requests and for an invalid or untrusted lifecycle or image
+    reference policy file. Callers show only a plain ValueError's
     message to users."""
     if options.image_secrets and not options.image_archive:
         raise ValueError("--image-secrets requires at least one local image archive")
+    if options.image_platforms:
+        options = replace(options, image_platforms=image_platforms(
+            options.image_platforms, archives=options.image_archive, image_sbom=options.image_sbom,
+            base_image=options.base_image is not None))
     if options.image_lifecycle is not None:
         if not options.image_archive:
             raise ValueError("--image-lifecycle requires at least one local image archive")

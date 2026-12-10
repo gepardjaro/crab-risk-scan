@@ -650,6 +650,245 @@ def prepare_image(path, *, selector=None, output=None, verify=True, observer=Non
         return None, _archive_reason(exc)
 
 
+class ImageArchiveError(Exception):
+    """The archive as a whole cannot be used. `reason` is a fixed identifier; no archive content is kept."""
+
+    def __init__(self, reason):
+        super().__init__(reason)
+        self.reason = reason
+
+
+@dataclass
+class PlatformEntry:
+    """What happened to one index entry or one platform request of an archive."""
+    platform: str
+    status: str | None  # scanned, missing, unknown, unsupported, unavailable, ambiguous, skipped or failed
+    requested: str | None = None
+    image_digest: str | None = None
+    index_digest: str | None = None
+    reason: str | None = None
+    image: Image | None = field(default=None, repr=False, compare=False)  # scanned entries only; never serialized
+
+    def as_dict(self, ordinal):
+        row = {"input": ordinal, "platform": self.platform, "status": self.status}
+        for key in ("requested", "image_digest", "index_digest", "reason"):
+            if getattr(self, key) is not None:
+                row[key] = getattr(self, key)
+        return row
+
+
+@dataclass
+class _Child:
+    entry: PlatformEntry
+    desc: dict | None = None
+    tags: frozenset = frozenset()
+    os: str | None = None
+    identified: tuple | None = None  # (image, config, raw, ids, layers) of a Docker save entry
+
+
+def _platform_parts(os_name, architecture, variant):
+    if (not all(isinstance(v, str) and PLATFORM_PART.fullmatch(v) for v in (os_name, architecture))
+            or (variant is not None and not (isinstance(variant, str) and PLATFORM_PART.fullmatch(variant)))):
+        raise ValueError("invalid platform")
+    return os_name, architecture, variant
+
+
+def _platform_name(parts):
+    return "/".join(part for part in parts if part is not None)
+
+
+def _descriptor_platform(reader, desc):
+    """The child's platform from its descriptor or, when the descriptor has none, from its config."""
+    if "platform" in desc:
+        platform = _struct(desc["platform"])  # os.version, os.features and other keys are never reported
+    else:
+        name, digest, _ = reader.descriptor(desc, _MANIFESTS)
+        manifest = _struct(reader.metadata(name, digest)[0])
+        _schema(manifest, desc["mediaType"])
+        name, digest, _ = reader.descriptor(manifest.get("config"), _CONFIGS)
+        platform = _struct(reader.metadata(name, digest)[0])
+    return _platform_parts(platform.get("os"), platform.get("architecture"), platform.get("variant"))
+
+
+def _index_children(reader, selector):
+    """(index digest or None, [(descriptor, root tags)]) under the documented root rule.
+
+    Without a selector, one root index is expanded, or root entries that are all manifests are the children.
+    A selector names one root entry: an index is expanded, a manifest is the only child."""
+    order, seen = [], {}
+    for raw in array(_oci_root(reader)):
+        desc = _struct(raw)
+        if not isinstance(desc.get("digest"), str) or not _DIGEST.fullmatch(desc["digest"]):
+            raise ValueError("invalid digest")
+        key = desc["digest"], desc.get("mediaType")
+        if key in seen:
+            # The same content listed under several names: one entry with every name.
+            first, tags = seen[key]
+            if ({k: v for k, v in first.items() if k != "annotations"}
+                    != {k: v for k, v in desc.items() if k != "annotations"}):
+                raise _Unsupported
+            seen[key] = first, tags | _tags(desc)
+            continue
+        order.append(key)
+        seen[key] = desc, frozenset(_tags(desc))
+    entries = [seen[key] for key in order]
+    if selector:
+        entries = [(desc, tags) for desc, tags in entries if desc["digest"] == selector]
+    if len(entries) == 1 and entries[0][0].get("mediaType") in _INDEXES:
+        root, tags = entries[0]
+        name, index_digest, _ = reader.descriptor(root, _INDEXES)
+        nested = _struct(reader.metadata(name, index_digest)[0])
+        _schema(nested, root["mediaType"])
+        children = [(raw, tags) for raw in array(nested.get("manifests"))]
+    elif entries and (not selector or len(entries) == 1) and all(
+            desc.get("mediaType") in _MANIFESTS for desc, _ in entries):
+        index_digest, children = None, entries  # index.json itself is not content-addressed
+    else:
+        raise _Unsupported
+    if len(children) > _MAX_CHILDREN:
+        raise _Limit
+    return index_digest, children
+
+
+def _classify(reader, raw, tags, index_digest):
+    desc = _struct(raw)
+    if not isinstance(desc.get("digest"), str) or not _DIGEST.fullmatch(desc["digest"]):
+        raise ValueError("invalid digest")
+    if type(desc.get("size")) is not int:
+        raise ValueError("invalid size")
+    child = _Child(PlatformEntry("unknown", None, image_digest=desc["digest"], index_digest=index_digest),
+                   desc, frozenset(tags))
+    entry = child.entry
+    media = desc.get("mediaType")
+    if media in _INDEXES or media not in _MANIFESTS or desc.keys() & {"urls", "data", "artifactType"}:
+        entry.status = "unsupported"
+        entry.reason = "image_index_nested" if media in _INDEXES else "image_archive_unsupported"
+        if "platform" in desc:
+            try:
+                entry.platform = _platform_name(_descriptor_platform(reader, desc))
+            except _INVALID:
+                pass
+        return child
+    try:
+        parts = _descriptor_platform(reader, desc)
+    except (_Missing, FileNotFoundError):
+        entry.status, entry.reason = "missing", "image_platform_missing"
+        return child
+    except _INVALID:
+        entry.status, entry.reason = "unknown", "image_platform_unknown"
+        return child
+    entry.platform, child.os = _platform_name(parts), parts[0]
+    annotations = mapping(desc.get("annotations", {}))
+    if parts == ("unknown", "unknown", None) and annotations.get("vnd.docker.reference.type") == "attestation-manifest":
+        entry.status, entry.reason = "skipped", "attestation"
+    return child
+
+
+def _docker_child(reader, selector):
+    image, config, raw, ids, layers = _identify(False, *_docker(reader, selector))
+    child = _Child(PlatformEntry("unknown", None, image_digest=image.digest),
+                   identified=(image, config, raw, ids, layers))
+    try:
+        parts = _platform_parts(config.get("os"), config.get("architecture"), config.get("variant"))
+    except _INVALID:
+        child.entry.status, child.entry.reason = "unknown", "image_platform_unknown"
+    else:
+        child.entry.platform, child.os = _platform_name(parts), parts[0]
+    return child
+
+
+def _match(children, platforms):
+    """Mark the selected children; return entries for requests that select none."""
+    known = [child for child in children if child.entry.status is None]
+    requests = []
+    if platforms == ["all"]:
+        for child in known:
+            if child.os == "linux":
+                child.entry.requested = "all"
+            else:
+                child.entry.status, child.entry.reason = "skipped", "image_platform_unsupported"
+        return requests
+    for request in platforms:
+        hits = [child for child in known if platform_matches(request, child.entry.platform)]
+        if len(hits) == 1:
+            # A child that several requests select is scanned once, for the first of them.
+            hits[0].entry.requested = hits[0].entry.requested or request
+        else:
+            status = "ambiguous" if hits else "unavailable"
+            requests.append(PlatformEntry(request, status, requested=request, reason="image_platform_" + status))
+    for child in known:
+        if child.entry.requested is None:
+            child.entry.status, child.entry.reason = "skipped", "not_requested"
+        elif child.os != "linux":
+            child.entry.status, child.entry.reason = "unsupported", "image_platform_unsupported"
+    return requests
+
+
+def iter_platforms(path, platforms, *, selector=None, limit=16, child=None):
+    """Yield one PlatformEntry per index entry, in index order, then one per request that selected nothing.
+
+    Raises ImageArchiveError before the first yield when the archive as a whole cannot be used. Requests
+    are `["all"]` (every Linux child) or `os/arch[/variant]` values; the scanner host is never a default.
+    `child(k)` returns `(output path or None, observer or None)` for the k-th selected child. A scanned
+    entry carries its verified `image`; the caller must finish with its private export and remove it before
+    asking for the next entry, so at most one export and one set of probes exist at a time. At most `limit`
+    children are verified, and they share the input's total budget."""
+    platforms = list(platforms)
+    with ExitStack() as stack:
+        try:
+            reader = stack.enter_context(_open_reader(path))
+            if _is_oci(reader):
+                index_digest, descriptors = _index_children(reader, selector)
+                children, seen = [], set()
+                for raw, tags in descriptors:
+                    item = _classify(reader, raw, tags, index_digest)
+                    key = item.entry.image_digest, item.entry.platform, item.entry.status
+                    if key not in seen:  # an index that lists the same child twice
+                        seen.add(key)
+                        children.append(item)
+            else:
+                index_digest, children = None, [_docker_child(reader, selector)]
+            requests = _match(children, platforms)
+        except (*_INVALID, OSError) as exc:
+            raise ImageArchiveError(_archive_reason(exc)) from None
+        count = 0
+        for item in children:
+            entry = item.entry
+            if entry.status is None:
+                if count >= limit or reader.exhausted():
+                    entry.status, entry.reason = "failed", "image_platform_limit"
+                else:
+                    count += 1
+                    _scan_child(reader, item, index_digest, *(child(count) if child else (None, None)))
+            yield entry
+        for entry in requests:
+            entry.index_digest = index_digest
+            yield entry
+
+
+def _scan_child(reader, item, index_digest, output, observer):
+    entry = item.entry
+    try:
+        with reader.child_budget():
+            if item.identified:
+                image, config, raw, ids, layers = item.identified
+            else:
+                image, config, raw, ids, layers = _identify(True, *_oci_manifest(reader, item.desc, item.tags))
+            image.index_digest = index_digest
+            _verify(reader, image, config, raw, ids, layers, output, True, observer)
+    except (*_INVALID, OSError) as exc:
+        if output:
+            output.unlink(missing_ok=True)
+        if isinstance(exc, (_Missing, FileNotFoundError)):
+            entry.status, entry.reason = "missing", "image_platform_missing"
+        elif isinstance(exc, _Limit) and reader.clipped and reader.overspent():
+            entry.status, entry.reason = "failed", "image_platform_limit"
+        else:
+            entry.status, entry.reason = "failed", _archive_reason(exc)
+        return
+    entry.status, entry.platform, entry.image = "scanned", image.platform, image
+
+
 def inspect_image(path: str | Path) -> tuple[str | None, bool, str | None]:
     """Compatibility metadata probe. CLI engine handoffs always verify layer bytes."""
     image, error = prepare_image(path, verify=False)

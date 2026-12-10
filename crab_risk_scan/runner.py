@@ -447,6 +447,19 @@ def summary_lines(report, *, exit_code, output_dir=None, upload=None):
             if base := image.get("base"):
                 lines.append(f"Base image {plain(base['expected_digest'])}: {plain(base['status'])}"
                              + (f" ({plain(base['reason'])})" if base.get("reason") else f"; {base['prefix_layers']} inherited layers"))
+    if platforms := summary.platform_rows(report):
+        scanned = sum(row["status"] == "scanned" for row in platforms)
+        skipped = sum(row["status"] == "skipped" for row in platforms)
+        lines.append(f"Image platforms: {scanned} scanned, {skipped} skipped, "
+                     f"{len(platforms) - scanned - skipped} incomplete")
+        for row in platforms:
+            label = f"Image platform {plain(row['platform'])} (input {plain(row['input'])}): "
+            if row["status"] == "scanned":
+                lines.append(label + f"scanned {plain(row['image_digest'])}"
+                             + (f" of index {plain(row['index_digest'])}" if row["index_digest"] else "")
+                             + f"; findings {row['findings']}")
+            else:
+                lines.append(label + f"{plain(row['status'])} ({plain(row['reason'])})")
     image_hits = [f for f in report.get("findings", []) if f.get("image_layer")]
     if image_hits:
         from .image_provenance import ORIGINS

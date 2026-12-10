@@ -264,7 +264,7 @@ def collect(local, *, root, inputs=(), run_manifest=None, revision=None, branch=
     for key in ("container_coverage", "parser_coverage"):
         if key in local:
             report[key] = local[key]
-    for key in ("image_targets", "image_archives", "rendered_compose", "runtime_assessments"):
+    for key in ("image_targets", "image_archives", "image_platforms", "rendered_compose", "runtime_assessments"):
         if key in local:
             report[key] = local[key]
     if note := credential_identity_summary(observations):
