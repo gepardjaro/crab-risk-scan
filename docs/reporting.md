@@ -130,7 +130,7 @@ With [per-image `--image-sbom`](integrations.md#per-image-sbom-inventories-87), 
 - **Ambiguity.** A tie that remains is not linked: the finding's `inventory_components` stays empty, its fingerprint is listed in the row's `ambiguous_findings` and in `ambiguous_observations` of every candidate component, and it counts in `correlation.ambiguous`. `correlation` also counts `matched` and `unmatched` findings of that image; license findings are not counted.
 - **Licenses.** A policy with `licenses` produces license findings for each image inventory, with the image digest in the fingerprint as for the single-image SBOM, so existing exceptions keep matching. `gate` with the same policy recomputes the same findings and links.
 
-`gate`, `report` and `remediation` refuse a saved report whose `image_inventories` rows are malformed, with `invalid image inventory` and exit 2. The technical Markdown, HTML, DOCX, CSV and SARIF reports do not list image inventories; the JSON report and the CI summary do.
+`remediation --images` groups image package advisories across images and shows each image's join status ([image packages](#image-packages)). `gate`, `report` and `remediation` refuse a saved report whose `image_inventories` rows are malformed, with `invalid image inventory` and exit 2. The technical Markdown, HTML, DOCX, CSV and SARIF reports do not list image inventories; the JSON report and the CI summary do.
 
 ## Dependency remediation worklist
 
@@ -144,7 +144,7 @@ crab-risk-scan remediation report.json --format markdown \
 
 `--format json` (default) writes the [remediation v1 document](../crab_risk_scan/schemas/remediation-v1.schema.json); `markdown` writes a readable worklist. Both validate the input against the bundled report schema before exporting. Use stdout or choose `--output` distinct from the report and every input inventory. Exit `0` means the export succeeded, **not** that the policy passed; exit `2` means an input or output failed. The worklist preserves the stored policy separately from coverage: a skipped applicable engine can make coverage incomplete even when the policy passed and no scan error was recorded.
 
-Start with a manifest and an installed package. Equivalent versioned package URLs share one work item, even if producers spell the package or ecosystem differently. Qualifiers, subpaths and installed versions can distinguish packages. Within each scope CRAB correlates advisory IDs and aliases, then groups identities with the same reported fix and review reasons. Each observation keeps its reported package, fingerprint, correlation group, input numbers, severity and suppression. License policy findings, container images and findings without a package or manifest are outside this worklist.
+Start with a manifest and an installed package. Equivalent versioned package URLs share one work item, even if producers spell the package or ecosystem differently. Qualifiers, subpaths and installed versions can distinguish packages. Within each scope CRAB correlates advisory IDs and aliases, then groups identities with the same reported fix and review reasons. Each observation keeps its reported package, fingerprint, correlation group, input numbers, severity and suppression. License policy findings and findings without a package or manifest are outside this worklist. Container image package advisories appear only with `--images`, in their own section ([image packages](#image-packages)).
 
 | Worklist result | What to do |
 |---|---|
@@ -158,6 +158,21 @@ Start with a manifest and an installed package. Equivalent versioned package URL
 A finding joins a graph component through the package URL recorded in the report, in any ecosystem. Importers record one for npm, yarn, pnpm, pip, PyPI, Poetry, Cargo and crates.io packages even when the producer omits it; any other finding without a recorded package URL is `unmatched_component`.
 
 Cycles are skipped. The exporter keeps up to eight simple paths of at most 32 components per package. A graph may contain at most 8,192 components and 32,768 edges and occupy at most 16 MiB. Traversal stops after 65,536 edge visits or 8,192 emitted path nodes per inventory; `truncated` means more paths may exist. Duplicate component or graph-node references and oversized inputs fail the export rather than merging graphs. Preserve the supplied BOM alongside the source report for inspection.
+
+### Image packages
+
+`--images` adds `image_packages` to the JSON document and a "Container image packages" section to the Markdown worklist. It answers which images and platforms of the report contain an affected package release:
+
+```sh
+crab-risk-scan remediation report.json --images --format markdown --output work.md
+```
+
+- **Selection.** Vulnerability findings of a package inside an identified image (`category` `container`, with `package` and `image_digest`), such as Trivy findings of a local image archive. License policy findings of an image inventory are not included.
+- **Grouping.** One entry per package release across all images of the report. Package URLs are compared as in the manifest worklist, except that the `arch` and `distro` qualifiers are ignored: the same deb, apk or rpm release in an amd64 and an arm64 image, or with Trivy's `distro=debian-12.4` and `debian-12.5`, is one entry. Other qualifiers, subpaths and versions still distinguish packages, and a finding without a valid package URL is grouped only with identical package records. Separate builds of one release for each architecture are therefore one entry. The entry's `package` is one representative package record of the group.
+- **`images`.** One row per image and recorded package URL, sorted by image digest: `image_digest`, `platform` (from `image_inventories`, else `image_archives`, else `null`), `index_digest` when the image was selected from an index, the image's own `purl`, and `inventory`, how that image's findings joined its [image inventory](#image-inventories): `matched`, `ambiguous_component` (listed in the row's `ambiguous_findings`), `unmatched_component`, or `not_supplied` when the image has no complete inventory. A single-image SBOM (`inventory` with `image_digest`) counts as that image's inventory; it records no ambiguity, so its findings are `matched` or `unmatched_component`. When findings of one row joined differently, the least certain status is shown.
+- **`changes`.** The same change buckets as the manifest worklist, computed over the findings of every image of the entry; each finding row adds its `image_digest`. Trivy keeps only the first fixed release line, so Trivy image fixes are always `manual_review` with `trivy_release_line_unknown` ([#149](https://github.com/jarhu/crab-risk-scan/issues/149)).
+
+Containment in an image is not a dependency path: image entries have no `dependency_paths` or `parent_upgrade`. Without `--images` the document has no `image_packages` key and does not change. `remediation_version` stays 1; older strict validators of the remediation schema reject `image_packages` and `image_digest` in finding rows.
 
 ### Dependency paths in scan reports
 

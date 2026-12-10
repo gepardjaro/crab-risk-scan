@@ -178,7 +178,7 @@ With one archive and at most one platform, `--image-sbom` scopes Syft and packag
 
 The CI summary adds one line per row without component names: `Image inventory DIGEST (PLATFORM): complete; syft VERSION; N components, M with findings, K ambiguous findings`, with `unknown` for a version the probe did not give, or `Image inventory DIGEST (PLATFORM): STATUS (REASON)`.
 
-A scan has at most 16 image rows, like `image_archives`; an image beyond that limit gets `image_archives[].sbom` `failed` and the error `image_inventory_count_limit`. How findings and licenses are linked to components is described in [image inventories](reporting.md#image-inventories).
+A scan has at most 16 image rows, like `image_archives`; an image beyond that limit gets `image_archives[].sbom` `failed` and the error `image_inventory_count_limit`. How findings and licenses are linked to components is described in [image inventories](reporting.md#image-inventories). To see which images and platforms contain an affected package release, run `crab-risk-scan remediation report.json --images` on the saved report ([image packages](reporting.md#image-packages)).
 
 ## Installing engines
 
