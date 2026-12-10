@@ -181,7 +181,9 @@ def relink_image(row, findings):
 
     Only findings whose `image_digest` equals the row's are touched. A finding joins components on the base
     package URL key and version. When the candidates carry more than one package identity, only the
-    TIEBREAK_QUALIFIERS can separate them; a tie that remains is recorded as ambiguous and never linked."""
+    TIEBREAK_QUALIFIERS can separate them; a tie that remains is recorded as ambiguous and never linked, and a
+    tie-break that rules out every identity leaves the finding unmatched. A single identity is linked without
+    comparing qualifiers, as for the checkout inventory."""
     components = row["components"]
     index = defaultdict(list)
     for position, component in enumerate(components):
@@ -209,7 +211,7 @@ def relink_image(row, findings):
         identities = list(by_identity)
         if len(identities) > 1:
             identities = _tiebreak(identities, pkg)
-        if not candidates:
+        if not identities:  # No candidate, or the tie-break ruled every candidate out.
             counts["unmatched"] += 1
             hit["inventory_components"] = []
         elif len(identities) == 1:

@@ -372,6 +372,31 @@ class CorrelationTests(Fixture):
         self.assertEqual(row["correlation"], {"matched": 0, "ambiguous": 0, "unmatched": 1})
         self.assertEqual(row["components"][0]["observations"], [])
 
+    def test_tiebreak_that_rules_out_every_candidate_is_unmatched(self):
+        digest = "sha256:" + "a" * 64
+
+        def libfoo(*arches):
+            return {"image_digest": digest, "components": [
+                {"name": "libfoo", "version": "1.0", "purl": f"pkg:deb/debian/libfoo@1.0?arch={arch}&distro=debian-12",
+                 "licenses": [], "direct": None, "observations": []} for arch in arches]}
+
+        def finding():
+            return {"fingerprint": "4" * 64, "image_digest": digest, "risk_type": "vulnerability",
+                    "package": {"purl": "pkg:deb/debian/libfoo@1.0?arch=arm64&distro=debian-12.4", "version": "1.0"}}
+
+        row, hit = libfoo("amd64", "i386"), finding()
+        triage.relink_image(row, [hit])
+        self.assertEqual(hit["inventory_components"], [])
+        self.assertEqual(row["correlation"], {"matched": 0, "ambiguous": 0, "unmatched": 1})
+        self.assertEqual(row["ambiguous_findings"], [])
+        for item in row["components"]:
+            self.assertEqual((item["observations"], item["ambiguous_observations"]), ([], []))
+        # A single identity is linked without comparing qualifiers, as for the checkout inventory.
+        row, hit = libfoo("amd64"), finding()
+        triage.relink_image(row, [hit])
+        self.assertEqual(hit["inventory_components"], [0])
+        self.assertEqual(row["correlation"], {"matched": 1, "ambiguous": 0, "unmatched": 0})
+
     def test_relink_keeps_foreign_license_links(self):
         inventory = {"format": "cyclonedx", "spec_version": "1.6", "components": [
             {"name": "widget", "version": "1.0.0", "purl": WIDGET, "licenses": ["MIT"], "direct": None,
