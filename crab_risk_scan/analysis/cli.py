@@ -14,6 +14,7 @@ from pathlib import Path
 REPORT_LIMIT = 64 * 1024 * 1024
 MISSING = "install the analysis extra: crab-risk-scan[analysis]"
 WRITES = {"preview": "source excerpts", "run": "model text that may quote source"}
+CONTROL = re.compile(r"[\x00-\x1f\x7f-\x9f]")
 
 
 def fail(command, message):
@@ -185,15 +186,24 @@ def run_preview(args):
     prepared = _prepare(args, "preview")
     if isinstance(prepared, int):
         return prepared
-    result, _ = prepared
+    result, provider = prepared
     data = (json.dumps(result.payload(), indent=2, ensure_ascii=False) + "\n").encode("utf-8", "replace")
     if (status := _write("preview", args.output, args.source, data)) is not None:
         return status
     print(json.dumps(summary(result, str(args.output)), indent=2))
+    _provider_lines("preview", provider.notes())
     sent = len(result.submitted)
     print(f"crab-risk-scan analysis preview: {sent} finding{'s' * (sent != 1)} to submit, "
           f"{len(result.results)} not submitted; nothing was sent", file=sys.stderr)
     return 0
+
+
+def _provider_lines(command, lines):
+    """Print a provider's fixed notes or advice to stderr: one line each, without control characters."""
+    for line in lines or ():
+        if isinstance(line, str) and line.strip():
+            print(f"crab-risk-scan analysis {command}: provider: {CONTROL.sub(' ', line.strip())[:400]}",
+                  file=sys.stderr)
 
 
 def run_run(args):
@@ -224,6 +234,7 @@ def run_run(args):
         return fail("run", "--consent does not match the payload digest; run analysis preview again and review it")
     if (status := _available("run", args.output, args.source)) is not None:
         return status
+    _provider_lines("run", provider.notes())
     calls = []
     document = run.execute(result, provider, args.consent, timeout=args.timeout, sent=calls)
     from ..validation import analysis_validator
@@ -239,6 +250,9 @@ def run_run(args):
                            "status": row["status"], "verdict": row["verdict"], "reason": row.get("reason")}
                           for row in document["results"]],
                       "output": str(args.output)}, indent=2))
+    failed = [row["reason"] for row in document["results"] if row["status"] == "failed"]
+    _provider_lines("run", [provider.advice(reason.removeprefix("provider_"))
+                            for reason in dict.fromkeys(failed) if reason.startswith("provider_")])
     sent = len(calls)
     print(f"crab-risk-scan analysis run: {sent} finding{'s' * (sent != 1)} sent, {totals['failed']} failed, "
           f"{totals['not_submitted']} not submitted; model-assessed verdicts are advisory", file=sys.stderr)

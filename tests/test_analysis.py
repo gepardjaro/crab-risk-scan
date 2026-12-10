@@ -1061,7 +1061,7 @@ class AnalysisContractTests(unittest.TestCase):
         }
         for name, doc in {
             "unknown key": ({"api_key": "x"}, "unknown provider configuration key"),
-            "unknown provider": ({"provider": "openai"}, "unknown provider"),
+            "unknown provider": ({"provider": "unregistered"}, "unknown provider"),
             "version": ({"version": 2}, "unsupported"),
             "bool version": ({"version": True}, "unsupported"),
             "model": ({"model": "bad model"}, "invalid model"),
