@@ -7,7 +7,7 @@ Report Analysis is **not** part of a scan and does not change one:
 - `scan`, `ci`, `report` and `gate` never load a provider, read a provider configuration or contact a model.
 - The schema-3 report, its severities, suppressions, exceptions and policy result stay unchanged. Analysis results are written to a separate [analysis v1 document](../crab_risk_scan/schemas/analysis-v1.schema.json).
 - A model verdict is not a human triage decision. Record accepted risks and false positives as [exceptions](../README.md#policy-and-exceptions) as before.
-- The `openai`, `anthropic` and `gemini` providers are metered API usage of your own account. The offline `replay` provider returns recorded responses for tests and demonstrations and is not a model. See [Providers](#providers). LiteLLM, OpenRouter and ChatGPT sign-in are tracked in [#64](https://github.com/jarhu/crab-risk-scan/issues/64) to [#66](https://github.com/jarhu/crab-risk-scan/issues/66).
+- The `openai`, `anthropic` and `gemini` providers are metered API usage of your own account. `litellm` sends to your own LiteLLM gateway, `openrouter` to OpenRouter with prepaid credits, and `chatgpt` uses your ChatGPT plan through Sign in with ChatGPT ([guide](analysis-providers.md)). The offline `replay` provider returns recorded responses for tests and demonstrations and is not a model. See [Providers](#providers).
 
 ## Before you start
 
@@ -245,8 +245,9 @@ Residual risk: instructions hidden in the flagged code or its context can still 
 | `anthropic` | Anthropic [Messages API](https://platform.claude.com/docs/en/api/messages/create), `https://api.anthropic.com`, API version `2026-10-21` | `ANTHROPIC_API_KEY` | **Metered Claude API usage**, billed per input and output token (thinking tokens included) to the Claude Console organization and workspace of the key ([pricing](https://platform.claude.com/docs/en/about-claude/pricing)). Anthropic deletes API inputs and outputs within 30 days, except under a zero-data-retention agreement, for policy enforcement or by law, and does not train on them without permission ([data retention](https://platform.claude.com/docs/en/manage-claude/api-and-data-retention)). |
 | `gemini` | Google [Gemini Developer API](https://aistudio.google.com/api-reference/generate-content/generate-content) `generateContent`, `https://generativelanguage.googleapis.com` | `GEMINI_API_KEY` | Counts against the Google Cloud project of the key: free-tier quota, or billed per token (thinking tokens included) on a paid tier ([billing](https://aistudio.google.com/docs/billing)). **On the free tier, outside the EEA, Switzerland and the UK, Google may use prompts and responses to improve its products, and humans may review them** ([terms](https://aistudio.google.com/docs/terms)): do not send confidential code with a free-tier key. CRAB sends `store: false` to opt out of request logging. |
 | `replay` | None: recorded responses | None | `none` |
+| `litellm`, `openrouter`, `chatgpt` | Your [LiteLLM gateway](analysis-providers.md#litellm-gateway), [OpenRouter](analysis-providers.md#openrouter) (`https://openrouter.ai`), or the OpenAI Responses API with [Sign in with ChatGPT](analysis-providers.md#chatgpt-plan-sign-in-with-chatgpt) | `LITELLM_API_KEY` (a virtual key), `OPENROUTER_API_KEY`, none (`analysis chatgpt sign-in`) | `unknown` (the gateway's upstream providers bill), `metered` (prepaid OpenRouter credits), `subscription` (your ChatGPT plan, never metered API billing) |
 
-All three remote providers report `billing: metered`, and the preview and the run print their billing and data-use notes before anything is sent.
+The `openai`, `anthropic`, `gemini` and `openrouter` providers report `billing: metered`, `litellm` reports `unknown` and `chatgpt` reports `subscription`. The preview and the run print every provider's billing and data-use notes before anything is sent.
 
 To set one up:
 
@@ -278,6 +279,8 @@ Each request asks for structured JSON output in the response contract of the ins
 | `provider_server_error` | The provider reported a server error: HTTP 500, 502 or 504 (such as an Anthropic `api_error` or `timeout_error`), or an OpenAI response that failed with `server_error`. Never retried, because the request may already have been processed. | Only this finding fails |
 | `provider_request_too_large`, `provider_invalid_request` | The provider rejected the request, for example for its context window | Only this finding fails |
 | `provider_invalid_response` | The provider's reply was not the expected format, for example a redirect, which is never followed | Only this finding fails |
+
+The `litellm`, `openrouter` and `chatgpt` providers add reasons of their own, such as `provider_usage_limit` for an exhausted ChatGPT plan allowance or `provider_no_endpoint_for_routing` when no OpenRouter provider meets the routing preferences; [their guide](analysis-providers.md) lists them.
 
 A failed analysis is not a false positive: the finding stays open in the report and in every gate. A fatal error stops sending, so a stopped run costs at most one more request than the last successful one, plus its retries.
 
