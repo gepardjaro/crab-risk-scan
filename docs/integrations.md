@@ -98,6 +98,10 @@ crab-risk-scan scan ./checkout --offline --engines trivy-image \
 # Scan every Linux platform of a multi-platform OCI export or Docker manifest list.
 crab-risk-scan ci ./checkout --offline --engines trivy-image \
   --image-archive ./app.oci.tar --image-platform all --output-dir platform-results
+
+# Emit one CycloneDX and one SPDX inventory per image as sbom-image-<digest>.cdx.json and .spdx.json.
+crab-risk-scan scan ./checkout --offline --engines trivy-image --image-archive ./a.tar --image-archive ./b.tar \
+  --image-sbom --image-sbom-format spdx-json --output-dir image-results
 ```
 
 Both commands record `image_targets` in JSON when they find references. Each row records the file, line and zero-based stage or Compose service for every occurrence. Discovery handles global literal Dockerfile ARG defaults, FROM, external COPY --from and Compose image values with simple defaults. It ignores scratch bases and local stages. It never executes builds, reads ambient variables or pulls images. Supply additional images explicitly if a heredoc, override or dynamic expression prevents static resolution.
@@ -127,7 +131,7 @@ CRAB validates metadata, stored blob digests where available and decoded layer D
 - **Per archive.** Requests apply to each archive separately. Passing `amd64.tar` and `arm64.tar` with `--image-platform linux/amd64 --image-platform linux/arm64` reports the other platform as `unavailable` for each archive and exits 2. Scan single-platform archives without the flag instead.
 - **Attestations.** An entry whose platform is `unknown/unknown` and whose `vnd.docker.reference.type` annotation is `attestation-manifest` is listed as `skipped` with `attestation`. The annotation is archive metadata like the rest of the export; CRAB trusts it only for entries that cannot run.
 - **One image at a time.** Each selected child is verified and exported to its own private archive, Trivy runs on it, and the export is removed before the next child is read. Every child becomes its own `image_archives` row, so findings, fingerprints, exceptions and triage groups keep the child digest: the same advisory in two platforms is two findings.
-- **Single-platform options.** `--image-sbom` and `--base-image` need exactly one requested platform. A baseline comparison with `--new-since` stays unverified when a report has more than one image row, so compare one platform per run. Image references in Dockerfiles and Compose files that name the index digest resolve to the child of their `--platform`; without a platform they are `ambiguous` when several children were scanned.
+- **Single-platform options.** `--base-image` needs exactly one requested platform. `--image-sbom` with several platforms or `all` makes [one SBOM per scanned image](#per-image-sbom-inventories-87), and each row records the `index_digest`. A baseline comparison with `--new-since` stays unverified when a report has more than one image row, so compare one platform per run. Image references in Dockerfiles and Compose files that name the index digest resolve to the child of their `--platform`; without a platform they are `ambiguous` when several children were scanned.
 
 ### Reading image coverage
 
@@ -152,7 +156,29 @@ Incomplete entries add their reason to `container_coverage.image-config` and a `
 
 The CI summary adds `Image platforms: N scanned, M skipped, K incomplete` and one line per entry: `Image platform PLATFORM (input N): scanned DIGEST of index DIGEST; findings X` or `Image platform PLATFORM (input N): STATUS (REASON)`, where X counts the unsuppressed findings of that child. The technical Markdown report adds an Image platforms table after Coverage. HTML, DOCX, SARIF and CSV do not list platforms; join a finding's `image_digest` to `image_archives[].platform`. Index annotations, `os.version` and `os.features` are never copied into a report.
 
-`--image-sbom` requires one archive and scopes Syft and package links to that image. Image configuration labels, which Syft copies into CycloneDX metadata as `syft:image:labels:*` properties, are removed like tags. Ordinary `--sbom` still inventories the checkout. Image secret scanning is tracked in [#76](https://github.com/jarhu/crab-risk-scan/issues/76) and appears as `unsupported`. Repository Gitleaks findings provide no evidence about image layers.
+With one archive and at most one platform, `--image-sbom` scopes Syft and package links to that image, and `--output-dir` writes `sbom.cdx.json`. Image configuration labels, which Syft copies into CycloneDX metadata as `syft:image:labels:*` properties, are removed like tags. Ordinary `--sbom` still inventories the checkout. Image secret scanning is tracked in [#76](https://github.com/jarhu/crab-risk-scan/issues/76) and appears as `unsupported`. Repository Gitleaks findings provide no evidence about image layers.
+
+### Per-image SBOM inventories (#87)
+
+`--image-sbom` generates one SBOM per scanned image when a single image cannot be assumed: with more than one `--image-archive`, with several `--image-platform` values or `--image-platform all`, or with `--image-sbom-format FORMAT` (repeatable, `cyclonedx-json` or `spdx-json`; CycloneDX is always generated). One archive and at most one platform without `--image-sbom-format` keeps the single-image SBOM described above, unchanged. `--sbom` and `--inventory` stay exclusive with `--image-sbom`, so a checkout inventory and image inventories need two runs.
+
+- **One Syft run per image.** Syft runs once for each distinct image (deduplicated by digest and platform, as for Trivy), against that image's private export, which is removed right after the run. The same OCI layout passed as a tar and as a directory is one image. An OCI export and a `docker save` of the same image are two images, with identity `manifest` and `config`: their rows share a `config_digest` and are never merged. `syft version` is probed once per scan.
+- **`image_inventories`.** The JSON report gets one row per image, in scan order: `input` (the archive ordinal), `image_digest`, `config_digest`, `identity`, `platform`, `index_digest` when the image was selected from an index with `--image-platform`, and `status`. A `complete` row adds `tool` (`syft` and the probed version, or `null` when the probe gave none), `exports` (the `format`, file `name` and `sha256` of each generated document), `format`, `spec_version`, `components`, `correlation` and `ambiguous_findings`. A `failed` or `skipped` row has a `reason`. The matching `image_archives[].sbom` is `complete`, `failed` or `skipped`. There is no top-level `inventory` in this mode.
+- **Files.** The documents are written as `sbom-image-<hex>.cdx.json` and `sbom-image-<hex>.spdx.json`, where `<hex>` is the image digest without `sha256:`, by `scan --output-dir` and by `ci`. `--output` cannot name an SBOM file in this mode, and without `--output-dir` no SBOM file is written. `exports[].sha256` identifies the bytes produced by this run: Syft serial numbers and timestamps change between runs of the same image, so compare `components`, not `exports`, across reports. Image labels (`syft:image:labels:*`) are removed as in the single-image SBOM.
+- **Failures.** Each failed row adds a `syft` error with its reason once per scan, and the scan exits 2; the archive ordinal is in `image_inventories[].input`, because `errors[].input` names an `imports[]` position. A Syft that is not installed or that the [engine manifest](#engine-integrity-manifest) refuses, including during the version probe or between two images, is resolved once and fails every remaining row with the same `sbom_*` reason; Trivy findings are kept.
+
+| Status | Reason | Meaning |
+|---|---|---|
+| `complete` | none | The CycloneDX document was parsed and linked |
+| `failed` | `sbom_not_installed`, `sbom_invalid_engine_path`, `sbom_integrity_failed`, `sbom_not_in_manifest`, `sbom_manifest_outdated`, `sbom_timeout`, `sbom_failed`, `sbom_size_limit`, `sbom_invalid` | Syft was unavailable, refused or did not produce valid documents; each document may be at most 32 MiB |
+| `failed` | `image_sbom_total_limit` | The documents of this image would exceed 256 MiB of serialized SBOMs for the scan |
+| `failed` | `image_inventory_limit` | The image would exceed 200,000 components across the scan |
+| `failed` | `image_inventory_invalid` | The CycloneDX document could not be read as an inventory |
+| `skipped` | `image_platform_unsupported` | A non-Linux image without `--image-platform`; Syft does not run and no `syft` error is added, because the configuration error is already recorded |
+
+The CI summary adds one line per row without component names: `Image inventory DIGEST (PLATFORM): complete; syft VERSION; N components, M with findings, K ambiguous findings`, with `unknown` for a version the probe did not give, or `Image inventory DIGEST (PLATFORM): STATUS (REASON)`.
+
+A scan has at most 16 image rows, like `image_archives`; an image beyond that limit gets `image_archives[].sbom` `failed` and the error `image_inventory_count_limit`. How findings and licenses are linked to components is described in [image inventories](reporting.md#image-inventories).
 
 ## Installing engines
 
@@ -215,7 +241,7 @@ The manifest is JSON (`"kind": "crab-engine-manifest"`, `"version": 1`) with the
 | Record that does not cover the required files | failed, `manifest_invalid` | failed, `manifest_invalid` |
 | Verified engine whose version probe fails | failed, `version_unknown` | failed, `version_unknown` |
 
-A refused Syft adds the error `sbom_integrity_failed`, `sbom_not_in_manifest` or `sbom_manifest_outdated`. The report itself is still written, any earlier SBOM file stays unchanged and the scan exits 2. Each refusal prints one line on stderr that names the engine, the component (executable, virtual environment, module, PowerShell runtime or engine folder) and the remedy. It never prints file names, link targets or manifest values, which can carry attacker-chosen text. Verification is bounded: 200,000 entries, a depth of 64 and 8 GiB hashed per engine.
+A refused Syft adds the error `sbom_integrity_failed`, `sbom_not_in_manifest` or `sbom_manifest_outdated` (with per-image SBOMs, every remaining image row fails with that reason). The report itself is still written, any earlier SBOM file stays unchanged and the scan exits 2. Each refusal prints one line on stderr that names the engine, the component (executable, virtual environment, module, PowerShell runtime or engine folder) and the remedy. It never prints file names, link targets or manifest values, which can carry attacker-chosen text. Verification is bounded: 200,000 entries, a depth of 64 and 8 GiB hashed per engine.
 
 **Protecting the manifest.** The manifest protects the installation only as well as the manifest itself is protected. Keep it owned by root or Administrators and read-only for the scanning account. Keep it outside every checkout and outside writable CI workspaces, and do not regenerate it in a scan job. Record its SHA-256 with your release or change evidence. On Windows, CRAB does not check ACLs: restrict the manifest, the installation and the PowerShell folder yourself.
 
@@ -326,7 +352,7 @@ A local file that a built-in check cannot parse gives an error, and a `container
 
 ## Outputs and SBOMs
 
-`--output FILE` is repeatable, and the format follows the file name. `--output-dir DIR` writes `report.json`, `report.sarif`, `report.md`, `report.html` and `report.csv`, plus `sbom.cdx.json` with `--sbom`. Without either flag, `--format` (default json) goes to stdout. A `.cdx.json` or `.spdx.json` output triggers Syft. One Syft run emits every requested format, and the CycloneDX document becomes the report inventory. `crab-risk-scan report REPORT.json --output FILE` re-renders a saved report. `crab-risk-scan sbom DIRECTORY [--format cyclonedx-json|spdx-json]` writes one inventory.
+`--output FILE` is repeatable, and the format follows the file name. `--output-dir DIR` writes `report.json`, `report.sarif`, `report.md`, `report.html` and `report.csv`, plus `sbom.cdx.json` with `--sbom` or a single-image `--image-sbom`, and `sbom-image-<digest>.cdx.json` and `.spdx.json` with [per-image `--image-sbom`](#per-image-sbom-inventories-87); SBOM `--output` files need a single image. Without either flag, `--format` (default json) goes to stdout. A `.cdx.json` or `.spdx.json` output triggers Syft. One Syft run emits every requested format, and the CycloneDX document becomes the report inventory. `crab-risk-scan report REPORT.json --output FILE` re-renders a saved report. `crab-risk-scan sbom DIRECTORY [--format cyclonedx-json|spdx-json]` writes one inventory.
 
 ## Pinch parsers
 

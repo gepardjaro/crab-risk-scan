@@ -14,8 +14,8 @@ For a tested walkthrough from an incoming report to a reviewed disposition, with
 | docx | `*.docx` | Word document; needs the `docx` extra | technical, executive, custom `.docx` |
 | codequality | `*.codequality.json`, `gl-code-quality-report.json` | GitLab Code Quality JSON | none |
 | vex | `*.vex.json` | CycloneDX 1.6 VEX for dependency and container vulnerabilities | none |
-| CycloneDX SBOM | `*.cdx.json` | Inventory generated with `--sbom` | none |
-| SPDX SBOM | `*.spdx.json` | Inventory generated with `--sbom` | none |
+| CycloneDX SBOM | `*.cdx.json` | Inventory generated with `--sbom` or `--image-sbom`; `sbom-image-<digest>.cdx.json` per image with [per-image `--image-sbom`](integrations.md#per-image-sbom-inventories-87) | none |
+| SPDX SBOM | `*.spdx.json` | Inventory generated with `--sbom` or `--image-sbom`; `sbom-image-<digest>.spdx.json` per image with per-image `--image-sbom` | none |
 
 The report renderers are deterministic for the same report, template and generation time. The CLI supplies the current render time for Markdown, HTML, DOCX and VEX. Without a time, DOCX core properties and archive entries use 1980-01-01. Raw Syft inventories are not guaranteed to be byte-identical across scans: CycloneDX serial numbers, timestamps and root IDs, and SPDX namespaces and creation times, can vary.
 
@@ -119,6 +119,17 @@ The region is line 1. A `logicalLocations` entry names the package and its purl,
 | GitHub code scanning | Accepts the file and shows an alert on a path that does not exist in the repository. The alert cannot annotate a pull request diff. |
 | GitLab SARIF ingestion (Ultimate) | Ingests the finding with the synthetic path. The package segment keeps identities distinct, because GitLab builds finding identity from file, start line and end line. |
 | GitLab Code Quality | Excludes them; Code Quality needs a file in the merge request |
+
+## Image inventories
+
+With [per-image `--image-sbom`](integrations.md#per-image-sbom-inventories-87), each complete `image_inventories` row holds the components of one image's CycloneDX document, and findings are linked within that image only.
+
+- **Scope.** A finding is linked only to components of the row whose `image_digest` equals its own. The same package in two images gives two findings, each linked to its own image's component; a finding is never linked to another image.
+- **Join.** Components and findings join on the package URL without qualifiers or subpath, plus the version. When the candidates are one package identity, every candidate is linked, as for the checkout inventory. When they are several (the same package in several arch variants), only the `arch`, `type` and `classifier` qualifiers may break the tie, comparing names both sides carry. `distro` is never compared: Trivy writes `distro=debian-12.4` where Syft writes `distro=debian-12`.
+- **Ambiguity.** A tie that remains is not linked: the finding's `inventory_components` stays empty, its fingerprint is listed in the row's `ambiguous_findings` and in `ambiguous_observations` of every candidate component, and it counts in `correlation.ambiguous`. `correlation` also counts `matched` and `unmatched` findings of that image; license findings are not counted.
+- **Licenses.** A policy with `licenses` produces license findings for each image inventory, with the image digest in the fingerprint as for the single-image SBOM, so existing exceptions keep matching. `gate` with the same policy recomputes the same findings and links.
+
+`gate`, `report` and `remediation` refuse a saved report whose `image_inventories` rows are malformed, with `invalid image inventory` and exit 2. The technical Markdown, HTML, DOCX, CSV and SARIF reports do not list image inventories; the JSON report and the CI summary do.
 
 ## Dependency remediation worklist
 
