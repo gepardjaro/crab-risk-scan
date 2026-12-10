@@ -20,7 +20,8 @@ ChatGPT account, so a run refuses a consent given for other values.
 
 Only refusals that come before any generation are sent again: rate limits and overloads, twice at most, within 60
 seconds. A timeout or a server error after the request was accepted fails that finding without a second request,
-because the first one may already be billed.
+because the first one may already be billed. So does a rate limit or an overload that an accepted answer reports: an
+error inside an HTTP 200 answer, or inside the ChatGPT event stream.
 
 ## LiteLLM gateway
 
@@ -158,11 +159,14 @@ usage limit shared by every app that uses the plan.
 | Session expired, revoked or disconnected in ChatGPT Settings | `provider_session_expired`, `provider_session_rejected`, `provider_refresh_rejected` | The run stops; the tokens of an expired session are removed; sign in again |
 | Another account signed in since the preview | `provider_account_changed` | The run stops |
 | Rate limit, usage or account information temporarily unavailable | `provider_rate_limited`, `provider_unavailable` | Retried, then the run stops |
-| A server error after the request was accepted, or a stream that ends early | `provider_server_error`, `provider_stream_interrupted` | That finding fails; not sent again |
+| A server error after the request was accepted, an overload reported inside an accepted answer, or a stream that ends early | `provider_server_error`, `provider_stream_interrupted` | That finding fails; not sent again |
+| Token renewal failed without a clear answer (timeout, connection loss, server error, unusable new tokens) | `provider_timeout`, `provider_connection`, `provider_server_error`, `provider_invalid_response` | The run stops: OpenAI may already have rotated the renewal token, which is never sent twice |
 
 Tokens renew automatically about five minutes before they expire; renewal is serialized across CRAB processes.
-Credentials stay out of reports, analysis documents, previews and messages. They are kept per computer and per user,
-never in a checkout:
+Credentials stay out of reports, analysis documents, previews and messages: `status` shows only the scopes CRAB
+requested and leaves out any model entry that contains a token of the session. They are kept per computer and per
+user, never in a checkout. The `chatgpt` provider refuses a store inside the checkout under analysis, and on Windows a
+store on a network path:
 
 | System | Location | Protection |
 |---|---|---|

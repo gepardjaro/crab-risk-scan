@@ -219,6 +219,7 @@ class OpenRouterProvider(RemoteProvider):
         if status != 200:
             raise classify(status, document, headers)
         failure = chat_completions.error_object(document)
-        if failure is not None:
-            raise classify(chat_completions.error_status(failure, 500), {"error": failure}, headers)
+        if failure is not None:  # OpenRouter accepted the request: an overload here is not sent again
+            raise chat_completions.admitted(classify(chat_completions.error_status(failure, 500), {"error": failure},
+                                                     headers))
         return chat_completions.answer(document, (self.api_key,))

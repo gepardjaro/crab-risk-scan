@@ -193,6 +193,12 @@ class LiteLLMTest(unittest.TestCase):
         result = self.provider.complete(REQUEST)
         self.assertEqual((result.text, result.incomplete, result.usage),
                          ("", True, {"input_tokens": 11, "output_tokens": 7}))
+        posts = [request for request in self.gateway.requests if request[0] == "POST"]
+        for code in ("429", "503"):  # the gateway accepted the request: the model may already have run
+            failure = self.failure(200, error("litellm.RateLimitError: upstream busy", code=code))
+            self.assertEqual((failure.token, failure.fatal), ("server_error", False))
+        self.assertEqual(len([request for request in self.gateway.requests if request[0] == "POST"]) - len(posts), 2)
+        self.assertEqual(self.sleeps, [])
 
     def test_redirects_are_not_followed(self):
         elsewhere = Stub()
@@ -220,6 +226,9 @@ class LiteLLMTest(unittest.TestCase):
         for url in (None, " ", 4000):
             with self.subTest(url=url), self.assertRaisesRegex(ProviderConfigError, "needs the base_url option"):
                 provider_for(url, policy=None)
+        with self.assertRaises(ProviderConfigError) as caught:
+            provider_for("https://[::1", policy=None)
+        self.assertIsNone(caught.exception.__context__)  # the parser's error may quote the URL
         with self.assertRaisesRegex(ProviderConfigError, "unknown litellm option"):
             provider_for(self.gateway.url, policy=None, temperature=0)
 

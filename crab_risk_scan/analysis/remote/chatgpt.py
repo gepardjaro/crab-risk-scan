@@ -8,11 +8,14 @@ Success is only a `response.completed` event. Usage-limit and eligibility refusa
 switches to an API key or another billing path on its own. The account is resolved when the provider is built,
 for the preview and again for the run, and is part of the consented settings.
 """
+from pathlib import Path
+
 from ..chatgpt import oauth, sse
 from ..chatgpt.store import Store, StoreError
 from ..providers import ProviderConfigError, ProviderError, ProviderResult
 from . import chat_completions
 from .base import RemoteProvider, Retry, answer_schema, error, header, parse_object, retry_after, usage
+from .openai import _final_message
 
 STREAM_LIMIT = 8 * 1024 * 1024
 SIGN_IN = "Sign in with `crab-risk-scan analysis chatgpt sign-in`."
@@ -99,29 +102,41 @@ def http_failure(status, document, headers):
 
 
 def _stream_failure(failure, headers):
+    """The failure event of an accepted stream; a refusal is not sent again (see chat_completions.admitted)."""
     code = failure.get("code") if isinstance(failure, dict) else None
-    return (_coded(code, headers) if isinstance(code, str) else None) or error("server_error")
+    return chat_completions.admitted((_coded(code, headers) if isinstance(code, str) else None)
+                                     or error("server_error"))
 
 
-def _completed(response, deltas, refused, secrets):
+def _completed(response, items, deltas, refused, secrets):
+    """The verdict: the final assistant message, chosen as the openai provider chooses it, so commentary is never
+    part of it. The message comes from the completed response, else from the stream's finished output items; its
+    text from its content, else from the deltas streamed for it."""
     if not isinstance(response, dict):
         raise error("invalid_response")
     counts = response.get("usage") if isinstance(response.get("usage"), dict) else {}
     counts = usage(counts.get("input_tokens"), counts.get("output_tokens"))
     if response.get("status") == "incomplete":
         return _incomplete(response, counts)
+    output = response.get("output")
+    output = output if isinstance(output, list) and output else items
+    message = _final_message(output)
+    content = message.get("content") if message is not None else None
     texts = []
-    for item in response.get("output") if isinstance(response.get("output"), list) else ():
-        if not isinstance(item, dict) or item.get("type") != "message":
-            continue
-        for part in item.get("content") if isinstance(item.get("content"), list) else ():
-            if isinstance(part, dict) and part.get("type") == "output_text" and isinstance(part.get("text"), str):
-                texts.append(part["text"])
-            elif isinstance(part, dict) and part.get("type") == "refusal":
-                refused = True
+    for part in content if isinstance(content, list) else ():
+        if isinstance(part, dict) and part.get("type") == "output_text" and isinstance(part.get("text"), str):
+            texts.append(part["text"])
+        elif isinstance(part, dict) and part.get("type") == "refusal":
+            refused = True
     if refused:
         raise error("blocked")
-    text = "".join(texts) or "".join(deltas)
+    if message is not None:
+        streamed = deltas.get(message.get("id"), ())
+    elif any(isinstance(item, dict) and item.get("type") == "message" for item in output):
+        streamed = ()  # messages, but no final one: commentary is never the verdict
+    else:
+        streamed = deltas[next(reversed(deltas))] if deltas else ()  # no output items: the last item streamed
+    text = "".join(texts) or "".join(streamed)
     if not text.strip():
         raise error("invalid_response")
     if chat_completions.carries_credential(text, secrets):
@@ -138,17 +153,20 @@ def _incomplete(response, counts):
 
 def read_stream(response, secrets=()):
     """The answer of a Responses event stream; only `response.completed` is a success. A stream that ends without
-    a final event fails the finding (`stream_interrupted`)."""
+    a final event fails the finding (`stream_interrupted`). Text deltas are kept per output item."""
     headers = response.headers
-    deltas, refused = [], False
+    items, deltas, refused = [], {}, False
     for name, data in sse.events(response):
         kind = data.get("type") if isinstance(data.get("type"), str) else name
         if kind == "response.output_text.delta" and isinstance(data.get("delta"), str):
-            deltas.append(data["delta"])
+            item = data.get("item_id")
+            deltas.setdefault(item if isinstance(item, str) else None, []).append(data["delta"])
+        elif kind == "response.output_item.done" and isinstance(data.get("item"), dict):
+            items.append(data["item"])
         elif kind in ("response.refusal.delta", "response.refusal.done"):
             refused = True
         elif kind == "response.completed":
-            return _completed(data.get("response"), deltas, refused, secrets)
+            return _completed(data.get("response"), items, deltas, refused, secrets)
         elif kind == "response.incomplete":
             return _incomplete(data.get("response"), None)
         elif kind == "response.failed":
@@ -168,7 +186,7 @@ class ChatGPTProvider(RemoteProvider):
 
     def __init__(self, model, *, policy=None, api_key=None, settings=None):
         super().__init__(model, policy=policy, api_key=api_key, settings=settings)
-        self.store = Store()
+        self.store = None  # opened by pin()
         self.record_id = self.subject = self.label = None
         self.known = set()
 
@@ -187,17 +205,26 @@ class ChatGPTProvider(RemoteProvider):
     def from_config(cls, options, *, model, policy, environ, config_dir, untrusted=()):
         provider = super().from_config(options, model=model, policy=policy, environ=environ, config_dir=config_dir,
                                        untrusted=untrusted)
-        provider.pin()
+        provider.pin(untrusted)
         return provider
 
-    def pin(self):
+    def pin(self, untrusted=()):
         """Resolve the account (the `account` option, else the active one) without reading tokens. The preview
-        refuses when it is not signed in for plan usage, so nothing is prepared for an account that cannot pay."""
+        refuses when it is not signed in for plan usage, so nothing is prepared for an account that cannot pay. The
+        store must be on this computer (Store refuses a network path) and outside the checkout under analysis."""
         account = self.options.get("account")
+        record = inside = False
         try:
-            record = self.store.find(account) if account else self.store.active()
-        except StoreError:
+            self.store = Store()
+            inside = any(self.store.root.resolve().is_relative_to(Path(root).resolve()) for root in untrusted)
+            if not inside:
+                record = self.store.find(account) if account else self.store.active()
+        except (StoreError, OSError, RuntimeError):  # RuntimeError: a link loop in Python 3.11's resolve()
             record = False
+        if inside:
+            raise ProviderConfigError("the ChatGPT account store is inside the checkout under analysis, which must "
+                                      "not supply an account; keep XDG_CONFIG_HOME (LOCALAPPDATA on Windows) outside "
+                                      "the checkout")
         if record is False:
             raise ProviderConfigError(ADVICE["credential_store"])
         if record is None or not record.signed_in:

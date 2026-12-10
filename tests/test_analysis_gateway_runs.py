@@ -240,6 +240,22 @@ class Runs(unittest.TestCase):
         self.assertEqual((status, document, stub.requests), (2, None, []))
         self.assertIn("sign-in --reconsent", err)
 
+    def test_chatgpt_stops_when_a_renewal_gets_no_clear_answer(self):
+        self.signed_in()
+
+        def reply(request):
+            if request["path"] == "/oauth/token":  # OpenAI may have rotated the renewal token before failing
+                return Reply(500, {"error": "server_error"})
+            return Reply(401, {"detail": "token expired"})
+        with self.plan(reply) as stub, mock.patch.object(oauth, "TOKEN_URL", stub.url + "/oauth/token"):
+            _, status, document, err = self.analyse("chatgpt", "gpt-6.2-sol")
+        self.assertEqual(status, 2)
+        # Two findings, one renewal: the second finding is never sent with the possibly spent renewal token.
+        self.assertEqual([request["path"] for request in stub.requests], ["/v1/models", "/v1/responses",
+                                                                          "/oauth/token"])
+        self.assertEqual({outcome[2] for outcome in self.outcomes(document).values()}, {"provider_server_error"})
+        self.assert_private(document, err, ACCESS, METERED)
+
     # Consent
 
     def changed_after_preview(self, provider, model, before, after, change=None):

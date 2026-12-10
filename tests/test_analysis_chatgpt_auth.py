@@ -616,11 +616,12 @@ class ChatGPTAuthTest(unittest.TestCase):
                 self.assertEqual((cleared.client_id, cleared.subject), (ISSUED, SUBJECT))
                 self.openai.replies[("POST", "/api/accounts/oauth/token")] = self.token_endpoint
 
-    def test_temporary_refresh_failures_keep_the_credentials(self):
+    def test_refresh_failures_keep_the_credentials_and_ambiguous_ones_stop_the_run(self):
         identifier = self.signed_in(expires_in=0)
         for status, document, token, fatal in (
-                (503, {"error": "temporarily_unavailable"}, "unavailable", True),  # retried by the run (Retry)
-                (500, {"error": "server_error"}, "server_error", False),  # may have rotated the token: not resent
+                (503, {"error": "temporarily_unavailable"}, "unavailable", True),  # refused before use: retried
+                (500, {"error": "server_error"}, "server_error", True),  # may have rotated the token: the run stops
+                (200, {"access_token": ACCESS2}, "invalid_response", True),  # rotated, but the successor is unusable
                 (401, {"error": "invalid_client"}, "invalid_client", True)):
             with self.subTest(status=status):
                 self.openai.replies[("POST", "/api/accounts/oauth/token")] = (status, document)
@@ -629,6 +630,14 @@ class ChatGPTAuthTest(unittest.TestCase):
                 self.assertEqual((caught.exception.token, caught.exception.fatal), (token, fatal))
                 self.assertIs(isinstance(caught.exception, base.Retry), status == 503)
                 self.assertEqual(self.store.load(identifier).refresh_token, REFRESH)
+
+        class Unanswered:  # the renewal may have reached OpenAI, but no answer came back
+            def request(self, *args, **kwargs):
+                raise ProviderError("timeout")
+
+        with self.assertRaises(ProviderError) as caught:
+            oauth.ensure_fresh(Unanswered(), self.store, identifier)
+        self.assertEqual((caught.exception.token, caught.exception.fatal), ("timeout", True))
 
     def test_renewal_without_the_plan_scope_disables_plan_usage(self):
         identifier = self.signed_in(expires_in=0)
@@ -659,6 +668,15 @@ class ChatGPTAuthTest(unittest.TestCase):
         self.assertEqual((caught.exception.token, caught.exception.fatal), ("plan_usage_disabled", True))
         renewed = self.store.load(identifier)
         self.assertEqual((renewed.refresh_token, renewed.plan_usage), (REFRESH2, False))
+
+    def test_only_requested_scopes_are_kept(self):
+        identifier = self.signed_in(expires_in=0)
+        self.openai.replies[("POST", "/api/accounts/oauth/token")] = (200, {
+            "access_token": ACCESS2, "refresh_token": REFRESH2, "token_type": "Bearer", "expires_in": 3600,
+            "scope": f"openid email offline_access {PLAN_SCOPE} api.connectors.read {REFRESH2}"})
+        renewed = oauth.ensure_fresh(self.transport, self.store, identifier)
+        self.assertEqual(renewed.scopes, (PLAN_SCOPE, "email", "offline_access", "openid"))
+        self.assertEqual(self.store.load(identifier).scopes, renewed.scopes)
 
     def test_a_rejected_token_is_renewed_only_if_still_current(self):
         identifier = self.signed_in()
@@ -713,6 +731,8 @@ class ChatGPTAuthTest(unittest.TestCase):
         output = io.StringIO()
         self.openai.replies[("GET", "/v1/models")] = (200, {"models": [
             {"slug": "gpt-6.2-sol", "display_name": "GPT-6.2 Sol", "visibility": "list"},
+            {"slug": ACCESS, "display_name": "Echo", "visibility": "list"},  # a session token is never printed
+            {"slug": "gpt-echo", "display_name": f"Echo {REFRESH}", "visibility": "list"},
             {"slug": "hidden-model", "display_name": "Hidden", "visibility": "hide"}]})
         with mock.patch("crab_risk_scan.analysis.chatgpt.store.state_dir", return_value=self.root), \
                 mock.patch.object(commands, "_transport", return_value=self.transport), \
@@ -724,6 +744,7 @@ class ChatGPTAuthTest(unittest.TestCase):
         self.assertIn("ChatGPT plan usage: enabled", text)
         self.assertIn("gpt-6.2-sol (GPT-6.2 Sol)", text)
         self.assertNotIn("hidden-model", text)
+        self.assertNotIn("gpt-echo", text)
         self.assert_no_tokens(text)
         self.assertNotIn(self.store.load(self.store.active().id).id_token, text)
 
@@ -768,6 +789,15 @@ class StoreTest(unittest.TestCase):
         path.write_text(json.dumps(document))
         self.assertIsNone(self.store.load(record.id).access_token)
         self.assertFalse(self.store.load(record.id).signed_in)
+
+    @unittest.skipUnless(os.name == "nt", "Windows network paths")
+    def test_store_refuses_a_network_path_before_touching_it(self):
+        for root in (r"\\fileserver\share\crab", "//fileserver/share/crab", "\\\\?\\UNC\\fileserver\\share\\crab"):
+            with self.subTest(root=root), self.assertRaisesRegex(StoreError, "local disk"):
+                Store(root)
+        with mock.patch.dict(os.environ, {"LOCALAPPDATA": r"\\fileserver\share"}), \
+                self.assertRaisesRegex(StoreError, "local disk"):
+            Store()
 
     @unittest.skipIf(os.name == "nt", "POSIX permissions")
     def test_posix_store_fails_closed_when_not_private(self):

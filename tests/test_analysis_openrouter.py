@@ -222,6 +222,17 @@ class OpenRouterTest(unittest.TestCase):
         refused = {**ANSWER, "choices": [{"index": 0, "finish_reason": "stop",
                                           "message": {"role": "assistant", "content": None, "refusal": "No."}}]}
         self.assertEqual(self.failure(200, refused).token, "blocked")
+        before = len(self.posts())
+        overloaded = {"id": "gen-4", "choices": [{"index": 0, "finish_reason": "error",
+                                                  "message": {"role": "assistant", "content": '{"verdict": "fa'},
+                                                  "error": {"code": 503, "message": "Provider overloaded",
+                                                            "metadata": {"error_type": "provider_overloaded"}}}]}
+        limited = {"id": "gen-5", "error": {"code": 429, "message": "Rate limit exceeded",
+                                            "metadata": {"error_type": "rate_limit_exceeded"}}}
+        for body in (overloaded, limited):  # OpenRouter accepted the request: the model may already have run
+            failure = self.failure(200, body)
+            self.assertEqual((failure.token, failure.fatal), ("server_error", False))
+        self.assertEqual((len(self.posts()) - before, self.sleeps), (2, []))
 
     def test_redirects_are_not_followed(self):
         failure = self.failure(302, b"", {"Location": "https://example.com/api/v1/chat/completions"})

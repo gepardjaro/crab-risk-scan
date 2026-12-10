@@ -320,8 +320,8 @@ class ChatGPTProviderTest(unittest.TestCase):
         filtered = ("response.incomplete", {"type": "response.incomplete", "response": {
             "status": "incomplete", "incomplete_details": {"reason": "content_filter"}}})
         refusal = ("response.completed", {"type": "response.completed", "response": {
-            "status": "completed", "output": [{"type": "message", "content": [{"type": "refusal",
-                                                                               "refusal": "I can't help"}]}]}})
+            "status": "completed", "output": [{"type": "message", "role": "assistant", "content": [
+                {"type": "refusal", "refusal": "I can't help"}]}]}})
         error_event = ("error", {"type": "error", "code": "server_error", "message": "boom"})
         limit = sse.LINE_LIMIT
         prefix, suffix = b'data: {"type": "response.output_text.delta", "delta": "', b'"}'
@@ -365,6 +365,55 @@ class ChatGPTProviderTest(unittest.TestCase):
         self.assertIn("sign-in", self.provider.advice("session_expired"))
         self.assertEqual(self.api.calls("GET", "/v1/models") + self.api.calls("POST", "/v1/responses"), [])
         self.assertFalse(self.store.load(self.record.id).signed_in)
+
+    def test_a_failure_inside_an_accepted_stream_is_not_sent_again(self):
+        # A rate limit or overload after the stream began: the model may already have run on the plan's allowance.
+        for code in ("rate_limit_exceeded", "subscription_sharing_usage_unavailable"):
+            with self.subTest(code=code):
+                before = len(self.api.calls("POST", "/v1/responses"))
+                error = self.failure((200, SSE, stream(delta('{"verdict": "fa'), failed(code))))
+                self.assertEqual((error.token, error.fatal), ("server_error", False))
+                self.assertEqual(len(self.api.calls("POST", "/v1/responses")) - before, 1)
+        self.assertEqual(self.sleeps, [])
+
+    def test_the_verdict_is_the_final_answer_never_commentary(self):
+        def message(item, phase, text):
+            return {"type": "message", "id": item, "role": "assistant", "status": "completed", "phase": phase,
+                    "content": [{"type": "output_text", "text": text, "annotations": []}]}
+
+        def streamed(item):
+            return ("response.output_text.delta", {"type": "response.output_text.delta", "item_id": item["id"],
+                                                   "delta": item["content"][0]["text"]})
+
+        def done(item):
+            return ("response.output_item.done", {"type": "response.output_item.done", "item": item})
+
+        commentary = message("msg_1", "commentary", "Checking how the value reaches the call. ")
+        final = message("msg_2", "final_answer", VERDICT)
+        self.assertEqual(self.send((200, SSE, stream(completed(output=[commentary, final])))).text, VERDICT)
+        # A completed event that repeats no output: the finished items choose the message, its deltas the text.
+        body = stream(streamed(commentary), done(commentary), streamed(final), done({**final, "content": []}),
+                      completed(output=[]))
+        self.assertEqual(self.send((200, SSE, body)).text, VERDICT)
+        self.assertEqual(self.failure((200, SSE, stream(completed(output=[commentary])))).token, "invalid_response")
+
+    def test_an_ambiguous_renewal_stops_the_run(self):
+        token_path = "/api/accounts/oauth/token"
+        for reply, token in (((500, {}, {}), "server_error"),
+                             ((200, {}, {"access_token": ACCESS2}), "invalid_response")):  # spent, successor unusable
+            with self.subTest(token=token):
+                before = len(self.api.calls("POST", token_path))
+                self.api.replies[("POST", token_path)] = reply
+                error = self.failure((401, {}, {"detail": "token expired"}))
+                self.assertEqual((error.token, error.fatal), (token, True))  # never sent a second time
+                self.assertEqual(len(self.api.calls("POST", token_path)) - before, 1)
+        self.assertEqual(self.store.load(self.record.id).refresh_token, REFRESH)
+
+    def test_a_store_inside_the_checkout_is_refused(self):
+        with self.assertRaisesRegex(ProviderConfigError, "inside the checkout"):
+            chatgpt.ChatGPTProvider.from_config({}, model="gpt-6.2-sol", policy=netpolicy.NO_POLICY, environ={},
+                                                config_dir=None, untrusted=(self.store.root.parent,))
+        self.assertEqual(self.api.requests, [])
 
 
 if __name__ == "__main__":

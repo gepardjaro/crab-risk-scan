@@ -45,6 +45,7 @@ DISCOVERY_URL = ISSUER + "/.well-known/openid-configuration"
 API_URL = "https://api.openai.com/v1"
 RESOURCE = "https://api.openai.com/v1"
 SCOPES = "openid profile email offline_access resource.invoke chatgpt.tokens.use.direct"
+REQUESTED_SCOPES = frozenset(SCOPES.split())
 DYNAMIC_CLIENT = "dynamic_agent_client"
 AGENT_NAME = "CRAB"
 CALLBACK_PATH = "/auth/callback"
@@ -118,7 +119,9 @@ def _moment(value):
 
 
 def _scopes(value):
-    return tuple(sorted({part for part in value.split() if _TOKEN.fullmatch(part)}))
+    """The requested scopes the token endpoint granted. Anything else it lists is dropped, so no other server text is
+    stored (outside the sealed token fields on Windows) or shown by `status`."""
+    return tuple(sorted(REQUESTED_SCOPES.intersection(value.split())))
 
 
 def _tokens(document, now, saved_scopes=None):
@@ -583,13 +586,19 @@ def ensure_fresh(transport, store, record_id, *, now=time.time, margin=REFRESH_M
                 due = record.earliest_refresh_at <= moment
         if not due:
             return record
-        status, document, headers = _form(transport, TOKEN_URL, {
-            "grant_type": "refresh_token", "client_id": record.client_id, "refresh_token": record.refresh_token,
-            "resource": RESOURCE})
+        failed = None
+        try:
+            status, document, headers = _form(transport, TOKEN_URL, {
+                "grant_type": "refresh_token", "client_id": record.client_id, "refresh_token": record.refresh_token,
+                "resource": RESOURCE})
+        except ProviderError as exc:
+            failed = exc.token
+        if failed is not None:  # the refresh token may have reached OpenAI and been rotated: never send it again
+            raise ProviderError(failed, fatal=True)
         if status == 200:
             tokens = _tokens(document, moment, record.scopes)
-            if tokens is None:
-                raise error("invalid_response")
+            if tokens is None:  # the refresh token was spent, and its successor is unusable
+                raise ProviderError("invalid_response", fatal=True)
             record = replace(record, access_token=tokens["access_token"], refresh_token=tokens["refresh_token"],
                              expires_at=tokens["expires_at"], earliest_refresh_at=tokens["earliest_refresh_at"],
                              scopes=tokens["scopes"], saved_at=moment, generation=record.generation + 1,
@@ -606,8 +615,8 @@ def ensure_fresh(transport, store, record_id, *, now=time.time, margin=REFRESH_M
             raise ProviderError("invalid_client", fatal=True)
         if status in (429, 503):  # refused before the refresh token was used
             raise Retry("unavailable", after=retry_after(headers))
-        if status >= 500:  # the token may have been rotated before the failure: not sent again
-            raise error("server_error")
+        if status >= 500:  # the token may have been rotated before the failure: the run stops instead of reusing it
+            raise ProviderError("server_error", fatal=True)
         raise ProviderError("refresh_rejected", fatal=True)
 
 
@@ -641,21 +650,25 @@ def sign_out(transport, store, record_id, *, sleep=time.sleep, attempts=3):
         return confirmed
 
 
-def listed_models(document):
-    """(slug, display name) of the account's catalog entries meant for display, in the server's order."""
+def listed_models(document, secrets=()):
+    """(slug, display name) of the account's catalog entries meant for display, in the server's order. An entry
+    that contains a token of the session is left out, so an echo is never printed."""
     models = document.get("models") if isinstance(document, dict) else None
     found = []
     for model in models if isinstance(models, list) else ():
         if isinstance(model, dict) and model.get("visibility") == "list" and isinstance(model.get("slug"), str) \
                 and _SLUG.fullmatch(model["slug"]):
-            name = model.get("display_name")
-            found.append((model["slug"], name if isinstance(name, str) and name.isprintable() and len(name) <= 100
-                          else model["slug"]))
+            slug, name = model["slug"], model.get("display_name")
+            if not isinstance(name, str) or not name.isprintable() or len(name) > 100:
+                name = slug
+            if not any(secret and (secret in slug or secret in name) for secret in secrets):
+                found.append((slug, name))
     return found
 
 
-def models(transport, access_token):
-    """GET the account-specific model catalog: (status, [(slug, display name)], headers, document)."""
+def models(transport, access_token, secrets=()):
+    """GET the account-specific model catalog: (status, [(slug, display name)], headers, document). Entries that
+    contain one of `secrets` are left out."""
     status, document, headers = transport.json("GET", API_URL + "/models",
                                                headers={"Authorization": f"Bearer {access_token}"})
-    return status, listed_models(document) if status == 200 else [], headers, document
+    return status, listed_models(document, secrets) if status == 200 else [], headers, document

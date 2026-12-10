@@ -69,8 +69,8 @@ def run_sign_out(args):
     from ..remote.base import Retry
     from . import oauth
     from .store import Store, StoreError
-    store = Store()
     try:
+        store = Store()  # refuses a network path before touching it
         record = _selected(store, args.account)
         confirmed = oauth.sign_out(_transport(args), store, record.id)
     except (LookupError, oauth.SignInError, StoreError, netpolicy.PolicyError) as exc:
@@ -94,8 +94,8 @@ def run_status(args):
     from ..remote.base import Retry
     from . import oauth
     from .store import Store, StoreError
-    store = Store()
     try:
+        store = Store()
         records = store.records()
         active = store.active()
     except StoreError as exc:
@@ -121,8 +121,8 @@ def run_status(args):
         return _fail("status", "no active ChatGPT account; run `crab-risk-scan analysis chatgpt sign-in`")
     try:
         transport = _transport(args)
-        token = oauth.ensure_fresh(transport, store, active.id).access_token
-        status, models, _, _ = oauth.models(transport, token)
+        fresh = oauth.ensure_fresh(transport, store, active.id)
+        status, models, _, _ = oauth.models(transport, fresh.access_token, fresh.secrets())
     except (StoreError, netpolicy.PolicyError) as exc:
         return _fail("status", exc)
     except (ProviderError, Retry) as exc:

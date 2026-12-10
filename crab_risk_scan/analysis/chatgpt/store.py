@@ -26,7 +26,7 @@ import sys
 import time
 import uuid
 from dataclasses import dataclass, replace
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 
 PLAN_SCOPE = "chatgpt.tokens.use.direct"
 ISSUER = "https://auth.openai.com"
@@ -281,6 +281,9 @@ def _replace(source, target):
 class Store:
     def __init__(self, root=None):
         self.root = Path(root) if root is not None else state_dir()
+        if os.name == "nt" and PureWindowsPath(self.root).drive.startswith("\\\\"):
+            # A UNC or device path: opening it would connect to another computer outside the network policy.
+            raise StoreError("the ChatGPT account store must be on a local disk, not a network path")
         self.accounts = self.root / "accounts"
 
     def _directories(self, create):

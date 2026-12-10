@@ -39,6 +39,7 @@ def _base_url(value):
     if not isinstance(value, str) or not value.strip():
         raise ProviderConfigError("the litellm provider needs the base_url option: the gateway's https URL, or "
                                   "http://127.0.0.1:PORT for a gateway on this computer")
+    invalid = False
     try:
         parts = urllib.parse.urlsplit(value)
         if parts.query or parts.fragment or "?" in value or "#" in value:
@@ -48,8 +49,10 @@ def _base_url(value):
         if any(netpolicy.origin(base + path)[0] != canonical for path in ("/chat/completions", "/models")):
             raise ValueError("the endpoint leaves the gateway origin")
     except ValueError:
+        invalid = True
+    if invalid:  # raised outside the except block: the ValueError may quote the URL
         raise ProviderConfigError("base_url must be https, or plain http to a numeric loopback address, without "
-                                  "credentials, query or fragment") from None
+                                  "credentials, query or fragment")
     return base
 
 
@@ -158,7 +161,7 @@ class LiteLLMProvider(RemoteProvider):
         if status != 200:
             raise classify(status, document, headers)
         failure = chat_completions.error_object(document)
-        if failure is not None:
-            raise classify(chat_completions.error_status(failure, 500),
-                           document if "error" in document else {"error": failure}, headers)
+        if failure is not None:  # the gateway accepted the request: an overload here is not sent again
+            raise chat_completions.admitted(classify(chat_completions.error_status(failure, 500),
+                                                     document if "error" in document else {"error": failure}, headers))
         return chat_completions.answer(document, (self.api_key,))

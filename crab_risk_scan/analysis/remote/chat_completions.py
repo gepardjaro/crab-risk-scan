@@ -8,7 +8,7 @@ import re
 
 from ..providers import ProviderResult
 from ..run import CONTROL, FENCE, INVISIBLE
-from .base import answer_schema, error, usage
+from .base import Retry, answer_schema, error, usage
 
 _STATUS = re.compile(r"[1-5][0-9]{2}")
 
@@ -82,6 +82,13 @@ def error_status(failure, default):
     if isinstance(code, str) and _STATUS.fullmatch(code):
         code = int(code)
     return code if type(code) is int and 100 <= code <= 599 else default
+
+
+def admitted(failure):
+    """A failure reported after the request was accepted: inside an HTTP 200 answer or an open event stream. The
+    model may already have run and been billed, so a refusal that would be sent again before generation fails only
+    this finding (`server_error`) instead; other failures are kept."""
+    return error("server_error") if isinstance(failure, Retry) else failure
 
 
 def _content(value):
