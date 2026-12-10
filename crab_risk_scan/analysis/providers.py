@@ -1,10 +1,13 @@
 """The provider interface for Report Analysis and the offline replay provider. No network code.
 
-Remote and local providers (#61-#66) subclass Provider and add themselves to REGISTRY. Each one
-validates its own options and resolves its own credentials; the core never reads API keys. A
-provider receives the trusted system text and the enveloped evidence, never the report itself.
+Remote and local providers (#61-#66) subclass Provider. In-process providers are listed in REGISTRY;
+remote ones live in `crab_risk_scan.analysis.remote`, are listed in REMOTE and are imported only when a
+configuration names them. Each one validates its own options and resolves its own credentials; the core
+never reads API keys. A provider receives the trusted system text and the enveloped evidence, never the
+report itself.
 """
 from dataclasses import dataclass
+import importlib
 import os
 from pathlib import Path
 import re
@@ -79,6 +82,21 @@ class Provider:
         return {"name": self.name, "kind": self.kind, "origin": self.origin(), "model": self.model,
                 "billing": self.billing}
 
+    def settings(self):
+        """Request settings outside describe() that consent must cover, such as an output token cap or the
+        variable that holds the key: the preview shows them and payload_sha256 includes them. JSON values only;
+        never a secret."""
+        return {}
+
+    def notes(self):
+        """Fixed lines that `analysis preview` and `analysis run` print before consent and submission, such as
+        billing and data use. They are not part of the payload digest; `describe()` is."""
+        return []
+
+    def advice(self, token):
+        """One fixed line of guidance for a provider_<token> failure, or None. Never model or source text."""
+        return None
+
     def complete(self, request):
         raise NotImplementedError
 
@@ -146,8 +164,24 @@ class ReplayProvider(Provider):
         raise ProviderError(value["error"], value.get("fatal", False))
 
 
-# Extended by the provider modules of #61-#66; no entry-point loading.
+# In-process providers; no entry-point loading.
 REGISTRY = {"replay": ReplayProvider}
+# Remote providers (#61-#66) by name: (module, class), imported on first use.
+REMOTE = {"openai": ("crab_risk_scan.analysis.remote.openai", "OpenAIProvider"),
+          "anthropic": ("crab_risk_scan.analysis.remote.anthropic", "AnthropicProvider"),
+          "gemini": ("crab_risk_scan.analysis.remote.gemini", "GeminiProvider")}
+
+
+def provider_class(name):
+    """The provider class registered under `name`, or None."""
+    if not isinstance(name, str):
+        return None
+    if name in REGISTRY:
+        return REGISTRY[name]
+    if name in REMOTE:
+        module, attribute = REMOTE[name]
+        return getattr(importlib.import_module(module), attribute)
+    return None
 
 
 def load_config(path, source_root, *, policy=None, environ=None):
@@ -174,7 +208,7 @@ def load_config(path, source_root, *, policy=None, environ=None):
         raise ProviderConfigError("unknown provider configuration key")
     if doc.get("version") != 1 or type(doc.get("version")) is not int:
         raise ProviderConfigError("unsupported provider configuration version")
-    provider = REGISTRY.get(doc.get("provider")) if isinstance(doc.get("provider"), str) else None
+    provider = provider_class(doc.get("provider"))
     if provider is None:
         raise ProviderConfigError("unknown provider")
     try:
