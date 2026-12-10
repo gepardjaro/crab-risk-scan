@@ -365,6 +365,22 @@ class CorrelationTests(Fixture):
         self.assertEqual(libbaz["inventory_components"],
                          [component(arm64, "pkg:deb/debian/libbaz@3.0?arch=arm64&distro=debian-12")[0]])
 
+    def test_arch_breaks_a_tie_between_epoch_versions(self):
+        # The recorded version keeps the epoch that the PURL carries as a qualifier.
+        digest = "sha256:" + "a" * 64
+        purl = "pkg:deb/debian/zlib1g@1.2.13?arch={}&epoch=1"
+        row = {"image_digest": digest, "components": [
+            {"name": "zlib1g", "version": "1:1.2.13", "purl": purl.format(arch), "licenses": [], "direct": None,
+             "observations": []} for arch in ("amd64", "i386")]}
+        hit = {"fingerprint": "1" * 64, "image_digest": digest, "risk_type": "vulnerability",
+               "package": {"purl": purl.format("amd64"), "version": "1:1.2.13"}}
+        bare = {"fingerprint": "2" * 64, "image_digest": digest, "risk_type": "vulnerability",
+                "package": {"purl": "pkg:deb/debian/zlib1g@1.2.13?epoch=1", "version": "1:1.2.13"}}
+        triage.relink_image(row, [hit, bare])
+        self.assertEqual(hit["inventory_components"], [0])
+        self.assertEqual(bare["inventory_components"], [])
+        self.assertEqual(row["correlation"], {"matched": 1, "ambiguous": 1, "unmatched": 0})
+
     def test_unmatched_and_foreign_findings(self):
         row = {"image_digest": "sha256:" + "a" * 64, "components": [
             {"name": "widget", "version": "1.0.0", "purl": WIDGET, "licenses": [], "direct": None,
@@ -656,6 +672,8 @@ class OutputTests(Fixture):
             report = validate(self.execute().report)
         cases = {"components": lambda row: row.pop("components"),
                  "purl": lambda row: row["components"][0].update(purl=7),
+                 "missing purl key": lambda row: row["components"][0].pop("purl"),
+                 "missing version key": lambda row: row["components"][0].pop("version"),
                  "digest": lambda row: row.update(image_digest=CANARY),
                  "duplicate": None}
         for name, change in cases.items():

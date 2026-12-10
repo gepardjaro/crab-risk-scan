@@ -314,13 +314,18 @@ def _oci(reader, selector):
     return _oci_manifest(reader, entry)
 
 
-def _oci_manifest(reader, entry, tags=frozenset()):
-    """One manifest descriptor: its verified manifest, config and layer descriptors."""
+def _manifest_config(reader, entry):
+    """(manifest, manifest digest, config, raw config) of one manifest descriptor, each read and verified."""
     name, digest, _ = reader.descriptor(entry, _MANIFESTS)
     manifest = _struct(reader.metadata(name, digest)[0])
     _schema(manifest, entry["mediaType"])
     name, config_digest, _ = reader.descriptor(manifest.get("config"), _CONFIGS)
-    config, raw = reader.metadata(name, config_digest)
+    return manifest, digest, *reader.metadata(name, config_digest)
+
+
+def _oci_manifest(reader, entry, tags=frozenset()):
+    """One manifest descriptor: its verified manifest, config and layer descriptors."""
+    manifest, digest, config, raw = _manifest_config(reader, entry)
     if "platform" in entry:
         platform = _struct(entry["platform"])
         if any(not platform.get(k) or platform[k] != mapping(config).get(k) for k in ("os", "architecture")):
@@ -686,7 +691,7 @@ class _Child:
     identified: tuple | None = None  # (image, config, raw, ids, layers) of a Docker save entry
 
 
-def _platform_parts(os_name, architecture, variant):
+def _checked_platform(os_name, architecture, variant):
     if (not all(isinstance(v, str) and PLATFORM_PART.fullmatch(v) for v in (os_name, architecture))
             or (variant is not None and not (isinstance(variant, str) and PLATFORM_PART.fullmatch(variant)))):
         raise ValueError("invalid platform")
@@ -702,12 +707,8 @@ def _descriptor_platform(reader, desc):
     if "platform" in desc:
         platform = _struct(desc["platform"])  # os.version, os.features and other keys are never reported
     else:
-        name, digest, _ = reader.descriptor(desc, _MANIFESTS)
-        manifest = _struct(reader.metadata(name, digest)[0])
-        _schema(manifest, desc["mediaType"])
-        name, digest, _ = reader.descriptor(manifest.get("config"), _CONFIGS)
-        platform = _struct(reader.metadata(name, digest)[0])
-    return _platform_parts(platform.get("os"), platform.get("architecture"), platform.get("variant"))
+        platform = _struct(_manifest_config(reader, desc)[2])
+    return _checked_platform(platform.get("os"), platform.get("architecture"), platform.get("variant"))
 
 
 def _index_children(reader, selector):
@@ -750,6 +751,16 @@ def _index_children(reader, selector):
     return index_digest, children
 
 
+def _attestation(desc):
+    """Whether a descriptor declares platform unknown/unknown and the attestation-manifest annotation."""
+    try:
+        platform, annotations = _struct(desc.get("platform")), mapping(desc.get("annotations"))
+    except ValueError:
+        return False
+    return ((platform.get("os"), platform.get("architecture"), platform.get("variant")) == ("unknown", "unknown", None)
+            and annotations.get("vnd.docker.reference.type") == "attestation-manifest")
+
+
 def _classify(reader, raw, tags, index_digest):
     desc = _struct(raw)
     if not isinstance(desc.get("digest"), str) or not _DIGEST.fullmatch(desc["digest"]):
@@ -760,6 +771,10 @@ def _classify(reader, raw, tags, index_digest):
                    desc, frozenset(tags))
     entry = child.entry
     media = desc.get("mediaType")
+    if media in _MANIFESTS and _attestation(desc):
+        # Checked first: an attestation descriptor may carry artifactType and is never read.
+        entry.platform, entry.status, entry.reason = "unknown/unknown", "skipped", "attestation"
+        return child
     if media in _INDEXES or media not in _MANIFESTS or desc.keys() & {"urls", "data", "artifactType"}:
         entry.status = "unsupported"
         entry.reason = "image_index_nested" if media in _INDEXES else "image_archive_unsupported"
@@ -778,9 +793,7 @@ def _classify(reader, raw, tags, index_digest):
         entry.status, entry.reason = "unknown", "image_platform_unknown"
         return child
     entry.platform, child.os = _platform_name(parts), parts[0]
-    annotations = mapping(desc.get("annotations", {}))
-    if parts == ("unknown", "unknown", None) and annotations.get("vnd.docker.reference.type") == "attestation-manifest":
-        entry.status, entry.reason = "skipped", "attestation"
+    mapping(desc.get("annotations", {}))
     return child
 
 
@@ -789,7 +802,7 @@ def _docker_child(reader, selector):
     child = _Child(PlatformEntry("unknown", None, image_digest=image.digest),
                    identified=(image, config, raw, ids, layers))
     try:
-        parts = _platform_parts(config.get("os"), config.get("architecture"), config.get("variant"))
+        parts = _checked_platform(config.get("os"), config.get("architecture"), config.get("variant"))
     except _INVALID:
         child.entry.status, child.entry.reason = "unknown", "image_platform_unknown"
     else:

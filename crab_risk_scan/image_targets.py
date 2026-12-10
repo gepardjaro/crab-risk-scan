@@ -5,8 +5,8 @@ _REFERENCE = re.compile(
     r"(?:(?:[a-z0-9.-]+|\[[a-f0-9:]+\])(?::[0-9]+)?/)?"
     r"[a-z0-9]+(?:[._/-]+[a-z0-9]+)*(?::[\w][\w.-]{0,127})?(?:@sha256:[a-f0-9]{64})?", re.ASCII)
 _VARIABLE = re.compile(r"\$(?:([A-Za-z_]\w*)|\{([A-Za-z_]\w*)(?:(:-|-)([^{}$]*))?\})", re.ASCII)
-_PLATFORM = re.compile(r"[a-z0-9_.-]{1,32}/[a-z0-9_.-]{1,32}(?:/[a-z0-9_.-]{1,32})?")
 PLATFORM_PART = re.compile(r"[a-z0-9_.-]{1,32}")
+_PLATFORM = re.compile("{0}/{0}(?:/{0})?".format(PLATFORM_PART.pattern))
 _LIMIT = 4096
 
 
@@ -168,7 +168,10 @@ class Inventory:
         if pending:
             self.add(None, path, line, stage=max(stage, 0))
 
-    def resolve(self, images):
+    def resolve(self, images, partial=()):
+        """Match references to scanned images. `partial` holds the digests of indexes with a Linux or
+        unidentified child that was not scanned: a reference without a platform may run that child, so it is
+        `ambiguous` unless it names the scanned manifest itself."""
         by_digest, by_tag = {}, {}
         images = list(images)
         for image in images:
@@ -186,7 +189,10 @@ class Inventory:
                 continue
             matches = by_digest.get(ref.split("@")[1], []) if "@" in ref else by_tag.get(_tag_key(ref), [])
             matches = [i for i in matches if not row["platform"] or platform_matches(row["platform"], i.platform)]
-            if len(matches) == 1:
+            if (len(matches) == 1 and not row["platform"] and not ref.endswith("@" + matches[0].digest)
+                    and getattr(matches[0], "index_digest", None) in partial):
+                row["status"] = "ambiguous"
+            elif len(matches) == 1:
                 image = matches[0]
                 row.update(status="matched", image_digest=image.digest, platform=image.platform)
             elif len(matches) > 1:
