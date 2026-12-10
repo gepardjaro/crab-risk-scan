@@ -365,6 +365,22 @@ class CorrelationTests(Fixture):
         self.assertEqual(libbaz["inventory_components"],
                          [component(arm64, "pkg:deb/debian/libbaz@3.0?arch=arm64&distro=debian-12")[0]])
 
+    def test_arch_breaks_a_tie_between_epoch_versions(self):
+        # The recorded version keeps the epoch that the PURL carries as a qualifier.
+        digest = "sha256:" + "a" * 64
+        purl = "pkg:deb/debian/zlib1g@1.2.13?arch={}&epoch=1"
+        row = {"image_digest": digest, "components": [
+            {"name": "zlib1g", "version": "1:1.2.13", "purl": purl.format(arch), "licenses": [], "direct": None,
+             "observations": []} for arch in ("amd64", "i386")]}
+        hit = {"fingerprint": "1" * 64, "image_digest": digest, "risk_type": "vulnerability",
+               "package": {"purl": purl.format("amd64"), "version": "1:1.2.13"}}
+        bare = {"fingerprint": "2" * 64, "image_digest": digest, "risk_type": "vulnerability",
+                "package": {"purl": "pkg:deb/debian/zlib1g@1.2.13?epoch=1", "version": "1:1.2.13"}}
+        triage.relink_image(row, [hit, bare])
+        self.assertEqual(hit["inventory_components"], [0])
+        self.assertEqual(bare["inventory_components"], [])
+        self.assertEqual(row["correlation"], {"matched": 1, "ambiguous": 1, "unmatched": 0})
+
     def test_unmatched_and_foreign_findings(self):
         row = {"image_digest": "sha256:" + "a" * 64, "components": [
             {"name": "widget", "version": "1.0.0", "purl": WIDGET, "licenses": [], "direct": None,
@@ -656,6 +672,8 @@ class OutputTests(Fixture):
             report = validate(self.execute().report)
         cases = {"components": lambda row: row.pop("components"),
                  "purl": lambda row: row["components"][0].update(purl=7),
+                 "missing purl key": lambda row: row["components"][0].pop("purl"),
+                 "missing version key": lambda row: row["components"][0].pop("version"),
                  "digest": lambda row: row.update(image_digest=CANARY),
                  "duplicate": None}
         for name, change in cases.items():
@@ -847,13 +865,52 @@ class RemediationTests(Fixture):
         self.assertEqual(found, {"libfoo": ["ambiguous_component"], "libbar": ["matched"], "widget": ["matched"]})
         self.assertEqual(statuses(image_sbom_formats=["cyclonedx-json"])[1], found)
 
-        # Links a saved report cannot back (out of range, not an index) are not evidence.
-        libfoo["inventory_components"] = [len(legacy["inventory"]["components"]), -1, True]
-        entries = self.entries(self.work(legacy, images=True))
-        self.assertEqual([image["inventory"] for image in entries[("libfoo", "1.0")]["images"]],
-                         ["unmatched_component"])
+    def test_inventory_status_ignores_stored_links(self):
+        # A saved report is untrusted: the status comes from the inventory's components, never from the
+        # links or ambiguity lists the report stores.
+        def status(report, name, version):
+            entries = self.entries(self.work(validate(report), images=True))
+            return [image["inventory"] for image in entries[(name, version)]["images"]]
 
-    def test_index_digest_and_precedence(self):
+        def scan(arch, **options):
+            with self.fakes():
+                return validate(pipeline.execute(ScanOptions(
+                    self.repo, engines="trivy-image", image_archive=self.paths(arch), image_sbom=True,
+                    cache_dir=self.cache, **options)).report)
+
+        def components(report):
+            return (report["image_inventories"][0] if "image_inventories" in report else report["inventory"])[
+                "components"]
+
+        for mode, options in (("per-image", {"image_sbom_formats": ["cyclonedx-json"]}),
+                              ("legacy", {"sbom_formats": ["cyclonedx-json"]})):
+            amd64, arm64 = scan("amd64", **options), scan("arm64", **options)  # libqux is in amd64, libfoo in arm64.
+            unrelated = next(position for position, component in enumerate(components(amd64))
+                             if component["name"] == "widget")
+            # Out of range; in range but another package.
+            for links in ([len(components(amd64)) + 99999], [unrelated]):
+                with self.subTest(mode=mode, links=links):
+                    crafted = copy.deepcopy(amd64)
+                    libqux, = hits(crafted, "CVE-2099-0008")
+                    self.assertEqual(libqux["inventory_components"], [])
+                    libqux["inventory_components"] = links
+                    self.assertEqual(status(crafted, "libqux", "0.1"), ["unmatched_component"])
+            with self.subTest(mode=mode, links="removed"):
+                crafted = copy.deepcopy(arm64)
+                for hit in hits(crafted, "CVE-2099-0004") + hits(crafted, "CVE-2099-0001"):
+                    hit["inventory_components"] = []
+                self.assertEqual(status(crafted, "libfoo", "1.0"), ["ambiguous_component"])
+                self.assertEqual(status(crafted, "widget", "1.0.0"), ["matched"])
+        per_image = scan("arm64", image_sbom_formats=["cyclonedx-json"])
+        # Nor does a stored ambiguity list change a join the components settle.
+        crafted = copy.deepcopy(per_image)
+        widget, = hits(crafted, "CVE-2099-0001")
+        crafted["image_inventories"][0]["ambiguous_findings"] = [widget["fingerprint"]]
+        self.assertEqual(status(crafted, "widget", "1.0.0"), ["matched"])
+        crafted["image_inventories"][0]["ambiguous_findings"] = []
+        self.assertEqual(status(crafted, "libfoo", "1.0"), ["ambiguous_component"])
+
+    def test_index_digest(self):
         path = self.base / "index.tar"
         digests = multi_platform_layout(path, missing=False)
         with self.fakes():
@@ -863,18 +920,6 @@ class RemediationTests(Fixture):
         widget = self.entries(self.work(report, images=True))[("widget", "1.0.0")]
         self.assertEqual([(image["image_digest"], image.get("index_digest")) for image in widget["images"]],
                          sorted([(digests["amd64"], digests["index"]), (digests["arm64"], digests["index"])]))
-
-        # Two findings of one image and package URL that joined differently: the least certain join is shown.
-        crafted = copy.deepcopy(report)
-        hit = next(h for h in crafted["findings"]
-                   if h["rule"] == "CVE-2099-0001" and h["image_digest"] == digests["amd64"])
-        twin = dict(copy.deepcopy(hit), fingerprint="f" * 64, rule="CVE-2099-0009", inventory_components=[])
-        crafted["findings"].append(twin)
-        row = next(r for r in crafted["image_inventories"] if r["image_digest"] == digests["amd64"])
-        row["ambiguous_findings"] = [twin["fingerprint"]]
-        widget = self.entries(self.work(crafted, images=True))[("widget", "1.0.0")]
-        self.assertEqual([(image["image_digest"], image["inventory"]) for image in widget["images"]],
-                         sorted([(digests["amd64"], "ambiguous_component"), (digests["arm64"], "matched")]))
 
     def test_markdown_escapes_image_cells(self):
         with self.fakes():
@@ -908,6 +953,12 @@ class RemediationTests(Fixture):
                 self.assertNotEqual(image_scope(amd64), image_scope(other))
         self.assertEqual(image_scope(package("pkg:rpm/redhat/libz@1.2?arch=x86_64&epoch=1", ecosystem="redhat")),
                          image_scope(package("pkg:rpm/redhat/libz@1.2?arch=aarch64&epoch=1", ecosystem="redhat")))
+        # `distro` is dropped whole: the same name and version in two distribution releases is one scope.
+        self.assertEqual(
+            image_scope(package("pkg:apk/alpine/scanelf@1.3.7-r1?arch=x86_64&distro=3.18.4", "1.3.7-r1", "alpine",
+                                "scanelf")),
+            image_scope(package("pkg:apk/alpine/scanelf@1.3.7-r1?arch=x86_64&distro=3.19.1", "1.3.7-r1", "alpine",
+                                "scanelf")))
         # Without a valid package URL the scope stays exact.
         for opaque in (package(None), package("pkg:deb/debian/libz@9.9?arch=amd64")):
             with self.subTest(purl=opaque["purl"]):

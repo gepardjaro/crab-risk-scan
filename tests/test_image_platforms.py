@@ -290,6 +290,20 @@ class IndexResolutionTests(Fixture):
         self.assertIn(("windows/amd64", "unsupported", "image_platform_unsupported"), by_status(rows))
         self.assertIn("unsupported", pipeline.INCOMPLETE_PLATFORMS)
         self.assertNotIn("skipped", pipeline.INCOMPLETE_PLATFORMS)
+        # An attestation descriptor that also carries artifactType is still an attestation, not unsupported.
+        typed = self.base / "typed.tar"
+        multi_platform_layout(typed, missing=False, extra_children=[lambda files: dict(
+            image(files, "oci", "unknown", [b"\1" * 1024], os_name="unknown", user=None, annotations=ATTESTATION),
+            artifactType="application/vnd.docker.attestation.manifest.v1+json")])
+        rows = by_status(entries(typed, ["linux/amd64", "linux/arm64"]))
+        self.assertEqual(rows.count(("unknown/unknown", "skipped", "attestation")), 2)
+        self.assertFalse({row[1] for row in rows} & pipeline.INCOMPLETE_PLATFORMS)
+        # Without the annotation, artifactType stays unsupported.
+        multi_platform_layout(typed, missing=False, extra_children=[lambda files: dict(
+            image(files, "oci", "unknown", [b"\1" * 1024], os_name="unknown", user=None),
+            artifactType="application/vnd.example+json")])
+        self.assertIn(("unknown/unknown", "unsupported", "image_archive_unsupported"),
+                      by_status(entries(typed, ["linux/amd64"])))
         complete = self.base / "complete.tar"
         multi_platform_layout(complete, missing=False)
         result = run_scan(self, [complete], ["all"])
@@ -731,6 +745,36 @@ class PlatformScanTests(Fixture):
                     ("matched", digests["amd64"])])
                 self.assertEqual(rows[0]["platform"], "linux/arm64/v8" if variant else "linux/arm64")
 
+    def test_reference_without_platform_needs_every_linux_child(self):
+        # Only amd64 is scanned: a reference to the index or its tag may run the unscanned arm64 child.
+        digests = multi_platform_layout(self.path, missing=False)
+        index, amd64 = digests["index"], digests["amd64"]
+        dockerfile = self.base / "repo" / "Dockerfile"
+        dockerfile.parent.mkdir()
+        dockerfile.write_text(
+            f"FROM registry.example/app@{index}\nFROM app:1\n"
+            f"FROM --platform=linux/amd64 registry.example/app@{index}\nFROM registry.example/app@{amd64}\n")
+        result = run_scan(self, [self.path], ["linux/amd64"], discover_images=True)
+        rows = validate(result.report)["image_targets"]
+        self.assertEqual([(row["status"], row.get("image_digest"), row["platform"]) for row in rows], [
+            ("ambiguous", None, None), ("ambiguous", None, None), ("matched", amd64, "linux/amd64"),
+            ("matched", amd64, "linux/amd64")])
+        self.assertEqual(result.exit_code, 2)
+        self.assertIn({"producer": "crab", "reason": "image_ambiguous"}, result.report["errors"])
+        # Windows and attestation entries cannot run on a Linux host and do not make the index partial.
+        files = {"oci-layout": _bytes({"imageLayoutVersion": "1.0.0"})}
+        children = [image(files, "oci", "amd64", [packages_layer(("widget", "1.0.0"))]),
+                    image(files, "oci", "amd64", [packages_layer(("widget", "1.0.0"))], os_name="windows", user=None),
+                    image(files, "oci", "unknown", [b"\0" * 1024], os_name="unknown", user=None,
+                          annotations=ATTESTATION)]
+        root = _put(files, INDEX["oci"], _bytes({"schemaVersion": 2, "mediaType": INDEX["oci"], "manifests": children}))
+        files["index.json"] = _bytes({"schemaVersion": 2, "manifests": [root]})
+        write_layout(self.path, files)
+        dockerfile.write_text(f"FROM registry.example/app@{root['digest']}\n")
+        result = run_scan(self, [self.path], ["linux/amd64"], discover_images=True)
+        self.assertEqual([(row["status"], row.get("image_digest")) for row in result.report["image_targets"]],
+                         [("matched", children[0]["digest"])])
+        self.assertNotIn({"producer": "crab", "reason": "image_ambiguous"}, result.report["errors"])
 
 class PlatformReportTests(Fixture):
     def test_markdown_and_ci_summary(self):

@@ -3,7 +3,7 @@ from collections import defaultdict
 from itertools import groupby
 
 from ..adapters import semver_key
-from ..evidence import load_json, relative_path
+from ..evidence import load_json, purl_key, relative_path
 from ..reporting import OSV_FIX_EVIDENCE_SUFFIX
 from ..triage import image_join
 from .markdown import esc, table
@@ -120,10 +120,6 @@ def worklist(report, inventories, *, images=False):
     return doc
 
 
-# When findings of one image and package URL disagree, the least certain join is reported.
-_INVENTORY_PRECEDENCE = ("ambiguous_component", "unmatched_component", "matched")
-
-
 def _image_places(report):
     """image digest -> the image_inventories row, else the first image_archives row, of that image."""
     places = {}
@@ -135,21 +131,21 @@ def _image_places(report):
     return places
 
 
-def _per_image_join(ambiguous):
-    def status(hit):
-        if hit["fingerprint"] in ambiguous:
-            return "ambiguous_component"
-        return "matched" if hit.get("inventory_components") else "unmatched_component"
-    return status
+def _component_join(components):
+    """A finding's join status against one image's components, as triage.relink_image decides it.
 
+    The status is derived from the components themselves. A saved report is untrusted, so the links and
+    ambiguity lists it stores (`inventory_components`, `ambiguous_findings`) are not evidence of a match."""
+    index = defaultdict(list)
+    for position, component in enumerate(components):
+        key = purl_key(component.get("purl"), component.get("version"))
+        if key and component.get("version"):
+            index[key].append(position)
 
-def _single_image_join(components):
-    """The single-image SBOM links every component with the finding's base package URL and version. Judge
-    those links as a per-image inventory would (triage.image_join), so arch variants are not reported matched."""
     def status(hit):
-        linked = hit.get("inventory_components", ())
-        candidates = sorted({p for p in linked if type(p) is int and 0 <= p < len(components)})
-        return _JOIN_STATUS[image_join(components, candidates, hit["package"])[0]]
+        pkg = hit["package"]
+        candidates = index.get(purl_key(pkg.get("purl"), pkg.get("version")), []) if pkg.get("version") else []
+        return _JOIN_STATUS[image_join(components, candidates, pkg)[0]]
     return status
 
 
@@ -157,12 +153,14 @@ _JOIN_STATUS = {"matched": "matched", "ambiguous": "ambiguous_component", "unmat
 
 
 def _supplied_inventories(report):
-    """image digest -> a finding's inventory join status, for every image with an inventory."""
-    supplied = {row["image_digest"]: _per_image_join(set(row["ambiguous_findings"]))
+    """image digest -> a finding's inventory join status, for every image with an inventory.
+
+    The single-image SBOM (`inventory` with `image_digest`) is judged like a per-image inventory row."""
+    supplied = {row["image_digest"]: _component_join(row["components"])
                 for row in report.get("image_inventories", ()) if row["status"] == "complete"}
     legacy = report.get("inventory") or {}
     if legacy.get("image_digest"):
-        supplied.setdefault(legacy["image_digest"], _single_image_join(legacy.get("components", [])))
+        supplied.setdefault(legacy["image_digest"], _component_join(legacy.get("components", [])))
     return supplied
 
 
@@ -179,18 +177,18 @@ def image_packages(report, group_ids, osv_fix_evidence):
     work = []
     for scope in sorted(scopes):
         hits = scopes[scope]
-        statuses = defaultdict(set)
+        # One image and package URL has one status: the join depends only on the package and the components.
+        statuses = {}
         for hit in hits:
             digest = hit["image_digest"]
-            status = supplied[digest](hit) if digest in supplied else "not_supplied"
-            statuses[(digest, hit["package"]["purl"])].add(status)
+            statuses[(digest, hit["package"]["purl"])] = supplied[digest](hit) if digest in supplied else "not_supplied"
         images = []
-        for (digest, purl), found in sorted(statuses.items(), key=lambda item: (item[0][0], item[0][1] or "")):
+        for (digest, purl), status in sorted(statuses.items(), key=lambda item: (item[0][0], item[0][1] or "")):
             place = places.get(digest, {})
             entry = {"image_digest": digest, "platform": place.get("platform")}
             if place.get("index_digest"):
                 entry["index_digest"] = place["index_digest"]
-            entry.update(purl=purl, inventory=next((s for s in _INVENTORY_PRECEDENCE if s in found), "not_supplied"))
+            entry.update(purl=purl, inventory=status)
             images.append(entry)
         work.append({"package": representative(hits), "images": images,
                      "changes": _changes(hits, group_ids, osv_fix_evidence)})
