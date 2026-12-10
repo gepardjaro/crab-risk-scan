@@ -327,8 +327,9 @@ class SourceLines:
         return hashlib.sha256(selected.encode("utf-8", "surrogateescape")).hexdigest()
 
 
-# Hard-coded password rules whose flagged lines hold a credential, like secret detector matches.
-CREDENTIAL_RULES = frozenset({("bandit", "B105"), ("bandit", "B106"), ("bandit", "B107")})
+# Hard-coded password rules and literal Dockerfile ARG/ENV credentials: their flagged lines hold a credential,
+# like secret detector matches, although they stay in their own category.
+CREDENTIAL_RULES = frozenset({("bandit", "B105"), ("bandit", "B106"), ("bandit", "B107"), ("crab", "CRAB-BUILD-002")})
 def credential(hit):
     return hit.get("category") == "secrets" or (hit["producer"], hit["rule"]) in CREDENTIAL_RULES
 

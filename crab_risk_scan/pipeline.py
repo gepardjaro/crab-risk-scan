@@ -17,6 +17,7 @@ from .compose import (DEFAULT_ADMIN_PORTS, ComposeSettings, inspect_compose, is_
                       parse_hardening)
 from .evidence import INVALID, LEVELS, flow_path, network_path, token
 from .image_config import ImageArchiveError, iter_platforms, prepare_image
+from . import dockerfile_build as build_checks
 from . import image_comparison, image_lifecycle, image_reference_policy, image_secrets
 from .image_provenance import DIGEST as IMAGE_DIGEST, base_evidence
 from .image_targets import Inventory, parse_platform
@@ -96,6 +97,7 @@ class ScanOptions:
     image_reference_policy: Path | None = None
     image_lifecycle: Path | None = None
     image_secrets: bool = False
+    dockerfile_build: bool = False
     # Manifest -> (DependencyGraph, sha256 of the BOM bytes), loaded and validated before the scan.
     dependency_graphs: dict[str, tuple] = field(default_factory=dict)
     # Advisory-to-symbol metadata for Python reachability evidence, loaded and validated before the scan.
@@ -165,17 +167,22 @@ def missing_parser(family, grammar=None):
     return None
 
 
-def scan(root, *, grammar=None, strict=False, compose=None, images=None, discover_images=False):
+def scan(root, *, grammar=None, strict=False, compose=None, images=None, discover_images=False,
+         dockerfile_build=False):
     """Run the trusted built-in rules. Target files are read as text and never executed.
 
     A missing optional parser skips its files and is recorded in `parser_coverage` (or, for
     Compose, in `container_coverage`). With `strict` (`--engines all`) it is also one error per
-    parser family, which fails the scan."""
+    parser family, which fails the scan. `dockerfile_build` adds the opt-in Dockerfile build-input
+    checks and their `container_coverage["dockerfile-build"]` scope."""
     findings = []
     errors = []
     scanned = 0
     compose = compose or ComposeSettings()
     coverage = {"dockerfile": _scope(), "compose": _scope()}
+    if dockerfile_build:
+        coverage[build_checks.SCOPE] = _scope()
+    build = build_checks.SCOPE if dockerfile_build else None
     parsers = {family: _scope() for family in PARSERS}
     missing = {family: missing_parser(family, grammar) for family in PARSERS}
     skipped = dict.fromkeys(PARSERS, 0)
@@ -226,6 +233,8 @@ def scan(root, *, grammar=None, strict=False, compose=None, images=None, discove
                         errors.append({"path": rel, "reason": "size_limit"})
                         if scope:
                             _record(coverage[scope], 0, ["size_limit"])
+                        if scope == "dockerfile" and build:
+                            _record(coverage[build], 0, ["size_limit"])
                         if family:
                             _record(parsers[family], 0, ["size_limit"])
                         continue
@@ -239,6 +248,12 @@ def scan(root, *, grammar=None, strict=False, compose=None, images=None, discove
                             hits, reasons = inspect_compose(source, rel, compose, inventory=images)
                         _record(coverage[scope], len(hits), reasons)
                         errors.extend({"path": rel, "reason": reason} for reason in reasons)
+                        if scope == "dockerfile" and build:
+                            # Recorded after the USER check so the `dockerfile` scope counts only its own hits.
+                            build_hits, build_reasons = build_checks.inspect(source)
+                            _record(coverage[build], len(build_hits), build_reasons)
+                            errors.extend({"path": rel, "reason": reason} for reason in build_reasons)
+                            hits = [*hits, *build_hits]
                     elif check is postgres:
                         # Another dialect is partial coverage, like a missing parser: an error only when strict.
                         hits, problem = postgres(source)
@@ -259,6 +274,8 @@ def scan(root, *, grammar=None, strict=False, compose=None, images=None, discove
                     errors.append({"path": rel, "reason": reason})
                     if scope:
                         _record(coverage[scope], 0, [reason])
+                    if scope == "dockerfile" and build:
+                        _record(coverage[build], 0, [reason])
                     if family:
                         _record(parsers[family], 0, [reason])
     for family, count in skipped.items():
@@ -453,6 +470,9 @@ def add_scan_arguments(parser):
     parser.add_argument("--compose-profile", action="append", default=[], metavar="NAME",
                         help="record selected profiles (repeatable); no profile resolution is performed")
     parser.add_argument("--compose-provenance", metavar="ID", help="optional nonsecret provenance label")
+    parser.add_argument("--dockerfile-build-checks", action="store_true",
+                        help="also review Dockerfile ARG/ENV secret handling and unverified remote build inputs "
+                             "(default: off)")
     parser.add_argument("--compose-hardening", type=compose_hardening, default=frozenset(), metavar="CHECKS",
                         help="also check Compose services for missing hardening: all or a comma list of "
                              "no-new-privileges, read-only, memory-limit, cpu-limit (default: off)")
@@ -648,7 +668,7 @@ def options_from_args(args):
         discover_images=args.discover_images, image_sbom=args.image_sbom,
         image_sbom_formats=sorted({"cyclonedx-json", *image_sbom_format}) if per_image else [],
         image_reference_policy=args.image_reference_policy, image_lifecycle=args.image_lifecycle,
-        image_secrets=args.image_secrets,
+        image_secrets=args.image_secrets, dockerfile_build=args.dockerfile_build_checks,
         inventory=args.inventory, sbom_formats=_sbom_formats(args, per_image), policy=args.policy,
         exceptions=args.exceptions, fail_on=args.fail_on, new_since=args.new_since, epss=args.epss,
         kev=args.kev, offline=args.offline, cache_dir=args.cache_dir, engine_paths=paths,
@@ -955,7 +975,8 @@ def execute(options):
     root = options.directory
     images = Inventory()
     local = scan(root, grammar=options.mojo_grammar, strict=options.engines == "all",
-                 compose=options.compose, images=images, discover_images=options.discover_images)
+                 compose=options.compose, images=images, discover_images=options.discover_images,
+                 dockerfile_build=options.dockerfile_build)
     if options.compose_rendered is not None:
         metadata = options.compose_metadata or rendered_compose.settings(options.compose_rendered, None, [], None)
         rendered_compose.analyze(options.compose_rendered, root, metadata, options.compose, local)

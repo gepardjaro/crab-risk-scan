@@ -34,6 +34,7 @@
         "compose-rendered": {"$ref": "#/$defs/composeScope"},
         "runtime-bench": {"$ref": "#/$defs/containerScope"},
         "image-references": {"$ref": "#/$defs/containerScope"},
+        "dockerfile-build": {"$ref": "#/$defs/containerScope"},
         "image-config": {"$ref": "#/$defs/containerScope"}
       }
     },
@@ -373,6 +374,22 @@
         "ambiguous_observations": {"type": "array", "items": {"$ref": "#/$defs/fingerprint"}}
       }
     },
+    "dockerfileBuild": {
+      "type": "object", "additionalProperties": false, "required": ["signal", "instruction"],
+      "properties": {
+        "signal": {"enum": ["secret_declaration", "pipe_to_shell", "remote_add", "run_download"]},
+        "instruction": {"enum": ["ARG", "ENV", "ADD", "RUN"]},
+        "stage": {"type": "integer", "minimum": 0},
+        "name": {"type": "string", "pattern": "^[A-Za-z_][A-Za-z0-9_.-]{0,127}(?!\\n)$"},
+        "value": {"enum": ["none", "reference", "literal"]},
+        "detector": {"enum": ["private-key", "github-token", "aws-access-key"]},
+        "secret_mount": {"type": "boolean"},
+        "source": {"enum": ["http", "https", "ftp", "git", "variable"]},
+        "related": {"type": "array", "uniqueItems": true, "items": {"$ref": "#/$defs/fingerprint"}}
+      },
+      "allOf": [{"if": {"properties": {"signal": {"const": "secret_declaration"}}},
+                 "then": {"required": ["value"]}, "else": {"required": ["source"]}}]
+    },
     "containerScope": {
       "type": "object", "additionalProperties": false,
       "required": ["status", "targets", "findings", "reasons"],
@@ -518,6 +535,7 @@
           "properties": {"form": {"enum": ["unknown", "implicit-latest", "explicit-latest", "tag", "digest", "tag-digest"]},
                          "reason": {"enum": ["unresolved", "unpinned", "unapproved_registries", "unapproved_namespaces", "unapproved_images"]},
                          "related_checkov": {"type": "array", "uniqueItems": true, "items": {"$ref": "#/$defs/fingerprint"}}}},
+        "dockerfile_build": {"$ref": "#/$defs/dockerfileBuild"},
         "resource": {"type": "string", "maxLength": 512},
         "rendered_compose": {
           "type": "object", "additionalProperties": false, "required": ["deployment", "line"],
