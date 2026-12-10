@@ -44,6 +44,9 @@ def package_scope(package):
 
 # Qualifiers that differ between images of one package release: the platform's architecture, and the
 # distribution point release that producers spell differently (Trivy `debian-12.4`, Syft `debian-12`).
+# `distro` is dropped whole, never normalized: the same name and version in two distribution releases
+# (apk `distro=3.18.4` and `3.19.1`) is one scope on purpose. Each image row keeps its own package URL, and
+# fixes that differ between the releases fall to manual review (conflicting_fixed_versions).
 CROSS_IMAGE_QUALIFIERS = frozenset({"arch", "distro"})
 
 
