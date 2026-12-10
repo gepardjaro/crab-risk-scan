@@ -647,7 +647,7 @@ def _failed_archive(options, local, ordinal, error):
 INCOMPLETE_PLATFORMS = frozenset({"missing", "unknown", "unsupported", "unavailable", "ambiguous", "failed"})
 
 
-def _platform_archive(options, work, local, inputs, ordinal, path, budget, lifecycle, packages, unique):
+def _platform_archive(options, work, local, inputs, ordinal, path, budget, lifecycle, packages, unique, partial):
     """Scan the requested platforms of one input, one private export and set of probes at a time."""
     scope = local["container_coverage"]["image-config"]
     slot = {}
@@ -665,6 +665,10 @@ def _platform_archive(options, work, local, inputs, ordinal, path, budget, lifec
                                     child=child)) as entries:
             for entry in entries:
                 local.setdefault("image_platforms", []).append(entry.as_dict(ordinal))
+                if (entry.index_digest and entry.image_digest and entry.status != "scanned"
+                        and entry.reason != "attestation" and entry.platform.split("/")[0] in ("linux", "unknown")):
+                    # A reference to this index without a platform may run a child that was not scanned.
+                    partial.add(entry.index_digest)
                 if entry.status == "scanned":
                     _archive_image(options, work, local, inputs, ordinal, entry.image, slot["output"], slot["probe"],
                                    slot["secret_probe"], lifecycle, packages, unique)
@@ -752,7 +756,7 @@ def _archives(options, work, local, images, inputs):
         paths = [paths]
     lifecycle = image_lifecycle.load(options.image_lifecycle, options.directory) if options.image_lifecycle else None
     packages = "trivy-image" in engines.selected(options.engines)
-    unique = {}
+    unique, partial = {}, set()
     if paths and work.resolve().is_relative_to(options.directory.resolve()):
         _record(scope, 0, ["work_dir_inside_target"], targets=len(paths))
         local["errors"].append({"producer": "crab", "reason": "work_dir_inside_target"})
@@ -761,7 +765,8 @@ def _archives(options, work, local, images, inputs):
         if options.image_platforms:
             # Later inputs keep at least one image_archives row each.
             budget = 16 - len(local.get("image_archives", [])) - (len(paths) - ordinal)
-            _platform_archive(options, work, local, inputs, ordinal, path, budget, lifecycle, packages, unique)
+            _platform_archive(options, work, local, inputs, ordinal, path, budget, lifecycle, packages, unique,
+                              partial)
             continue
         output = work / f"image-{ordinal}.tar" if packages or options.image_sbom else None
         probe = image_lifecycle.OSProbe() if lifecycle else None
@@ -777,7 +782,7 @@ def _archives(options, work, local, images, inputs):
                        packages, unique)
     if scope["targets"] == 1 and unique:
         scope["image_digest"] = next(iter(unique.values())).digest
-    targets = images.resolve(unique.values())
+    targets = images.resolve(unique.values(), partial)
     if targets or options.discover_images:
         local["image_targets"] = targets
     if images.truncated:
