@@ -54,7 +54,7 @@ The executive HTML embeds only the summary data it shows, with no finding locati
 
 | Template | Markdown and HTML | DOCX |
 |---|---|---|
-| technical | Metadata, policy banner, severity and category tables, coverage, comparison, prioritized findings, recommendations, findings by category, exceptions, expired and stale exceptions, errors, inventory and licenses | Cover, executive summary, scope and coverage, policy, findings by severity, detailed findings, exceptions, methodology appendix |
+| technical | Metadata, policy banner, severity and category tables, coverage, image platforms (Markdown only, when the scan used `--image-platform`), comparison, prioritized findings, recommendations, findings by category, exceptions, expired and stale exceptions, errors, inventory and licenses | Cover, executive summary, scope and coverage, policy, findings by severity, detailed findings, exceptions, methodology appendix |
 | executive | Posture, key metrics, top 10 risks, recommendations, policy | The same, with a cover block |
 
 `render` rejects an executive template for machine formats and a `.docx` template for anything but DOCX. With several outputs, `write_outputs` applies the template only to the formats that support it.
