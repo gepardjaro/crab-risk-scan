@@ -10,16 +10,20 @@ import tarfile
 import tempfile
 import zlib
 from contextlib import ExitStack, contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from .evidence import array, mapping, network_path, reject_constant
-from .image_targets import reference
+from .image_targets import PLATFORM_PART, platform_key, platform_matches, reference
 from .image_provenance import history_indices
 
 _OCI = "application/vnd.oci.image."
 _MANIFEST = _OCI + "manifest.v1+json"
 _CONFIG = _OCI + "config.v1+json"
+_INDEX = _OCI + "index.v1+json"
+_INDEXES = (_INDEX, "application/vnd.docker.distribution.manifest.list.v2+json")
+_MANIFESTS = (_MANIFEST, "application/vnd.docker.distribution.manifest.v2+json")
+_CONFIGS = (_CONFIG, "application/vnd.docker.container.image.v1+json")
 _LAYERS = frozenset(_OCI + prefix + suffix for prefix in ("layer.v1.tar", "layer.nondistributable.v1.tar")
                     for suffix in ("", "+gzip", "+zstd"))
 _DIGEST = re.compile(r"sha256:[0-9a-f]{64}")
@@ -35,8 +39,8 @@ _MAX_EXTENSION = 64 * 1024  # PAX and GNU long-name bytes per member
 _MAX_NAME = 4096
 _STRUCT_KEYS = {key.casefold(): key for key in (
     "imageLayoutVersion", "schemaVersion", "mediaType", "artifactType", "subject", "manifests", "config",
-    "layers", "digest", "size", "urls", "data", "platform", "os", "architecture", "rootfs", "type", "diff_ids", "User",
-    "history",
+    "layers", "digest", "size", "urls", "data", "platform", "os", "architecture", "variant", "rootfs", "type",
+    "diff_ids", "User", "history",
 )}
 
 
@@ -46,6 +50,10 @@ class _Unsupported(ValueError):
 
 class _Limit(ValueError):
     """Archive exceeds the inspection limits."""
+
+
+class _Missing(ValueError):
+    """A member the archive's metadata names is absent. Legacy scans keep reporting it as invalid."""
 
 
 def _struct(value):
@@ -131,6 +139,11 @@ def _runtime_user(config):
 
 _MAX_BYTES = 8 * 1024**3
 _CHUNK = 128 * 1024
+_MAX_CHILDREN = 64  # entries of one image index
+# Every child of an index has the single-image budgets, but one input may never spend more than this in total,
+# however many children share a layer blob.
+_MAX_INDEX_BYTES = 2 * _MAX_BYTES
+_MAX_INDEX_ENTRIES = 2 * _MAX_ENTRIES
 
 
 @dataclass
@@ -144,6 +157,7 @@ class Image:
     reason: str | None
     archive: Path | None
     layers: tuple = ()  # Populated only after verification of the original layer bytes and DiffIDs.
+    index_digest: str | None = None  # The image index this child was selected from, when there is one.
 
 
 @contextmanager
@@ -205,6 +219,30 @@ class _Reader:
         self.members = _members(stream, size) if stream else None
         self.remaining = self.stored_remaining = _MAX_BYTES
         self.entries = _MAX_ENTRIES
+        self.total_remaining = self.total_stored = _MAX_INDEX_BYTES
+        self.total_entries = _MAX_INDEX_ENTRIES
+        self.clipped = False
+
+    @contextmanager
+    def child_budget(self):
+        """Give one index child the single-image budgets, clipped to what is left of the input's totals.
+        Whatever the child consumes is charged to the totals, also when it fails."""
+        start = (min(_MAX_BYTES, self.total_remaining), min(_MAX_BYTES, self.total_stored),
+                 min(_MAX_ENTRIES, self.total_entries))
+        self.remaining, self.stored_remaining, self.entries = start
+        self.clipped = start != (_MAX_BYTES, _MAX_BYTES, _MAX_ENTRIES)
+        try:
+            yield
+        finally:
+            self.total_remaining = max(0, self.total_remaining - (start[0] - self.remaining))
+            self.total_stored = max(0, self.total_stored - (start[1] - self.stored_remaining))
+            self.total_entries = max(0, self.total_entries - (start[2] - self.entries))
+
+    def exhausted(self):
+        return min(self.total_remaining, self.total_stored, self.total_entries) <= 0
+
+    def overspent(self):
+        return min(self.remaining, self.stored_remaining, self.entries) < 0
 
     @contextmanager
     def member(self, name):
@@ -214,7 +252,7 @@ class _Reader:
         else:
             member = self.members.get(name)
             if member is None:
-                raise ValueError("missing member")
+                raise _Missing("missing member")
             start, size = member
             self.stream.seek(start)
             yield self.stream, size
@@ -256,27 +294,42 @@ def _select(entries, selector, identity):
     return mapping(entries[0])
 
 
-def _oci(reader, selector):
+def _oci_root(reader):
+    """Check the layout marker and `index.json`; return its `manifests` array."""
     if _struct(reader.metadata("oci-layout")[0]).get("imageLayoutVersion") != "1.0.0":
         raise _Unsupported
     index = _struct(reader.metadata("index.json")[0])
-    _schema(index, _OCI + "index.v1+json")
-    entry = _select(index.get("manifests"), selector, lambda row: row.get("digest"))
-    name, digest, _ = reader.descriptor(entry, (_MANIFEST, "application/vnd.docker.distribution.manifest.v2+json"))
+    _schema(index, _INDEX)
+    return index.get("manifests")
+
+
+def _tags(entry):
+    annotations = mapping(entry.get("annotations", {}))
+    return {ref for key in ("org.opencontainers.image.ref.name", "io.containerd.image.name")
+            if (ref := reference(annotations.get(key)))}
+
+
+def _oci(reader, selector):
+    entry = _select(_oci_root(reader), selector, lambda row: row.get("digest"))
+    return _oci_manifest(reader, entry)
+
+
+def _oci_manifest(reader, entry, tags=frozenset()):
+    """One manifest descriptor: its verified manifest, config and layer descriptors."""
+    name, digest, _ = reader.descriptor(entry, _MANIFESTS)
     manifest = _struct(reader.metadata(name, digest)[0])
     _schema(manifest, entry["mediaType"])
-    configs = (_CONFIG, "application/vnd.docker.container.image.v1+json")
-    name, config_digest, _ = reader.descriptor(manifest.get("config"), configs)
+    name, config_digest, _ = reader.descriptor(manifest.get("config"), _CONFIGS)
     config, raw = reader.metadata(name, config_digest)
     if "platform" in entry:
         platform = _struct(entry["platform"])
         if any(not platform.get(k) or platform[k] != mapping(config).get(k) for k in ("os", "architecture")):
             raise ValueError("inconsistent platform")
-        if platform.get("variant") != config.get("variant"):
+        # arm64 without a variant is arm64/v8; any other variant difference stays unsupported.
+        if (platform_key(platform["os"], platform["architecture"], platform.get("variant"))
+                != platform_key(config["os"], config["architecture"], config.get("variant"))):
             raise _Unsupported
-    annotations = mapping(entry.get("annotations", {}))
-    tags = {ref for key in ("org.opencontainers.image.ref.name", "io.containerd.image.name")
-            if (ref := reference(annotations.get(key)))}
+    tags = _tags(entry) | set(tags)
     types = _LAYERS | {"application/vnd.docker.image.rootfs.diff.tar.gzip", "application/vnd.docker.image.rootfs.diff.tar"}
     descriptors = array(manifest.get("layers"))
     if len(descriptors) > 256:
@@ -482,9 +535,18 @@ def _layer(reader, layer, diff_id, archive, name, observer=None):
         return "sha256:" + checksum.hexdigest()
 
 
+def _is_oci(reader):
+    return reader.members is None or "oci-layout" in reader.members or "index.json" in reader.members
+
+
 def _inspect(reader, selector, output, verify, observer=None):
-    oci = reader.members is None or "oci-layout" in reader.members or "index.json" in reader.members
-    config, raw, digest, tags, layers = (_oci if oci else _docker)(reader, selector)
+    oci = _is_oci(reader)
+    image, config, raw, ids, layers = _identify(oci, *(_oci if oci else _docker)(reader, selector))
+    return _verify(reader, image, config, raw, ids, layers, output, verify, observer)
+
+
+def _identify(oci, config, raw, digest, tags, layers):
+    """The image identity and runtime user from verified metadata. No layer byte is read."""
     config = _struct(config)
     rootfs = _struct(config.get("rootfs"))
     ids = array(rootfs.get("diff_ids"))
@@ -502,7 +564,13 @@ def _inspect(reader, selector, output, verify, observer=None):
         if not re.fullmatch("[a-z0-9_.-]{1,32}", config["variant"]):
             raise _Unsupported
         platform += "/" + config["variant"]
-    image = Image(digest, "manifest" if oci else "config", _hash(raw), platform, tags, root, reason, output)
+    image = Image(digest, "manifest" if oci else "config", _hash(raw), platform, tags, root, reason, None)
+    return image, config, raw, ids, layers
+
+
+def _verify(reader, image, config, raw, ids, layers, output, verify, observer=None):
+    """Verify layer bytes and DiffIDs, and write the private engine export when `output` is given."""
+    image.archive = output
     verified = []
     if observer is not None and hasattr(observer, "configure"):
         observer.configure(config)
@@ -530,7 +598,7 @@ def _inspect(reader, selector, output, verify, observer=None):
                 names.append(name)
             manifest = json.dumps([{"Config": config_name, "RepoTags": [], "Layers": names}]).encode()
             _add(archive, "manifest.json", io.BytesIO(manifest), len(manifest))
-    elif verify or not oci:
+    elif verify or image.kind != "manifest":
         for index, (layer, diff_id) in enumerate(zip(layers, ids)):
             if observer is not None:
                 observer.start_layer(index)
@@ -541,27 +609,45 @@ def _inspect(reader, selector, output, verify, observer=None):
     return image
 
 
+_INVALID = (gzip.BadGzipFile, zlib.error, EOFError, KeyError, ValueError, TypeError, RecursionError, tarfile.TarError)
+
+
+def _archive_reason(exc):
+    """The fixed reason for an exception of the readers, or None for one they never raise on bad input."""
+    if isinstance(exc, _Unsupported):
+        return "image_archive_unsupported"
+    if isinstance(exc, _Limit):
+        return "image_archive_limit"
+    if isinstance(exc, _INVALID):
+        return "image_archive_invalid"
+    if isinstance(exc, OSError):
+        return "image_archive_unreadable"
+    return None
+
+
+@contextmanager
+def _open_reader(path):
+    """A reader over a local layout directory or archive file, after the path guards."""
+    if network_path(os.fspath(path)):
+        raise _Unsupported
+    path = Path(path)
+    info = path.lstat()
+    if getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+        raise _Unsupported
+    if stat.S_ISDIR(info.st_mode):
+        yield _Reader(path)
+        return
+    with _regular(path, info) as (stream, size):
+        yield _Reader(path, stream, size)
+
+
 def prepare_image(path, *, selector=None, output=None, verify=True, observer=None):
     """Read one target. Never give an engine the original path or unselected members."""
     try:
-        if network_path(os.fspath(path)):
-            raise _Unsupported
-        path = Path(path)
-        info = path.lstat()
-        if getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
-            raise _Unsupported
-        if stat.S_ISDIR(info.st_mode):
-            return _inspect(_Reader(path), selector, output, verify or observer is not None, observer), None
-        with _regular(path, info) as (stream, size):
-            return _inspect(_Reader(path, stream, size), selector, output, verify or observer is not None, observer), None
-    except _Unsupported:
-        return None, "image_archive_unsupported"
-    except _Limit:
-        return None, "image_archive_limit"
-    except (gzip.BadGzipFile, zlib.error, EOFError, KeyError, ValueError, TypeError, RecursionError, tarfile.TarError):
-        return None, "image_archive_invalid"
-    except OSError:
-        return None, "image_archive_unreadable"
+        with _open_reader(path) as reader:
+            return _inspect(reader, selector, output, verify or observer is not None, observer), None
+    except (*_INVALID, OSError) as exc:
+        return None, _archive_reason(exc)
 
 
 def inspect_image(path: str | Path) -> tuple[str | None, bool, str | None]:

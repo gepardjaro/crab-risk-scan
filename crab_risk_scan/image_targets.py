@@ -6,7 +6,47 @@ _REFERENCE = re.compile(
     r"[a-z0-9]+(?:[._/-]+[a-z0-9]+)*(?::[\w][\w.-]{0,127})?(?:@sha256:[a-f0-9]{64})?", re.ASCII)
 _VARIABLE = re.compile(r"\$(?:([A-Za-z_]\w*)|\{([A-Za-z_]\w*)(?:(:-|-)([^{}$]*))?\})", re.ASCII)
 _PLATFORM = re.compile(r"[a-z0-9_.-]{1,32}/[a-z0-9_.-]{1,32}(?:/[a-z0-9_.-]{1,32})?")
+PLATFORM_PART = re.compile(r"[a-z0-9_.-]{1,32}")
 _LIMIT = 4096
+
+
+def parse_platform(value):
+    """`all` or a canonical `os/arch[/variant]` request. Raises ValueError with a fixed message."""
+    if value == "all":
+        return value
+    parts = value.split("/") if isinstance(value, str) else []
+    if len(parts) not in (2, 3) or not all(PLATFORM_PART.fullmatch(part) for part in parts):
+        raise ValueError("invalid image platform")
+    return value
+
+
+def platform_key(os_name, architecture, variant=None):
+    """Comparable platform. The only equivalence is arm64 without a variant = arm64/v8 (no host aliases)."""
+    if architecture == "arm64" and variant is None:
+        variant = "v8"
+    return os_name, architecture, variant
+
+
+def _platform_parts(value):
+    try:
+        parse_platform(value)
+    except ValueError:
+        return None
+    if value == "all":
+        return None
+    parts = value.split("/")
+    return parts[0], parts[1], parts[2] if len(parts) == 3 else None
+
+
+def platform_matches(request, candidate):
+    """Whether a requested `os/arch[/variant]` selects a candidate platform. A request without a variant
+    matches every variant; any other value (for example the legacy `unsupported`) matches only itself."""
+    wanted, offered = _platform_parts(request), _platform_parts(candidate)
+    if wanted is None or offered is None:
+        return request == candidate
+    if wanted[:2] != offered[:2]:
+        return False
+    return wanted[2] is None or platform_key(*wanted) == platform_key(*offered)
 
 
 def reference(value):
@@ -130,9 +170,14 @@ class Inventory:
 
     def resolve(self, images):
         by_digest, by_tag = {}, {}
+        images = list(images)
         for image in images:
             if image.kind == "manifest":
                 by_digest[image.digest] = [image]
+        for image in images:
+            # A reference to an index digest resolves to the scanned child of the requested platform.
+            if getattr(image, "index_digest", None):
+                by_digest.setdefault(image.index_digest, []).append(image)
             for tag in {_tag_key(t) for t in image.tags if "@" not in t}:
                 by_tag.setdefault(tag, []).append(image)
         for row in self.targets.values():
@@ -140,7 +185,7 @@ class Inventory:
             if not ref or row["status"] == "unresolved":
                 continue
             matches = by_digest.get(ref.split("@")[1], []) if "@" in ref else by_tag.get(_tag_key(ref), [])
-            matches = [i for i in matches if not row["platform"] or row["platform"] == i.platform]
+            matches = [i for i in matches if not row["platform"] or platform_matches(row["platform"], i.platform)]
             if len(matches) == 1:
                 image = matches[0]
                 row.update(status="matched", image_digest=image.digest, platform=image.platform)
