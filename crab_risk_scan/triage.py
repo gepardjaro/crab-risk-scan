@@ -176,6 +176,25 @@ def _tiebreak(identities, finding):
     return kept
 
 
+def image_join(components, candidates, package):
+    """("matched" | "ambiguous" | "unmatched", linked positions) for a finding's package among the candidate
+    components that share its base package URL key and version.
+
+    When the candidates carry more than one package identity, only the TIEBREAK_QUALIFIERS can separate them. A
+    tie that remains is ambiguous and links nothing; a tie-break that rules out every identity is unmatched."""
+    by_identity = defaultdict(list)
+    for position in candidates:
+        by_identity[_identity(components[position]["purl"], components[position]["version"])].append(position)
+    identities = list(by_identity)
+    if len(identities) > 1:
+        identities = _tiebreak(identities, package)
+    if not identities:  # No candidate, or the tie-break ruled every candidate out.
+        return "unmatched", []
+    if len(identities) > 1:
+        return "ambiguous", []
+    return "matched", sorted(by_identity[identities[0]])
+
+
 def relink_image(row, findings):
     """Link the findings of one image to the components of that image's inventory row.
 
@@ -205,23 +224,12 @@ def relink_image(row, findings):
             continue
         pkg = hit["package"]
         candidates = index.get(purl_key(pkg.get("purl"), pkg.get("version")), []) if pkg.get("version") else []
-        by_identity = defaultdict(list)
-        for position in candidates:
-            by_identity[_identity(components[position]["purl"], components[position]["version"])].append(position)
-        identities = list(by_identity)
-        if len(identities) > 1:
-            identities = _tiebreak(identities, pkg)
-        if not identities:  # No candidate, or the tie-break ruled every candidate out.
-            counts["unmatched"] += 1
-            hit["inventory_components"] = []
-        elif len(identities) == 1:
-            counts["matched"] += 1
-            hit["inventory_components"] = sorted(by_identity[identities[0]])
+        status, hit["inventory_components"] = image_join(components, candidates, pkg)
+        counts[status] += 1
+        if status == "matched":
             for position in hit["inventory_components"]:
                 components[position]["observations"].append(hit["fingerprint"])
-        else:
-            counts["ambiguous"] += 1
-            hit["inventory_components"] = []
+        elif status == "ambiguous":
             ambiguous.add(hit["fingerprint"])
             for position in candidates:
                 components[position]["ambiguous_observations"].append(hit["fingerprint"])

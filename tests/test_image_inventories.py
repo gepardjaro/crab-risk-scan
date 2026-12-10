@@ -816,7 +816,7 @@ class RemediationTests(Fixture):
         self.assertEqual(sorted((image["platform"], image["inventory"]) for image in widget["images"]),
                          [("linux/amd64", "not_supplied"), ("linux/arm64", "not_supplied")])
 
-        # The single-image SBOM (legacy --image-sbom) is that image's inventory; it records no ambiguity.
+        # The single-image SBOM (legacy --image-sbom) is that image's inventory.
         with self.fakes():
             report = validate(pipeline.execute(ScanOptions(
                 self.repo, engines="trivy-image", image_archive=self.paths("amd64"), image_sbom=True,
@@ -825,6 +825,30 @@ class RemediationTests(Fixture):
         entries = self.entries(self.work(report, images=True))
         self.assertEqual([image["inventory"] for image in entries[("widget", "1.0.0")]["images"]], ["matched"])
         self.assertEqual([image["inventory"] for image in entries[("libqux", "0.1")]["images"]],
+                         ["unmatched_component"])
+
+    def test_legacy_inventory_join_status_matches_per_image_mode(self):
+        # The legacy join links every arch variant of a release; remediation judges those links as a per-image
+        # inventory does, so a tie the qualifiers cannot break is ambiguous, never matched.
+        def statuses(**options):
+            with self.fakes():
+                report = validate(pipeline.execute(ScanOptions(
+                    self.repo, engines="trivy-image", image_archive=self.paths("arm64"), image_sbom=True,
+                    cache_dir=self.cache, **options)).report)
+            entries = self.entries(self.work(report, images=True))
+            return report, {name: [image["inventory"] for image in entries[(name, version)]["images"]]
+                            for name, version in (("libfoo", "1.0"), ("libbar", "2.0"), ("widget", "1.0.0"))}
+
+        legacy, found = statuses(sbom_formats=["cyclonedx-json"])
+        libfoo, = hits(legacy, "CVE-2099-0004")
+        self.assertEqual(len(libfoo["inventory_components"]), 2)  # amd64 and i386, as before #87
+        self.assertEqual(found, {"libfoo": ["ambiguous_component"], "libbar": ["matched"], "widget": ["matched"]})
+        self.assertEqual(statuses(image_sbom_formats=["cyclonedx-json"])[1], found)
+
+        # Links a saved report cannot back (out of range, not an index) are not evidence.
+        libfoo["inventory_components"] = [len(legacy["inventory"]["components"]), -1, True]
+        entries = self.entries(self.work(legacy, images=True))
+        self.assertEqual([image["inventory"] for image in entries[("libfoo", "1.0")]["images"]],
                          ["unmatched_component"])
 
     def test_index_digest_and_precedence(self):

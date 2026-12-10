@@ -5,6 +5,7 @@ from itertools import groupby
 from ..adapters import semver_key
 from ..evidence import load_json, relative_path
 from ..reporting import OSV_FIX_EVIDENCE_SUFFIX
+from ..triage import image_join
 from .markdown import esc, table
 from .remediation_graph import DependencyGraph, evidence, image_eligible, image_scope, representative, scoped
 from .summary import coverage_complete
@@ -134,14 +135,34 @@ def _image_places(report):
     return places
 
 
+def _per_image_join(ambiguous):
+    def status(hit):
+        if hit["fingerprint"] in ambiguous:
+            return "ambiguous_component"
+        return "matched" if hit.get("inventory_components") else "unmatched_component"
+    return status
+
+
+def _single_image_join(components):
+    """The single-image SBOM links every component with the finding's base package URL and version. Judge
+    those links as a per-image inventory would (triage.image_join), so arch variants are not reported matched."""
+    def status(hit):
+        linked = hit.get("inventory_components", ())
+        candidates = sorted({p for p in linked if type(p) is int and 0 <= p < len(components)})
+        return _JOIN_STATUS[image_join(components, candidates, hit["package"])[0]]
+    return status
+
+
+_JOIN_STATUS = {"matched": "matched", "ambiguous": "ambiguous_component", "unmatched": "unmatched_component"}
+
+
 def _supplied_inventories(report):
-    """image digest -> fingerprints its inventory records as ambiguous, for every image with an inventory."""
-    supplied = {row["image_digest"]: set(row["ambiguous_findings"])
+    """image digest -> a finding's inventory join status, for every image with an inventory."""
+    supplied = {row["image_digest"]: _per_image_join(set(row["ambiguous_findings"]))
                 for row in report.get("image_inventories", ()) if row["status"] == "complete"}
-    legacy = (report.get("inventory") or {}).get("image_digest")
-    if legacy:
-        # The single-image SBOM links every candidate component and records no ambiguity.
-        supplied.setdefault(legacy, set())
+    legacy = report.get("inventory") or {}
+    if legacy.get("image_digest"):
+        supplied.setdefault(legacy["image_digest"], _single_image_join(legacy.get("components", [])))
     return supplied
 
 
@@ -161,12 +182,7 @@ def image_packages(report, group_ids, osv_fix_evidence):
         statuses = defaultdict(set)
         for hit in hits:
             digest = hit["image_digest"]
-            if digest not in supplied:
-                status = "not_supplied"
-            elif hit["fingerprint"] in supplied[digest]:
-                status = "ambiguous_component"
-            else:
-                status = "matched" if hit.get("inventory_components") else "unmatched_component"
+            status = supplied[digest](hit) if digest in supplied else "not_supplied"
             statuses[(digest, hit["package"]["purl"])].add(status)
         images = []
         for (digest, purl), found in sorted(statuses.items(), key=lambda item: (item[0][0], item[0][1] or "")):
