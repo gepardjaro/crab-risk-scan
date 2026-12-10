@@ -314,15 +314,28 @@ class ContainerScanTests(unittest.TestCase):
             self.assertNotIn("inventory", report)
             rows = {row["image_digest"]: row for row in report["image_inventories"]}
             self.assertEqual(sorted(rows), sorted([digests["amd64"], digests["arm64"]]))
+            image_of = {hit["fingerprint"]: hit["image_digest"] for hit in report["findings"]}
             for digest, row in rows.items():
                 self.assertEqual((row["status"], row["index_digest"]), ("complete", digests["index"]))
                 self.assertTrue(row["tool"]["version"])
-                own = {position for position, item in enumerate(row["components"])
-                       if any(hit["image_digest"] == digest for hit in report["findings"]
-                              if hit["fingerprint"] in item["observations"])}
+                # Every fingerprint a row's components carry belongs to a finding of that row's image.
+                for item in row["components"]:
+                    for fingerprint in item["observations"] + item["ambiguous_observations"]:
+                        self.assertEqual(image_of.get(fingerprint), digest)
                 hit, = [h for h in report["findings"] if h["rule"] == "CVE-2018-18074" and h["image_digest"] == digest]
                 self.assertTrue(hit["inventory_components"])
-                self.assertLessEqual(set(hit["inventory_components"]), own)
+                for position in hit["inventory_components"]:
+                    self.assertIn(hit["fingerprint"], row["components"][position]["observations"])
+            # urllib3 is installed only in the arm64 image: its advisories never reach the amd64 row.
+            urllib3 = [hit for hit in report["findings"] if (hit.get("package") or {}).get("name") == "urllib3"]
+            self.assertTrue(urllib3)
+            self.assertEqual({hit["image_digest"] for hit in urllib3}, {digests["arm64"]})
+            self.assertTrue(all(hit["inventory_components"] for hit in urllib3))
+            amd64 = rows[digests["amd64"]]
+            self.assertFalse([item for item in amd64["components"] if item["name"] == "urllib3"])
+            amd64_fingerprints = {fp for item in amd64["components"]
+                                  for fp in item["observations"] + item["ambiguous_observations"]}
+            self.assertFalse(amd64_fingerprints & {hit["fingerprint"] for hit in urllib3})
             self.assertTrue((self.work / "scan" / f"sbom-image-{digests['amd64'][7:]}.spdx.json").exists())
 
     def test_multi_platform_index_scan_and_ci(self):
