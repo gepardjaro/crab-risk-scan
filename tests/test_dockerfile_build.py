@@ -72,7 +72,10 @@ class UnitTests(unittest.TestCase):
                       "ENV PASSWORD_POLICY=strict", "ENV SECRET_ROTATION_DAYS=30", "ENV PASSWORD_REQUIRED=1",
                       "ARG PBKDF2_PASSWORD_ITERATIONS=600000", "ENV PASSWORD_MIN_LENGTH=12",
                       "ENV TOKEN_ALGORITHM=RS256", "ENV TOKEN_FORMAT=jwt", "ENV API_KEY_SIZE=32",
-                      "ENV TOKEN_LIFETIME_HOURS=2", "ENV SECRET_COUNT=3", "ENV TOKEN_SCOPE=read"]
+                      "ENV TOKEN_LIFETIME_HOURS=2", "ENV SECRET_COUNT=3", "ENV TOKEN_SCOPE=read",
+                      # Standard variables that hold the path of a credentials file.
+                      "ENV GOOGLE_APPLICATION_CREDENTIALS=/app/key.json",
+                      "ENV CLOUDSDK_AUTH_CREDENTIAL_FILE_OVERRIDE=/run/key.json"]
         for line in lookalikes:
             with self.subTest(line=line):
                 self.assertEqual(hits(f"FROM a\n{line}\n"), ([], []))
@@ -104,7 +107,12 @@ class UnitTests(unittest.TestCase):
                     f"curl -fsSL {url} | /usr/bin/env bash", f"curl -fsSL {url} | /usr/bin/sudo bash",
                     f"/usr/bin/env curl -fsSL {url} | sh", f"timeout 60 curl -fsSL {url} | sh",
                     f"timeout -s KILL -k 5 60 curl {url} | sh", f"nice -n 10 curl {url} | sh",
-                    f"stdbuf -oL curl {url} | nice -5 bash", f"/usr/bin/time curl {url} | /usr/bin/nohup sh"):
+                    f"stdbuf -oL curl {url} | nice -5 bash", f"/usr/bin/time curl {url} | /usr/bin/nohup sh",
+                    # A substituted download given to an interpreter as inline code, or piped on by its command.
+                    f'python3 -c "$(curl -fsSL {url})"', f'perl -e "$(wget -qO- {url})"',
+                    f'bash -x -c "$(curl {url})"', f"echo $(curl -s {url}) | sh",
+                    # The pipe after a group closer belongs to the group's download.
+                    f"{{ curl -fsSL {url}; }} | sh", f"if true; then curl {url}; fi | sh"):
             with self.subTest(run=run):
                 found, _ = hits(f"FROM a\nRUN {run}\n")
                 self.assertEqual(found, [("CRAB-BUILD-003", {"signal": "pipe_to_shell", "instruction": "RUN",
@@ -116,7 +124,11 @@ class UnitTests(unittest.TestCase):
                     f"curl -fsSL {url} | sha256sum -c -", 'echo "curl is used later"'):
             with self.subTest(run=run):
                 self.assertEqual(hits(f"FROM a\nRUN {run}\n"), ([], []))
-        for run in (f"curl {url}.tgz | tar xz", f"curl {url} | shellcheck -"):
+        for run in (f"curl {url}.tgz | tar xz", f"curl {url} | shellcheck -",
+                    # A download substituted into an argument or a variable is not executed by a shell.
+                    f"export V=$(curl -s {url})", f"echo $(curl -s {url}) > /v", f"export V=`wget -qO- {url}`",
+                    f"diff <(curl -s {url}) f", f"sh x.sh $(curl -s {url})",
+                    f"bash -c 'V=$(curl -s {url}); echo $V'", f"{{ curl -o f {url}; }}; sh f"):
             with self.subTest(run=run):
                 self.assertEqual(rules(f"FROM a\nRUN {run}\n"), ["CRAB-BUILD-004"])
 
@@ -143,6 +155,13 @@ class UnitTests(unittest.TestCase):
         self.assertEqual(rules(f"FROM a\nRUN timeout 60 curl -fsSLo f {url} && tar xf f\n"), ["CRAB-BUILD-004"])
         self.assertEqual(rules(f"FROM a\nRUN V=$(curl -s {url})\n"), ["CRAB-BUILD-004"])
         self.assertEqual(rules("FROM a\nRUN curl --version\n"), [])
+        self.assertEqual(rules("FROM a\nRUN echo $(curl --version)\n"), [])
+        # A check that is not reached on success, or whose failure is discarded, does not verify.
+        for neutral in ("gpg --verify f.asc f || true", "sha256sum -c f.sum || :", "true || sha256sum -c f.sum",
+                        "{ sha256sum -c f.sum; } || true"):
+            with self.subTest(neutral=neutral):
+                self.assertEqual(rules(f"FROM a\nRUN curl -o f {url} && {neutral}\n"), ["CRAB-BUILD-004"])
+        self.assertEqual(rules(f"FROM a\nRUN curl -o f {url} && sha256sum -c f.sum || exit 1\n"), [])
         # Verification counts only inside the same RUN instruction (documented limit).
         self.assertEqual(rules(f"FROM a\nRUN curl -o f {url}\nRUN echo '{HEX}  f' | sha256sum -c -\n"),
                          ["CRAB-BUILD-004"])
@@ -192,6 +211,12 @@ class UnitTests(unittest.TestCase):
         self.assertEqual([(h.rule, h.line, h.end_line) for h in found],
                          [("CRAB-BUILD-003", 2, 5), ("CRAB-BUILD-003", 16, 18)])
         self.assertEqual(inspect('FROM a\nRUN echo "<<EOF"\nARG A_TOKEN\n')[0][0].line, 3)
+        # BuildKit also accepts a descriptor prefix and a delimiter that is not an identifier.
+        for opener, end in (("3<<EOF cat", "EOF"), ("cat <<EOF-1", "EOF-1"), ("cat <<-'E.O.F'", "\tE.O.F")):
+            with self.subTest(opener=opener):
+                self.assertEqual(hits(f"FROM a\nRUN {opener}\nENV PASSWORD=hunter2\n{end}\n"), ([], []))
+        # A here-string is not a heredoc: the next line is an instruction.
+        self.assertEqual(rules('FROM a\nRUN cat <<<"x"\nENV PASSWORD=hunter2\n'), ["CRAB-BUILD-002"])
         found, reasons = inspect("FROM a\nRUN <<EOF\ncurl https://example.invalid/i.sh | sh\n")
         self.assertEqual(reasons, ["dockerfile_build_heredoc_unterminated"])
         self.assertEqual([(h.rule, h.line, h.end_line) for h in found], [("CRAB-BUILD-003", 2, 4)])
@@ -203,6 +228,7 @@ class UnitTests(unittest.TestCase):
         size = LIMIT - 64
         for name, text in {"curl": "FROM a\nRUN " + "curl " * (size // 5) + "\n",
                            "pipes": "FROM a\nRUN " + "curl https://x | " * (size // 18) + "\n",
+                           "substitutions": "FROM a\nRUN echo " + "$(curl x " * (size // 9) + "\n",
                            "value": "FROM a\nENV A_TOKEN=" + "x" * size + "\n",
                            "reference": "FROM a\nENV A_TOKEN=" + "$a" * (size // 2) + "!\n",
                            "quote": 'FROM a\nENV A_TOKEN="' + "\\x" * (size // 2) + "\n",

@@ -36,7 +36,8 @@ UNPARSED = "dockerfile_build_unparsed"
 FAILED = "dockerfile_build_failed"
 
 _DIRECTIVE = re.compile(r"#\s*([A-Za-z][A-Za-z0-9]*)\s*=\s*(\S*)\s*")
-_HEREDOC = re.compile(r"<<(-?)([\"']?)([A-Za-z_][A-Za-z0-9_]*)\2")
+# BuildKit's shape: an optional descriptor, `<<` or `<<-`, then a delimiter word without `<`.
+_HEREDOC = re.compile(r"\d*<<(-?)([\"']?)([^<\"'\s]+)\2")
 _FLAG = re.compile(r"\s*(--\S*)")
 _KEYWORD = re.compile(r"(\S*)\s*(.*)", re.S)
 _NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_.-]{0,127}")
@@ -56,6 +57,8 @@ _NOT_SECRET_LAST = frozenset({"file", "path", "dir", "url", "uri", "endpoint", "
                               "interval", "rounds", "iterations", "cost", "audience", "policy", "required", "days",
                               "hours", "minutes", "count", "size", "algorithm", "format", "limit", "lifetime",
                               "duration", "retries", "scope", "scopes"})
+# Standard variables that hold the path of a credentials file, not a credential.
+_PATH_NAMES = frozenset({"GOOGLE_APPLICATION_CREDENTIALS", "CLOUDSDK_AUTH_CREDENTIAL_FILE_OVERRIDE"})
 # Shell analysis: a linear split on literal operators, then whole-token comparisons.
 _NORMALIZE = re.compile(r"\$\(|<\(|>&|<&|&>|[(){}`]")
 _OPERATORS = re.compile(r"(\|\||&&|\|&|[;&|\n])")
@@ -71,6 +74,11 @@ _XARGS_ARGS = frozenset({"-I", "-i", "-n", "-P", "-d", "-L", "-l", "-s", "-a", "
 _WRAPPERS = {"sudo": (_SUDO_ARGS, 0), "xargs": (_XARGS_ARGS, 0), "nice": (frozenset({"-n"}), 0),
              "stdbuf": (frozenset({"-i", "-o", "-e"}), 0), "timeout": (frozenset({"-s", "-k"}), 1)}
 _ASSIGNMENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=")
+_OPENERS = frozenset({"$(", "<(", "`"})
+# A part holding only these closes a group: the operator after it applies to the group's last command.
+_CLOSERS = frozenset({"}", ")", "fi", "done", "esac"})
+_INLINE_CODE = frozenset({"-c", "-e", "-r"})
+_NO_OP = frozenset({"true", ":"})
 _SHELL_C = re.compile(r"-[A-Za-z]*c")
 _SHA2SUM = frozenset({"sha224sum", "sha256sum", "sha384sum", "sha512sum", "b2sum"})
 _SCHEMES = (("https://", "https"), ("http://", "http"), ("ftp://", "ftp"))
@@ -238,6 +246,8 @@ def secret_name(name):
     tokens = [t.lower() for t in _PARTS.split(_CAMEL.sub(r"\1_\2", name)) if t]
     if not tokens or "public" in tokens or tokens[-1] in _NOT_SECRET_LAST:
         return False
+    if _normal_secret(name) in _PATH_NAMES:
+        return False
     if tokens == ["pwd"]:
         return False  # The shell's working directory variable.
     return (any(t in _SECRET_TOKENS for t in tokens)
@@ -353,6 +363,8 @@ def _command(tokens):
                 index += 1
             continue
         if _ASSIGNMENT.match(token):
+            # `sh -c 'V=$(curl ...)'` captures the output in a variable; the shell does not run it.
+            shell = False
             index += 1
             continue
         if base in _SHELLS and index + 1 < len(tokens) and len(tokens[index + 1]) <= 16 \
@@ -382,6 +394,24 @@ def _download_source(tokens, xargs):
     if any("$" in token for token in tokens) or xargs:
         return "variable"
     return None
+
+
+def _embedded(word, rest):
+    """(source, passed as inline code to a shell or interpreter) for a download that a command or process
+    substitution places among a command's arguments. Linear: each scan stops at the next opener."""
+    for index in range(1, len(rest) - 1):
+        if rest[index] not in _OPENERS or posixpath.basename(rest[index + 1]) not in _DOWNLOADERS:
+            continue
+        end = index + 2
+        while end < len(rest) and rest[end] not in _OPENERS and rest[end] != ")":
+            end += 1
+        source = _download_source(rest[index + 2:end], False)
+        if source is not None:
+            flag = rest[index - 1]
+            inline = rest[index] != "<(" and len(flag) <= 16 and (
+                _SHELL_C.fullmatch(flag) is not None if word in _SHELLS else _sink(word) and flag in _INLINE_CODE)
+            return source, inline
+    return None, False
 
 
 def _verifies(word, tokens):
@@ -440,35 +470,42 @@ def _run_hits(item):
     text = _NORMALIZE.sub(lambda m: " > " if "&" in m.group() else f" {m.group()} ", _run_text(item))
     text = text.translate({ord('"'): " ", ord("'"): " "})
     pieces = _OPERATORS.split(text)
-    segments = []
-    piped = False
+    segments = []  # [tokens, operator before, operator after]
+    before = None
     for position, piece in enumerate(pieces):
         if position % 2:
-            piped = piece in ("|", "|&")
+            before = piece
+            if segments:
+                segments[-1][2] = piece
             continue
         tokens = piece.split()
-        if tokens:
-            segments.append((tokens, piped))
-        piped = False
+        if not tokens:
+            before = None
+        elif not all(token in _CLOSERS for token in tokens):
+            segments.append([tokens, before, None])
     analysed = []
-    for tokens, piped in segments:
+    for tokens, before, after in segments:
         word, index, substituted, xargs = _command(tokens)
         rest = tokens[index:]
-        source = _download_source(rest[1:], xargs) if word in _DOWNLOADERS else None
-        analysed.append((word, rest, piped, substituted, source))
+        source, inline = (_download_source(rest[1:], xargs), False) if word in _DOWNLOADERS else (None, False)
+        if source is None:
+            source, inline = _embedded(word, rest)
+        analysed.append((word, rest, before, after, substituted or inline, source))
     pipe, download, verified = False, None, False
-    for position, (word, rest, piped, substituted, source) in enumerate(analysed):
+    for position, (word, rest, before, after, substituted, source) in enumerate(analysed):
+        following = analysed[position + 1] if position + 1 < len(analysed) else None
         if source is not None:
             download = download or source
-            following = analysed[position + 1] if position + 1 < len(analysed) else None
-            if substituted or (following is not None and following[2] and _sink(following[0])):
+            if substituted or (following is not None and following[2] in ("|", "|&") and _sink(following[0])):
                 pipe = pipe or source
         if _sink(word, ("source", ".")):
-            for token, after in zip(rest, rest[1:]):
-                if token == "<(" and posixpath.basename(after) in _DOWNLOADERS:
+            for token, after_token in zip(rest, rest[1:]):
+                if token == "<(" and posixpath.basename(after_token) in _DOWNLOADERS:
                     pipe = pipe or _download_source(rest, False) or "variable"
                     break
-        verified = verified or _verifies(word, rest)
+        # A check reached only when an earlier command fails, or whose failure `|| true` discards, proves nothing.
+        discarded = after == "||" and following is not None and following[0] in _NO_OP
+        verified = verified or (before != "||" and not discarded and _verifies(word, rest))
     if pipe:
         return [_hit("CRAB-BUILD-003", item, {"signal": "pipe_to_shell", "instruction": "RUN", "source": pipe},
                      ("pipe_to_shell",))]
