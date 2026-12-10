@@ -332,7 +332,7 @@ class CliTests(unittest.TestCase):
         self.assertEqual(plain, flagged)
 
     def test_literal_is_credential_and_never_exposed(self):
-        source = f"FROM alpine\nENV API_TOKEN={CANARY}\nUSER 10001\n"
+        source = f"FROM alpine\n# {CANARY}\nENV API_TOKEN={CANARY}\nUSER 10001\n"
         (self.root / "Dockerfile").write_text(source)
         report = self.scan(1, FLAG, env=env_without_key())
         finding, = report["findings"]
@@ -361,7 +361,7 @@ class CliTests(unittest.TestCase):
         self.assertEqual(first["credential_identity"], "hmac-sha256-v1")
         (self.root / "Dockerfile").write_text("LABEL a=b\n" + source)
         shifted, = self.scan(1, FLAG, env=keyed)["findings"]
-        self.assertEqual((shifted["line"], shifted["fingerprint"]), (3, first["fingerprint"]))
+        self.assertEqual((shifted["line"], shifted["fingerprint"]), (4, first["fingerprint"]))
         exceptions = self.save("exceptions.json", {"version": 2, "exceptions": [
             {"fingerprint": first["fingerprint"], "status": "accepted", "reason": "Synthetic fixture",
              "reviewer": "security-team"}]})
