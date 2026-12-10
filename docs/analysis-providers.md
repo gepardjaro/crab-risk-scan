@@ -16,7 +16,8 @@ The `api_key_env` option reads the LiteLLM or OpenRouter key from another variab
 output cap per finding (default 16384), as for the other remote providers. Keys never appear in configurations,
 previews, analysis documents or diagnostics. The preview and the run print each provider's notes on routing, billing
 and data use before anything is sent. The consent digest also covers the gateway URL, the routing preferences and the
-ChatGPT account, so a run refuses a consent given for other values.
+ChatGPT account, so a run refuses a consent given for other values. As for every provider, it covers the name of the
+key variable but not the key: another LiteLLM or OpenRouter key in the same variable keeps the consent and is billed.
 
 Only refusals that come before any generation are sent again: rate limits and overloads, twice at most, within 60
 seconds. A timeout or a server error after the request was accepted fails that finding without a second request,
