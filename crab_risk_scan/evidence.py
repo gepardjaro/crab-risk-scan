@@ -7,7 +7,7 @@ import os
 import re
 import stat
 from pathlib import Path, PurePosixPath, PureWindowsPath
-from urllib.parse import quote, unquote, urlsplit
+from urllib.parse import quote, unquote, unquote_to_bytes, urlsplit
 
 LEVELS = ("critical", "high", "medium", "low", "info", "unknown")
 INVALID = (KeyError, TypeError, AttributeError, ValueError, OSError, RecursionError, IndexError)
@@ -28,7 +28,7 @@ VALUE_ERRORS = {
     "invalid package URL": "invalid_package_url", "expected OSV lockfile": "expected_osv_lockfile",
     "invalid tool component": "invalid_tool_component", "invalid rule index": "invalid_rule_index",
     "invalid artifact index": "invalid_artifact_index", "unsupported SARIF version": "unsupported_sarif_version",
-    "SARIF result limit": "sarif_result_limit",
+    "SARIF result limit": "sarif_result_limit", "invalid image inventory": "invalid_image_inventory",
     "expected regular file": "not_regular_file", "file size limit": "size_limit",
     "expected JSON array": "expected_array", "expected JSON object": "expected_object",
     "invalid identifier": "invalid_identifier", "invalid text": "invalid_text", "invalid path": "invalid_path",
@@ -261,6 +261,31 @@ def purl_key(purl, version=None):
         segments[-1] = re.sub(r"[-_.]+", "-", segments[-1])
     found = found or version
     return "pkg:" + kind + "/" + "/".join(segments) + ("@" + found if found else "")
+
+
+def purl_identity(purl, version):
+    """(purl_key, sorted qualifier pairs, subpath) of a package URL, or None when it cannot be parsed.
+
+    Unlike purl_key, qualifiers and the subpath are kept: two distributions with the same base PURL need not
+    be the same package."""
+    if not purl:
+        return None
+    base, _, suffix = purl.partition("#")
+    base, _, qualifiers = base.partition("?")
+    normalized = purl_key(base, version)
+    if not normalized or (version and not normalized.endswith("@" + version)):
+        return None
+    pairs = []
+    seen = set()
+    if qualifiers:
+        for field in qualifiers.split("&"):
+            name, sep, value = field.partition("=")
+            name = name.lower()
+            if not name or not sep or not value or name in seen:
+                return None
+            seen.add(name)
+            pairs.append((name, unquote_to_bytes(value)))
+    return normalized, tuple(sorted(pairs)), tuple(map(unquote_to_bytes, suffix.split("/")))
 
 
 class SourceLines:

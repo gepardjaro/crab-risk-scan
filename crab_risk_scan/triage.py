@@ -1,11 +1,20 @@
 """Conservative correlation and inventory joins."""
+import re
 from collections import defaultdict
 
-from .evidence import LEVELS, array, fingerprint, purl_key, text
+from .evidence import LEVELS, array, fingerprint, purl_identity, purl_key, text
 
 SOURCE_EQUIVALENTS = {("crab", "CRAB-PY-001"): "python-unverified-tls",
                       ("bandit", "B323"): "python-unverified-tls"}
 COMPONENT_LIMIT = 200_000
+# Image inventory rows in one report; every row belongs to an image_archives row, which are at most 16.
+IMAGE_INVENTORY_LIMIT = 16
+# Qualifiers that may separate two inventory components with the same base package URL and version.
+# `distro`, `upstream` and `repository_url` are never compared: Trivy and Syft spell them differently
+# (for example distro=debian-12.4 against distro=debian-12).
+TIEBREAK_QUALIFIERS = frozenset({"arch", "type", "classifier"})
+INVENTORY_STATUSES = ("complete", "failed", "skipped")
+IMAGE_DIGEST = re.compile(r"sha256:[0-9a-f]{64}")
 
 
 def groups(findings, revision):
@@ -70,8 +79,12 @@ def licenses_of(item):
     return found
 
 
-def link_inventory(doc, findings, *, image_digest=None):
-    """Summarize a CycloneDX document: components, licenses and direct dependencies."""
+def inventory_components(doc, *, limit=None):
+    """(spec_version, components) of a CycloneDX document: components, licenses and direct dependencies.
+
+    Raises ValueError("component limit") above `limit` components (default COMPONENT_LIMIT, read at call
+    time) and other INVALID errors for a malformed document."""
+    limit = COMPONENT_LIMIT if limit is None else limit
     if doc["bomFormat"] != "CycloneDX" or not isinstance(doc["specVersion"], str) or len(doc["specVersion"]) > 32:
         raise ValueError("expected CycloneDX")
     metadata = doc.get("metadata") or {}
@@ -102,10 +115,16 @@ def link_inventory(doc, findings, *, image_digest=None):
             direct = ref in direct_refs
         components.append({"name": name, "version": version, "purl": purl, "licenses": licenses_of(item),
                            "direct": direct, "observations": []})
-        if len(components) > COMPONENT_LIMIT:
+        if len(components) > limit:
             raise ValueError("component limit")
         pending.extend(reversed(array(item.get("components", []))))
-    inventory = {"format": "cyclonedx", "spec_version": doc["specVersion"], "components": components}
+    return doc["specVersion"], components
+
+
+def link_inventory(doc, findings, *, image_digest=None):
+    """Summarize a CycloneDX document: components, licenses and direct dependencies."""
+    spec_version, components = inventory_components(doc)
+    inventory = {"format": "cyclonedx", "spec_version": spec_version, "components": components}
     if image_digest:
         inventory["image_digest"] = image_digest
     relink(inventory, findings)
@@ -124,6 +143,8 @@ def relink(inventory, findings):
         if "package" not in hit:
             continue
         if hit.get("risk_type") == "license":
+            if hit.get("image_digest") != inventory.get("image_digest"):
+                continue  # A license finding of another inventory keeps its own links.
             linked = hit.get("inventory_components", [])
         elif hit.get("image_digest") != inventory.get("image_digest"):
             linked = []
@@ -135,3 +156,109 @@ def relink(inventory, findings):
             inventory["components"][position]["observations"].append(hit["fingerprint"])
     for component in inventory["components"]:
         component["observations"] = sorted(set(component["observations"]))
+
+
+def _identity(purl, version):
+    return purl_identity(purl, version) or ("raw", purl)
+
+
+def _tiebreak(identities, finding):
+    """The candidate identities whose allowlisted qualifiers agree with the finding's on every name both carry."""
+    parsed = purl_identity(finding.get("purl"), finding.get("version"))
+    if parsed is None:
+        return identities
+    wanted = {name: value for name, value in parsed[1] if name in TIEBREAK_QUALIFIERS}
+    kept = []
+    for identity in identities:
+        qualifiers = dict(identity[1]) if identity[0] != "raw" else {}
+        if all(qualifiers[name] == value for name, value in wanted.items() if name in qualifiers):
+            kept.append(identity)
+    return kept
+
+
+def relink_image(row, findings):
+    """Link the findings of one image to the components of that image's inventory row.
+
+    Only findings whose `image_digest` equals the row's are touched. A finding joins components on the base
+    package URL key and version. When the candidates carry more than one package identity, only the
+    TIEBREAK_QUALIFIERS can separate them; a tie that remains is recorded as ambiguous and never linked."""
+    components = row["components"]
+    index = defaultdict(list)
+    for position, component in enumerate(components):
+        component["observations"] = []
+        component["ambiguous_observations"] = []
+        key = purl_key(component["purl"], component["version"])
+        if key and component["version"]:
+            index[key].append(position)
+    counts = {"matched": 0, "ambiguous": 0, "unmatched": 0}
+    ambiguous = set()
+    for hit in findings:
+        if "package" not in hit or hit.get("image_digest") != row["image_digest"]:
+            continue
+        if hit.get("risk_type") == "license":
+            linked = [p for p in hit.get("inventory_components", []) if type(p) is int and 0 <= p < len(components)]
+            hit["inventory_components"] = linked
+            for position in linked:
+                components[position]["observations"].append(hit["fingerprint"])
+            continue
+        pkg = hit["package"]
+        candidates = index.get(purl_key(pkg.get("purl"), pkg.get("version")), []) if pkg.get("version") else []
+        by_identity = defaultdict(list)
+        for position in candidates:
+            by_identity[_identity(components[position]["purl"], components[position]["version"])].append(position)
+        identities = list(by_identity)
+        if len(identities) > 1:
+            identities = _tiebreak(identities, pkg)
+        if not candidates:
+            counts["unmatched"] += 1
+            hit["inventory_components"] = []
+        elif len(identities) == 1:
+            counts["matched"] += 1
+            hit["inventory_components"] = sorted(by_identity[identities[0]])
+            for position in hit["inventory_components"]:
+                components[position]["observations"].append(hit["fingerprint"])
+        else:
+            counts["ambiguous"] += 1
+            hit["inventory_components"] = []
+            ambiguous.add(hit["fingerprint"])
+            for position in candidates:
+                components[position]["ambiguous_observations"].append(hit["fingerprint"])
+    for component in components:
+        component["observations"] = sorted(set(component["observations"]))
+        component["ambiguous_observations"] = sorted(set(component["ambiguous_observations"]))
+    row["correlation"] = counts
+    row["ambiguous_findings"] = sorted(ambiguous)
+
+
+def _text_or_none(value):
+    return value is None or isinstance(value, str)
+
+
+def validate_image_inventories(report):
+    """Reject a saved report whose `image_inventories` re-evaluation could not read.
+
+    Raises ValueError("invalid image inventory"), a fixed message that never copies input."""
+    rows = report.get("image_inventories")
+    if rows is None:
+        return
+    if not isinstance(rows, list) or len(rows) > IMAGE_INVENTORY_LIMIT:
+        raise ValueError("invalid image inventory")
+    digests = set()
+    for row in rows:
+        if (not isinstance(row, dict) or not isinstance(row.get("image_digest"), str)
+                or not IMAGE_DIGEST.fullmatch(row["image_digest"]) or row.get("status") not in INVENTORY_STATUSES
+                or row["image_digest"] in digests):
+            raise ValueError("invalid image inventory")
+        digests.add(row["image_digest"])
+        if row["status"] != "complete":
+            continue
+        components = row.get("components")
+        if not isinstance(components, list):
+            raise ValueError("invalid image inventory")
+        for component in components:
+            if (not isinstance(component, dict) or not isinstance(component.get("name"), str)
+                    or not _text_or_none(component.get("version")) or not _text_or_none(component.get("purl"))
+                    or not isinstance(component.get("licenses"), list)
+                    or not all(isinstance(value, str) for value in component["licenses"])
+                    or not isinstance(component.get("observations"), list)):
+                raise ValueError("invalid image inventory")

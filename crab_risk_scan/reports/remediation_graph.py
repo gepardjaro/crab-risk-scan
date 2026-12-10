@@ -6,9 +6,8 @@ import re
 import stat
 from collections import defaultdict
 from pathlib import Path
-from urllib.parse import unquote_to_bytes
 
-from ..evidence import array, mapping, package_url, purl_key, reject_constant, text
+from ..evidence import array, mapping, package_url, purl_identity, purl_key, reject_constant, text
 
 MAX_NODES = 8192
 MAX_EDGES = 32768
@@ -21,26 +20,8 @@ MAX_GRAPH_BYTES = 16 * 1024 * 1024
 MAX_REPORT_PATH_BYTES = 8 * 1024 * 1024
 
 
-def _key(purl, version):
-    if not purl:
-        return None
-    # Retain qualifiers and subpaths: two distributions with the same base PURL need not match.
-    base, _, suffix = purl.partition("#")
-    base, _, qualifiers = base.partition("?")
-    normalized = purl_key(base, version)
-    if not normalized or (version and not normalized.endswith("@" + version)):
-        return None
-    pairs = []
-    seen = set()
-    if qualifiers:
-        for field in qualifiers.split("&"):
-            name, sep, value = field.partition("=")
-            name = name.lower()
-            if not name or not sep or not value or name in seen:
-                return None
-            seen.add(name)
-            pairs.append((name, unquote_to_bytes(value)))
-    return normalized, tuple(sorted(pairs)), tuple(map(unquote_to_bytes, suffix.split("/")))
+# Retain qualifiers and subpaths: two distributions with the same base PURL need not match.
+_key = purl_identity
 
 
 def _recorded_key(package):
