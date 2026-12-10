@@ -95,7 +95,7 @@ uses a filesystem alias so workers can compare it to the resolved scan directory
 
 Job and schedule `options.engines` are checked against the engine registry (#160): unknown names, keywords mixed with names and `trivy-image` now answer 422 instead of creating a job that always failed, and the returned value is normalized (`osv` becomes `osv-scanner`).
 
-Request bodies with lone surrogate escapes such as `\ud800`, in a value or a field name, now answer 422 `request body contains a lone surrogate escape, which is not valid Unicode` (#224). Previously they answered 500, or stored a job or schedule whose source could not be rendered, which broke job lists and git-capable worker claims. FastAPI's 422 lists no longer carry `input` or `ctx`; clients should read `loc` and `msg`. There is no schema or CLI change. Jobs and schedules stored before the upgrade with such a source are not repaired: cancel the job, and delete or fix the schedule.
+Request bodies validated by a request model that contain lone surrogate escapes such as `\ud800`, in a value or a field name, now answer 422 `request body contains a lone surrogate escape, which is not valid Unicode` (#224). Previously they answered 500, or stored a job or schedule whose source could not be rendered, which broke job lists and git-capable worker claims. Scan uploads, job completions and the remediation policy keep their own handling. FastAPI's 422 lists no longer carry `input` or `ctx`; clients should read `loc` and `msg`. There is no schema or CLI change. Jobs and schedules stored before the upgrade with such a source are not repaired: cancel the job, and delete or fix the schedule.
 
 ### Upgrading to posture scans
 
