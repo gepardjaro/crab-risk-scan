@@ -1,5 +1,6 @@
 """One scan pipeline shared by the CLI, the CI runner and the workers."""
 import argparse
+import hashlib
 import importlib.util
 import os
 import stat
@@ -11,7 +12,7 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 from . import (engines, integrity, netpolicy, ownership, rawreports, reachability, rendered_compose, reports,
-               runtime_bench)
+               runtime_bench, sbom, triage)
 from .compose import (DEFAULT_ADMIN_PORTS, ComposeSettings, inspect_compose, is_compose, parse_admin_ports,
                       parse_hardening)
 from .evidence import INVALID, LEVELS, flow_path, network_path, token
@@ -25,7 +26,7 @@ from .policy import exit_status
 from .reporting import collect
 from .reports.remediation_graph import load_graph
 from .rules import inspect_dockerfile, is_dockerfile, python_tls
-from .sbom import SbomError, generate
+from .sbom import SBOM_FORMATS, SbomError, generate
 
 EXCLUDE = {".git", ".venv", "__pycache__", "node_modules"}
 LIMIT = 1024 * 1024
@@ -47,6 +48,8 @@ OPTIONAL_MODULES = frozenset(m for modules, _ in PARSERS.values() for m in modul
 # The `compose` extra; without it Compose files are skipped like a missing parser family.
 COMPOSE_PARSER = ("yaml",)
 MAX_DEPENDENCY_GRAPHS = 32
+# Serialized per-image SBOM documents kept in memory for one scan, across all images and formats.
+IMAGE_SBOM_BYTES = 256 * 1024 * 1024
 
 
 @dataclass
@@ -80,6 +83,8 @@ class ScanOptions:
     base_image_digest: str | None = None
     discover_images: bool = False
     image_sbom: bool = False
+    # Per-image SBOM formats; non-empty turns on one Syft inventory per scanned image (requires image_sbom).
+    image_sbom_formats: list[str] = field(default_factory=list)
     network_policy: netpolicy.NetworkPolicy | None = None
     compose: ComposeSettings = field(default_factory=ComposeSettings)
     compose_rendered: Path | None = None
@@ -104,6 +109,20 @@ class ScanResult:
     exit_code: int
     raw_error: str | None = None
     raw_folder: Path | None = None
+    # Per-image SBOM file name -> serialized bytes, as recorded in report["image_inventories"][].exports.
+    image_sboms: dict[str, bytes] = field(default_factory=dict)
+
+
+@dataclass
+class _ImageSboms:
+    """Per-image SBOM state for one scan. Budgets are read from the module constants when the scan starts."""
+    component_budget: int
+    byte_budget: int
+    row_limit: int
+    documents: dict[str, bytes] = field(default_factory=dict)
+    failure: str | None = None
+    version: str | None = None
+    probed: bool = False
 
 
 def _scope(reason="not_applicable"):
@@ -443,7 +462,12 @@ def add_scan_arguments(parser):
     inventory = parser.add_mutually_exclusive_group()
     inventory.add_argument("--inventory", type=Path, metavar="FILE", help="link an existing CycloneDX JSON SBOM")
     inventory.add_argument("--sbom", action="store_true", help="generate CycloneDX with Syft and link it")
-    inventory.add_argument("--image-sbom", action="store_true", help="generate an SBOM for one supplied archive")
+    inventory.add_argument("--image-sbom", action="store_true",
+                           help="generate an SBOM for the supplied archive, or one per scanned image with several "
+                                "archives, several image platforms or --image-sbom-format")
+    parser.add_argument("--image-sbom-format", action="append", default=[], choices=SBOM_FORMATS, metavar="FORMAT",
+                        help="turn on one SBOM per scanned image in these formats: cyclonedx-json or spdx-json "
+                             "(repeatable; CycloneDX is always generated)")
     parser.add_argument("--dependency-graph", nargs=2, action="append", default=[], metavar=("MANIFEST", "BOM.json"),
                         help="link a local CycloneDX dependency graph for one manifest recorded by dependency "
                              "findings (repeatable); paths describe installed components only")
@@ -493,21 +517,22 @@ def add_scan_arguments(parser):
     add_output_arguments(parser)
 
 
-def output_paths(args, sboms=()):
+def output_paths(args, sboms=(), image_sboms=()):
     """Output files requested by --output and --output-dir. SBOM files come last, so a failed inventory
-    cannot keep the report itself from being written."""
+    cannot keep the report itself from being written. Per-image SBOMs are written only with --output-dir."""
     paths = list(getattr(args, "output", None) or [])
     folder = getattr(args, "output_dir", None)
     if folder:
         paths.extend(folder / name for name in DIRECTORY_OUTPUTS)
         if "cyclonedx-json" in sboms:
             paths.append(folder / SBOM_OUTPUT)
+        paths.extend(folder / name for name in sorted(image_sboms))
     return sorted(paths, key=lambda path: path.name.lower().endswith((".cdx.json", ".spdx.json")))
 
 
-def _sbom_formats(args):
+def _sbom_formats(args, per_image=False):
     formats = set()
-    if args.sbom or args.image_sbom:
+    if args.sbom or (args.image_sbom and not per_image):
         formats.add("cyclonedx-json")
     for path in args.output:
         try:
@@ -569,14 +594,32 @@ def options_from_args(args):
     directory = args.directory
     if args.image_archive and len(args.image_archive) > 16:
         raise ValueError("at most 16 image archives are supported")
-    if (args.image_select or args.image_sbom) and len(args.image_archive or []) != 1:
-        raise ValueError("--image-select and --image-sbom require exactly one archive")
+    archives = args.image_archive or []
+    if args.image_select and len(archives) != 1:
+        raise ValueError("--image-select requires exactly one archive")
+    if args.image_sbom and not archives:
+        raise ValueError("--image-sbom requires at least one image archive")
+    image_sbom_format = getattr(args, "image_sbom_format", None) or []
+    if image_sbom_format and not args.image_sbom:
+        raise ValueError("--image-sbom-format requires --image-sbom")
     if args.base_image is not None or args.base_image_digest is not None:
         if (args.base_image is None or not args.base_image_digest or not IMAGE_DIGEST.fullmatch(args.base_image_digest)
                 or len(args.image_archive or []) != 1 or args.image):
             raise ValueError("--base-image and --base-image-digest require each other and exactly one local candidate archive")
     platforms = image_platforms(getattr(args, "image_platform", None), archives=args.image_archive,
-                                image_sbom=args.image_sbom, base_image=args.base_image is not None)
+                                base_image=args.base_image is not None)
+    # One SBOM per scanned image for every combination the single-image --image-sbom cannot serve.
+    per_image = args.image_sbom and (len(archives) > 1 or bool(image_sbom_format) or platforms == ["all"]
+                                     or len(platforms) > 1)
+    if per_image:
+        for path in getattr(args, "output", None) or []:
+            try:
+                kind = reports.format_for_path(path)
+            except ValueError:
+                continue
+            if kind.startswith("sbom:"):
+                raise ValueError("per-image SBOMs are written with --output-dir; SBOM --output files need a "
+                                 "single image")
     selection = engines.parse_selection(args.engines, image=args.image or args.image_archive)
     grammar = args.mojo_grammar
     if grammar and (not grammar.is_absolute() or not grammar.is_file()
@@ -603,9 +646,10 @@ def options_from_args(args):
         image_archive=args.image_archive, image_select=args.image_select, image_platforms=platforms,
         base_image=args.base_image, base_image_digest=args.base_image_digest,
         discover_images=args.discover_images, image_sbom=args.image_sbom,
+        image_sbom_formats=sorted({"cyclonedx-json", *image_sbom_format}) if per_image else [],
         image_reference_policy=args.image_reference_policy, image_lifecycle=args.image_lifecycle,
         image_secrets=args.image_secrets,
-        inventory=args.inventory, sbom_formats=_sbom_formats(args), policy=args.policy,
+        inventory=args.inventory, sbom_formats=_sbom_formats(args, per_image), policy=args.policy,
         exceptions=args.exceptions, fail_on=args.fail_on, new_since=args.new_since, epss=args.epss,
         kev=args.kev, offline=args.offline, cache_dir=args.cache_dir, engine_paths=paths,
         engine_timeout=args.engine_timeout, mojo_grammar=grammar, network_policy=policy,
@@ -647,7 +691,8 @@ def _failed_archive(options, local, ordinal, error):
 INCOMPLETE_PLATFORMS = frozenset({"missing", "unknown", "unsupported", "unavailable", "ambiguous", "failed"})
 
 
-def _platform_archive(options, work, local, inputs, ordinal, path, budget, lifecycle, packages, unique):
+def _platform_archive(options, work, local, inputs, ordinal, path, budget, lifecycle, packages, unique,
+                      image_state=None):
     """Scan the requested platforms of one input, one private export and set of probes at a time."""
     scope = local["container_coverage"]["image-config"]
     slot = {}
@@ -667,7 +712,7 @@ def _platform_archive(options, work, local, inputs, ordinal, path, budget, lifec
                 local.setdefault("image_platforms", []).append(entry.as_dict(ordinal))
                 if entry.status == "scanned":
                     _archive_image(options, work, local, inputs, ordinal, entry.image, slot["output"], slot["probe"],
-                                   slot["secret_probe"], lifecycle, packages, unique)
+                                   slot["secret_probe"], lifecycle, packages, unique, image_state)
                 elif entry.status in INCOMPLETE_PLATFORMS:
                     # A request that selects nothing is not an image target of its own.
                     _record(scope, 0, [entry.reason], targets=int(entry.status not in ("unavailable", "ambiguous")))
@@ -681,7 +726,7 @@ def _platform_archive(options, work, local, inputs, ordinal, path, budget, lifec
 
 
 def _archive_image(options, work, local, inputs, ordinal, image, output, probe, secret_probe, lifecycle, packages,
-                   unique):
+                   unique, image_state=None):
     """Record one verified image: configuration, secrets, lifecycle, base and package results."""
     scope = local["container_coverage"]["image-config"]
     key = image.digest, image.platform
@@ -741,11 +786,90 @@ def _archive_image(options, work, local, inputs, ordinal, image, output, probe, 
             meta["status"] = "skipped"
         inputs.append((producer, report, dict(meta, archive=image)))
         row["package_input"] = len(inputs)
-    if output and not options.image_sbom:
+    if image_state is not None:
+        # While this image's private export still exists: one Syft run per distinct image.
+        _image_inventory(options, local, ordinal, image, row, image_state)
+    # The single-image --image-sbom keeps its export for the SBOM run after the archive loop.
+    legacy_sbom = options.image_sbom and image_state is None
+    if output and not legacy_sbom:
         output.unlink()
 
 
-def _archives(options, work, local, images, inputs):
+def _sbom_failure(local, reason):
+    error = {"producer": "syft", "reason": reason}
+    # errors[].input names an imports[] position; the archive ordinal stays in image_inventories[].input.
+    if error not in local["errors"]:
+        local["errors"].append(error)
+
+
+def _image_inventory(options, local, ordinal, image, row, state):
+    """Generate, bound and summarize one image's SBOM into report["image_inventories"]."""
+    rows = local.setdefault("image_inventories", [])
+    if len(rows) >= state.row_limit:
+        row["sbom"] = "failed"
+        _sbom_failure(local, "image_inventory_count_limit")
+        return
+    entry = {"input": ordinal, "image_digest": image.digest, "config_digest": image.config_digest,
+             "identity": image.kind, "platform": image.platform}
+    if getattr(image, "index_digest", None):
+        entry["index_digest"] = image.index_digest
+    rows.append(entry)
+    if image.reason == "image_platform_unsupported":
+        # The configuration error is already recorded; Syft never reads a platform CRAB cannot check.
+        entry.update(status="skipped", reason=image.reason)
+        row["sbom"] = "skipped"
+        return
+    reason = state.failure
+    if reason is None:
+        try:
+            if not state.probed:
+                state.probed = True
+                state.version = sbom.syft_version(options.directory, options.engine_paths.get("syft"),
+                                                  options.engine_manifest)
+            documents = sbom.generate(options.directory, options.engine_paths.get("syft"),
+                                      options.image_sbom_formats, timeout=options.engine_timeout,
+                                      revision=options.revision, archive=image, manifest=options.engine_manifest)
+        except SbomError as exc:
+            reason = exc.reason
+            if exc.setup:
+                state.failure = reason
+        else:
+            reason = _complete_inventory(entry, image, documents, state)
+    if reason is not None:
+        entry.update(status="failed", reason=reason)
+        row["sbom"] = "failed"
+        _sbom_failure(local, reason)
+    else:
+        row["sbom"] = "complete"
+
+
+def _complete_inventory(entry, image, documents, state):
+    """Fill a complete row and keep the serialized documents, or return the reason the inventory failed."""
+    data = {fmt: reports.json_bytes(document) for fmt, document in documents.items()}
+    size = sum(map(len, data.values()))
+    if size > state.byte_budget:
+        return "image_sbom_total_limit"
+    try:
+        spec_version, components = triage.inventory_components(documents["cyclonedx-json"],
+                                                               limit=state.component_budget)
+    except INVALID as exc:
+        return "image_inventory_limit" if exc.args == ("component limit",) else "image_inventory_invalid"
+    for component in components:
+        component["ambiguous_observations"] = []
+    exports = []
+    for fmt in sorted(data):
+        name = sbom.image_file_name(image.digest, fmt)
+        state.documents[name] = data[fmt]
+        exports.append({"format": fmt, "name": name, "sha256": hashlib.sha256(data[fmt]).hexdigest()})
+    state.byte_budget -= size
+    state.component_budget -= len(components)
+    entry.update(status="complete", tool={"name": "syft", "version": state.version}, exports=exports,
+                 format="cyclonedx", spec_version=spec_version, components=components,
+                 correlation={"matched": 0, "ambiguous": 0, "unmatched": 0}, ambiguous_findings=[])
+    return None
+
+
+def _archives(options, work, local, images, inputs, image_state=None):
     scope = local["container_coverage"]["image-config"]
     paths = options.image_archive or []
     if isinstance(paths, Path):
@@ -761,7 +885,8 @@ def _archives(options, work, local, images, inputs):
         if options.image_platforms:
             # Later inputs keep at least one image_archives row each.
             budget = 16 - len(local.get("image_archives", [])) - (len(paths) - ordinal)
-            _platform_archive(options, work, local, inputs, ordinal, path, budget, lifecycle, packages, unique)
+            _platform_archive(options, work, local, inputs, ordinal, path, budget, lifecycle, packages, unique,
+                              image_state)
             continue
         output = work / f"image-{ordinal}.tar" if packages or options.image_sbom else None
         probe = image_lifecycle.OSProbe() if lifecycle else None
@@ -774,7 +899,7 @@ def _archives(options, work, local, images, inputs):
             _failed_archive(options, local, ordinal, error)
             continue
         _archive_image(options, work, local, inputs, ordinal, image, output, probe, secret_probe, lifecycle,
-                       packages, unique)
+                       packages, unique, image_state)
     if scope["targets"] == 1 and unique:
         scope["image_digest"] = next(iter(unique.values())).digest
     targets = images.resolve(unique.values())
@@ -798,14 +923,27 @@ def execute(options):
     the network policy is invalid or refuses an online scan. Raises plain ValueError with a fixed message,
     before any engine starts, for --image-secrets, --image-lifecycle or --image-platform without a local
     archive, for inconsistent image platform requests and for an invalid or untrusted lifecycle or image
-    reference policy file. Callers show only a plain ValueError's
-    message to users."""
+    reference policy file, and for image_sbom_formats without image_sbom and an archive or combined with
+    sbom_formats or inventory. Callers show only a plain ValueError's message to users."""
     if options.image_secrets and not options.image_archive:
         raise ValueError("--image-secrets requires at least one local image archive")
+    image_state = None
+    if options.image_sbom_formats:
+        if not options.image_sbom or not options.image_archive:
+            raise ValueError("image_sbom_formats requires image_sbom and an image archive")
+        if options.sbom_formats or options.inventory is not None:
+            raise ValueError("image_sbom_formats cannot be combined with sbom_formats or inventory")
+        if any(fmt not in SBOM_FORMATS for fmt in options.image_sbom_formats):
+            raise ValueError("unsupported image SBOM format")
+        options = replace(options, image_sbom_formats=sorted({"cyclonedx-json", *options.image_sbom_formats}))
+        # Read at call time, so the limits follow the module constants in effect for this scan.
+        image_state = _ImageSboms(component_budget=triage.COMPONENT_LIMIT, byte_budget=IMAGE_SBOM_BYTES,
+                                  row_limit=triage.IMAGE_INVENTORY_LIMIT)
     if options.image_platforms:
+        # The single-image --image-sbom needs one platform; per-image SBOMs accept several.
         options = replace(options, image_platforms=image_platforms(
-            options.image_platforms, archives=options.image_archive, image_sbom=options.image_sbom,
-            base_image=options.base_image is not None))
+            options.image_platforms, archives=options.image_archive,
+            image_sbom=options.image_sbom and image_state is None, base_image=options.base_image is not None))
     if options.image_lifecycle is not None:
         if not options.image_archive:
             raise ValueError("--image-lifecycle requires at least one local image archive")
@@ -830,7 +968,7 @@ def execute(options):
         work = Path(work)
         inputs = []
         try:
-            report = _run(options, root, work, local, images, inputs, inventory, sboms)
+            report = _run(options, root, work, local, images, inputs, inventory, sboms, image_state)
         except BaseException as exc:
             if options.keep_raw:
                 # A scan that raised is the one worth debugging; the caller reads the token from the exception.
@@ -839,7 +977,7 @@ def execute(options):
         if options.keep_raw:
             raw_error = _keep(options, inputs, report["revision"])
     return ScanResult(report=report, sboms=sboms, exit_code=exit_status(report), raw_error=raw_error,
-                      raw_folder=options.keep_raw)
+                      raw_folder=options.keep_raw, image_sboms=image_state.documents if image_state else {})
 
 
 def _keep(options, inputs, revision):
@@ -850,11 +988,11 @@ def _keep(options, inputs, revision):
         return "write_failed"
 
 
-def _run(options, root, work, local, images, inputs, inventory, sboms):
+def _run(options, root, work, local, images, inputs, inventory, sboms, image_state=None):
     """Engines, archives, SBOM and collect() inside the private work folder. Appends to `inputs` and `sboms`."""
     if not local["errors"] or local["errors"][0]["reason"] != "expected_directory":
         engines.run_engines(options, work, omit_image=bool(options.image_archive and not options.image), into=inputs)
-        archive = _archives(options, work, local, images, inputs)
+        archive = _archives(options, work, local, images, inputs, image_state)
         if options.sbom_formats and (not options.image_sbom or archive is not None):
             try:
                 sboms.update(generate(root, options.engine_paths.get("syft"), options.sbom_formats,
@@ -887,12 +1025,13 @@ def _template(value):
     return path
 
 
-def write_report_outputs(report, args, sboms=None):
+def write_report_outputs(report, args, sboms=None, image_sboms=None):
     """Write --output/--output-dir files, or the --format rendering to stdout. Returns written paths."""
     sboms = sboms or {}
+    image_sboms = image_sboms or {}
     template = _template(getattr(args, "template", None))
     generated_at = datetime.now(timezone.utc).replace(microsecond=0).isoformat()
-    paths = output_paths(args, sboms)
+    paths = output_paths(args, sboms, image_sboms)
     explicit = getattr(args, "format", None)
     if not paths:
         sys.stdout.buffer.write(reports.render(report, explicit or "json", template=template,
@@ -910,8 +1049,8 @@ def write_report_outputs(report, args, sboms=None):
             other.append(path)
     # The scanned directory (scan) and the working directory must not redirect an output through a link.
     untrusted = tuple(p for p in (getattr(args, "directory", None),) if p is not None)
-    written = reports.write_outputs(report, known, sboms=sboms, template=template, generated_at=generated_at,
-                                    untrusted=untrusted)
+    written = reports.write_outputs(report, known, sboms=sboms, image_sboms=image_sboms, template=template,
+                                    generated_at=generated_at, untrusted=untrusted)
     for path in other:
         written.append(reports.atomic_write(path, reports.render(report, explicit, template=template,
                                                                  generated_at=generated_at), untrusted=untrusted))
@@ -922,7 +1061,7 @@ def write_scan_outputs(result, args):
     """Honour --output, --output-dir, --format/stdout and --template for a scan result."""
     guard_output_dir(getattr(result, "raw_folder", None), getattr(args, "output_dir", None),
                      untrusted=tuple(p for p in (getattr(args, "directory", None),) if p is not None))
-    return write_report_outputs(result.report, args, result.sboms)
+    return write_report_outputs(result.report, args, result.sboms, getattr(result, "image_sboms", None))
 
 
 def guard_output_dir(raw_folder, output_dir, *, untrusted=()):

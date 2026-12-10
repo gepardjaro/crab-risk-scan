@@ -11,7 +11,7 @@ from . import image_secrets, rendered_compose, runtime_bench
 from .compose import unevaluated_rules
 from .image_provenance import ORIGINS
 from .evidence import CATEGORIES, INVALID, LEVELS, exception_eligible, fingerprint, load_json, purl_key, text, token
-from .triage import groups, relink
+from .triage import groups, relink, relink_image
 
 POLICY_LIMIT = 1024 * 1024
 EXCEPTIONS_LIMIT = 16 * 1024 * 1024
@@ -419,6 +419,19 @@ def license_findings(inventory, rules):
     return list(found.values())
 
 
+def image_inventories(report):
+    """Complete `image_inventories` rows, one per image digest, other than the image of `report["inventory"]`.
+
+    The digest filter keeps a crafted report that carries both from producing the same license findings twice."""
+    legacy = (report.get("inventory") or {}).get("image_digest")
+    rows, seen = [], {legacy}
+    for row in report.get("image_inventories") or ():
+        if row.get("status") == "complete" and row.get("image_digest") not in seen:
+            seen.add(row["image_digest"])
+            rows.append(row)
+    return rows
+
+
 def license_package(component):
     purl, name, version = component["purl"], component["name"], component["version"]
     ecosystem = None
@@ -501,10 +514,14 @@ def evaluate(report, *, policy=None, exceptions=None, fail_on=None, new_since=No
         if override:
             hit["severity"] = override
 
-    # 2. License findings from the inventory.
+    # 2. License findings from the inventory and from each complete image inventory.
     earlier = {f["fingerprint"]: f.get("new") for f in kept if f.get("risk_type") == "license"}
     kept = [f for f in kept if f.get("risk_type") != "license"]
-    for hit in license_findings(report.get("inventory"), rules):
+    rows = image_inventories(report)
+    licensed = license_findings(report.get("inventory"), rules)
+    for row in rows:
+        licensed += license_findings(row, rules)
+    for hit in licensed:
         if earlier.get(hit["fingerprint"]) is not None and "base" not in loaded:
             hit["new"] = earlier[hit["fingerprint"]]
         elif "comparison" in report and "base" not in loaded:
@@ -513,6 +530,9 @@ def evaluate(report, *, policy=None, exceptions=None, fail_on=None, new_since=No
     kept.sort(key=sort_key)
     if report.get("inventory"):
         relink(report["inventory"], kept)
+    # After relink, which clears links to other images: each row links only the findings of its own image.
+    for row in rows:
+        relink_image(row, kept)
 
     # 2b. Ownership: reporting metadata only, assigned before exceptions so suppression keeps working.
     if model is not None:

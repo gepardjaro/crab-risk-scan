@@ -66,6 +66,9 @@ def _json(document):
     return (json.dumps(document, indent=2) + "\n").encode("utf-8")
 
 
+json_bytes = _json
+
+
 def render(report, fmt, *, template=None, generated_at=None):
     """Render a report as bytes. Output is deterministic when generated_at is None."""
     if fmt not in FORMATS:
@@ -98,19 +101,22 @@ def template_for(fmt, template):
     return template
 
 
-def write_outputs(report, outputs, *, sboms=None, template=None, generated_at=None, untrusted=()):
+def write_outputs(report, outputs, *, sboms=None, image_sboms=None, template=None, generated_at=None, untrusted=()):
     """Write each output atomically. The format follows the file name. Returns the normalized paths written.
 
     `untrusted` names directories, besides the working directory, in which no output path component may be
     a link (the scanned directory, the CI workspace). The template applies to the outputs that support it:
-    technical or executive to Markdown, HTML and DOCX, a .docx template to DOCX only.
+    technical or executive to Markdown, HTML and DOCX, a .docx template to DOCX only. `image_sboms` maps
+    per-image SBOM file names to the exact bytes a scan recorded in its `image_inventories` exports.
     """
     if template is not None and template not in TEMPLATES and not is_docx_template(template):
         raise ValueError(f"unknown template: {template} (use technical, executive or a .docx file)")
     written = []
     for path in map(Path, outputs):
         kind = format_for_path(path)
-        if kind.startswith("sbom:"):
+        if path.name in (image_sboms or {}):
+            data = image_sboms[path.name]
+        elif kind.startswith("sbom:"):
             document = (sboms or {}).get(kind.removeprefix("sbom:"))
             if document is None:
                 raise ValueError(f"no {kind.removeprefix('sbom:')} inventory was generated")

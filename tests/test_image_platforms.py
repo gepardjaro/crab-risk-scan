@@ -198,10 +198,6 @@ class PlatformRequestTests(Fixture):
                   "--image-platform all cannot be combined with other platforms"),
                  (["--image-archive", archive, *[a for i in range(17) for a in ("--image-platform", f"linux/a{i}")]],
                   "at most 16 image platforms are supported"),
-                 (["--image-archive", archive, "--image-sbom", "--image-platform", "linux/amd64",
-                   "--image-platform", "linux/arm64"], "--image-sbom requires one image platform"),
-                 (["--image-archive", archive, "--image-sbom", "--image-platform", "all"],
-                  "--image-sbom requires one image platform"),
                  (["--image-archive", archive, "--base-image", archive, "--base-image-digest", digest,
                    "--image-platform", "all"], "--base-image requires one image platform"))
         for extra, message in cases:
@@ -222,12 +218,27 @@ class PlatformRequestTests(Fixture):
                                   "--image-platform", "linux/arm64"])
         self.assertEqual(pipeline.options_from_args(args).image_platforms, ["linux/arm64", "linux/amd64"])
         self.assertEqual(pipeline.options_from_args(parser.parse_args([str(self.base)])).image_platforms, [])
+        # --image-sbom with several platforms or all makes one SBOM per scanned image (#87); one platform keeps
+        # the single-image SBOM.
+        for platforms, per_image in ((["linux/amd64", "linux/arm64"], True), (["all"], True),
+                                     (["linux/amd64"], False)):
+            args = parser.parse_args([str(self.base), "--engines", "none", "--image-archive", str(archive),
+                                      "--image-sbom", *(a for p in platforms for a in ("--image-platform", p))])
+            options = pipeline.options_from_args(args)
+            with self.subTest(platforms=platforms):
+                self.assertEqual((options.image_sbom_formats, options.sbom_formats),
+                                 (["cyclonedx-json"], []) if per_image else ([], ["cyclonedx-json"]))
         # API callers get the same checks before any engine starts.
         with mock.patch.object(engines, "run_engines", side_effect=AssertionError("engines started")):
             for options, message in ((ScanOptions(self.base, engines="none", image_platforms=["all"]),
                                       "--image-platform requires at least one local image archive"),
                                      (ScanOptions(self.base, engines="none", image_archive=[archive],
-                                                  image_platforms=["PRIVATE_CANARY"]), "invalid image platform")):
+                                                  image_platforms=["PRIVATE_CANARY"]), "invalid image platform"),
+                                     # The single-image SBOM of the API still needs one platform.
+                                     (ScanOptions(self.base, engines="none", image_archive=[archive],
+                                                  image_sbom=True, sbom_formats=["cyclonedx-json"],
+                                                  image_platforms=["all"]),
+                                      "--image-sbom requires one image platform")):
                 with self.assertRaises(ValueError) as caught:
                     pipeline.execute(options)
                 self.assertEqual(str(caught.exception), message)

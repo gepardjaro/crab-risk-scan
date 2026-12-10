@@ -9,6 +9,7 @@ from .evidence import INVALID, LEVELS, array, load_json, mapping, network_path, 
 from .policy import exit_status, reevaluate
 from .reports import UnsafeOutputError, atomic_write
 from .sbom import SBOM_FORMATS, SbomError, generate
+from .triage import validate_image_inventories
 from .server import cli as server_cli
 
 REPORT_LIMIT = 64 * 1024 * 1024
@@ -67,6 +68,8 @@ def load_report(path):
     for finding in array(report["findings"]):
         if "data_flow" in mapping(finding):
             validate_saved_flow(finding["data_flow"])
+    # Re-evaluation links findings to image inventory rows: refuse rows it could not read.
+    validate_image_inventories(report)
     return report
 
 

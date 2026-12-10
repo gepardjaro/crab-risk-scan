@@ -24,6 +24,7 @@
     "runtime_assessments": {"type": "array", "maxItems": 16, "items": {"$ref": "#/$defs/runtimeAssessment"}},
     "image_archives": {"type": "array", "maxItems": 16, "items": {"$ref": "#/$defs/imageArchive"}},
     "image_platforms": {"type": "array", "maxItems": 1280, "items": {"$ref": "#/$defs/imagePlatform"}},
+    "image_inventories": {"type": "array", "maxItems": 16, "items": {"$ref": "#/$defs/imageInventory"}},
     "container_coverage": {
       "type": "object", "additionalProperties": false,
       "required": ["dockerfile", "compose", "image-config"],
@@ -316,6 +317,61 @@
       "allOf": [{"if": {"properties": {"status": {"const": "scanned"}}},
                  "then": {"required": ["image_digest"], "not": {"required": ["reason"]}},
                  "else": {"required": ["reason"]}}]
+    },
+    "imageInventory": {
+      "type": "object", "additionalProperties": false,
+      "required": ["input", "image_digest", "config_digest", "identity", "platform", "status"],
+      "properties": {
+        "input": {"$ref": "#/$defs/position"},
+        "image_digest": {"$ref": "#/$defs/imageDigest"},
+        "config_digest": {"$ref": "#/$defs/imageDigest"},
+        "index_digest": {"$ref": "#/$defs/imageDigest"},
+        "identity": {"enum": ["manifest", "config"]},
+        "platform": {"type": "string", "maxLength": 100},
+        "status": {"enum": ["complete", "failed", "skipped"]},
+        "reason": {"$ref": "#/$defs/identifier"},
+        "tool": {
+          "type": "object", "additionalProperties": false, "required": ["name", "version"],
+          "properties": {"name": {"const": "syft"}, "version": {"$ref": "#/$defs/nullableIdentifier"}}
+        },
+        "exports": {
+          "type": "array", "minItems": 1, "maxItems": 2,
+          "items": {
+            "type": "object", "additionalProperties": false, "required": ["format", "name", "sha256"],
+            "properties": {
+              "format": {"enum": ["cyclonedx-json", "spdx-json"]},
+              "name": {"type": "string", "pattern": "^sbom-image-[0-9a-f]{64}\\.(cdx|spdx)\\.json(?!\\n)$"},
+              "sha256": {"$ref": "#/$defs/sha256"}
+            }
+          }
+        },
+        "format": {"const": "cyclonedx"},
+        "spec_version": {"type": "string", "maxLength": 32},
+        "components": {"type": "array", "items": {"$ref": "#/$defs/imageComponent"}},
+        "correlation": {
+          "type": "object", "additionalProperties": false, "required": ["matched", "ambiguous", "unmatched"],
+          "properties": {"matched": {"$ref": "#/$defs/count"}, "ambiguous": {"$ref": "#/$defs/count"},
+                         "unmatched": {"$ref": "#/$defs/count"}}
+        },
+        "ambiguous_findings": {"type": "array", "uniqueItems": true, "items": {"$ref": "#/$defs/fingerprint"}}
+      },
+      "allOf": [{"if": {"properties": {"status": {"const": "complete"}}},
+                 "then": {"required": ["tool", "exports", "format", "spec_version", "components", "correlation",
+                                       "ambiguous_findings"], "not": {"required": ["reason"]}},
+                 "else": {"required": ["reason"]}}]
+    },
+    "imageComponent": {
+      "type": "object", "additionalProperties": false,
+      "required": ["name", "version", "purl", "licenses", "direct", "observations", "ambiguous_observations"],
+      "properties": {
+        "name": {"type": "string", "maxLength": 1024},
+        "version": {"type": ["string", "null"], "maxLength": 256},
+        "purl": {"type": ["string", "null"], "maxLength": 1100},
+        "licenses": {"type": "array", "items": {"type": "string", "maxLength": 256}},
+        "direct": {"type": ["boolean", "null"]},
+        "observations": {"type": "array", "items": {"$ref": "#/$defs/fingerprint"}},
+        "ambiguous_observations": {"type": "array", "items": {"$ref": "#/$defs/fingerprint"}}
+      }
     },
     "containerScope": {
       "type": "object", "additionalProperties": false,

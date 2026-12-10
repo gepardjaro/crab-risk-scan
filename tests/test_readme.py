@@ -139,7 +139,7 @@ class ReadmeWalkthroughTests(unittest.TestCase):
         for command in ("scan", "ci"):
             run = crab(command, "--help")
             self.assertEqual(run.returncode, 0, run.stderr)
-            for flag in ("--dependency-graph", "--advisory-symbols", "--image-platform"):
+            for flag in ("--dependency-graph", "--advisory-symbols", "--image-platform", "--image-sbom-format"):
                 self.assertIn(flag, run.stdout, f"{command} {flag}")
 
 
