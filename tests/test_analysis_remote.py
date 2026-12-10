@@ -5,9 +5,11 @@ import io
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import socket
 import tempfile
+import threading
 import unittest
 from unittest import mock
 
@@ -139,6 +141,53 @@ class TransportTest(unittest.TestCase):
         self.assertEqual(len({request["body"] for request in stub.requests}), 1)
         self.assertEqual(stub.requests[0]["headers"]["authorization"], "Bearer " + KEY)
 
+    def test_failures_keep_no_server_text_and_error_statuses_survive_unreadable_bodies(self):
+        listener = socket.socket()
+        listener.bind(("127.0.0.1", 0))
+        listener.listen(1)
+        self.addCleanup(listener.close)
+
+        def malformed():
+            connection, _ = listener.accept()
+            with connection:
+                connection.settimeout(5)
+                received = b""
+                while b"\r\n\r\n" not in received:
+                    received += connection.recv(65536)
+                head, _, body = received.partition(b"\r\n\r\n")
+                length = int(re.search(rb"(?i)content-length: *([0-9]+)", head)[1])
+                while len(body) < length:  # read the whole request, so closing sends no reset
+                    body += connection.recv(65536)
+                connection.sendall(b"HTTP/1.1 ABC SYNTHETIC-CANARY-STATUS\r\n\r\n")
+                connection.shutdown(socket.SHUT_WR)
+                while connection.recv(65536):
+                    pass
+
+        thread = threading.Thread(target=malformed, daemon=True)
+        thread.start()
+        with self.assertRaises(ProviderError) as caught:
+            self.probe("http://127.0.0.1:%d" % listener.getsockname()[1]).complete(REQUEST)
+        thread.join(5)
+        self.assertEqual((caught.exception.token, caught.exception.fatal), ("invalid_response", False))
+        self.assertIsNone(caught.exception.__context__)
+        self.assertIsNone(caught.exception.__cause__)
+        with ProviderStub(Reply(401, raw=b"x" * 5000)) as stub, mock.patch.object(base, "RESPONSE_LIMIT", 1024):
+            with self.assertRaises(ProviderError) as caught:
+                self.probe(stub.url).complete(REQUEST)
+        self.assertEqual((caught.exception.token, caught.exception.fatal, len(stub.requests)),
+                         ("authentication", True, 1))
+
+    def test_keys_are_printable_ascii_and_settings_name_the_variable(self):
+        for value in ("key with space", "kéy-0123456789", "line\nbreak"):
+            with self.subTest(value=value), self.assertRaises(providers.ProviderConfigError) as caught:
+                Probe.from_config({}, model="m", policy=netpolicy.NO_POLICY, environ={"PROBE_KEY": value},
+                                  config_dir=None)
+            self.assertNotIn(value, str(caught.exception))
+        probe = Probe.from_config({"api_key_env": "TEAM_KEY", "max_output_tokens": 512}, model="m", policy=None,
+                                  environ={}, config_dir=None)
+        self.assertEqual(probe.settings(), {"api_key_env": "TEAM_KEY", "max_output_tokens": 512})
+        self.assertIsNone(probe.api_key)
+
     def test_remote_providers_load_only_by_name(self):
         self.assertEqual(set(providers.REGISTRY), {"replay"})
         self.assertIsNone(providers.provider_class("unknown"))
@@ -198,8 +247,13 @@ class EndToEnd:
     def answers(self, request):
         """A true positive for the Python finding and a false positive for the Dockerfile finding."""
         if b"Dockerfile" in request["body"]:
-            return self.reply(answer("false_positive", citations=[cite("Dockerfile", 2)]))
-        return self.reply(answer("true_positive", citations=[cite("app/net.py", 6)], assessment=ASSESSMENT))
+            return self.reply(self.shaped(answer("false_positive", citations=[cite("Dockerfile", 2)])))
+        return self.reply(self.shaped(answer("true_positive", citations=[cite("app/net.py", 6)],
+                                             assessment=ASSESSMENT)))
+
+    def shaped(self, text):
+        """The answer as the vendor's structured output produces it."""
+        return text
 
     def analyse(self, stub, *args):
         number = len(list(self.folder.glob("preview-*.json")))
@@ -247,6 +301,21 @@ class EndToEnd:
         self.assertEqual(err.count(f"provider: {self.advice}"), 1)
         self.assertNotIn(KEY, json.dumps(document) + err)
 
+    def test_consent_covers_the_key_variable_and_the_output_cap(self):
+        with ProviderStub(self.answers) as stub, mock.patch.object(self.module, "BASE_URL", stub.url):
+            status, out, err = self.main("analysis", "preview", self.report_path, "--source", self.root,
+                                         "--provider-config", self.config, "--output", self.folder / "preview.json")
+            self.assertEqual(status, 0, err)
+            summary = json.loads(out)
+            self.assertEqual(summary["provider_settings"], {"api_key_env": self.key_env,
+                                                            "max_output_tokens": base.DEFAULT_MAX_OUTPUT_TOKENS})
+            write_config(self.folder, self.name, model="synthetic-model", options={"max_output_tokens": 4096})
+            status, out, err = self.main("analysis", "run", self.report_path, "--source", self.root,
+                                         "--provider-config", self.config, "--consent", summary["payload_sha256"],
+                                         "--output", self.folder / "analysis.json")
+        self.assertEqual((status, out, stub.requests), (2, "", []))
+        self.assertIn("--consent does not match", err)
+
 
 class OpenAIEndToEndTest(EndToEnd, unittest.TestCase):
     name, module, key_env = "openai", openai, "OPENAI_API_KEY"
@@ -256,6 +325,13 @@ class OpenAIEndToEndTest(EndToEnd, unittest.TestCase):
         return {"id": "resp_1", "status": "completed", "model": "synthetic-model", "usage": {"input_tokens": 9,
                 "output_tokens": 3}, "output": [{"type": "message", "role": "assistant",
                                                  "content": [{"type": "output_text", "text": text}]}]}
+
+    def shaped(self, text):
+        """Strict mode returns every key: null where the contract makes it optional."""
+        document = json.loads(text)
+        document.setdefault("reason", None)
+        document.setdefault("assessment", None)
+        return json.dumps(document)
 
     def quota(self):
         return Reply(429, {"error": {"code": "insufficient_quota", "type": "insufficient_quota", "message": "x"}})

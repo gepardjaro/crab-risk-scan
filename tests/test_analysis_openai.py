@@ -81,12 +81,19 @@ class OpenAIProviderTest(unittest.TestCase):
             (response(refusal), "blocked", False, 1),
             (response(status="failed", error={"code": "cyber_policy", "message": CANARY}), "blocked", False, 1),
             (response(status="in_progress"), "invalid_response", False, 1),
+            (response(status="failed", error={"code": "rate_limit_exceeded", "message": CANARY}), "rate_limited",
+             True, 1),
+            (response(status="failed", error={"code": "server_error", "message": CANARY}), "server_error", False, 1),
+            (response(message(ANSWER, "commentary")), "invalid_response", False, 1),
+            (response(dict(message(ANSWER), status="in_progress")), "invalid_response", False, 1),
             (Reply(400, error_body("context_length_exceeded")), "request_too_large", False, 1),
             (Reply(400, error_body("invalid_value")), "invalid_request", False, 1),
             (Reply(404, error_body("model_not_found")), "model_not_found", True, 1),
             (Reply(raw=CANARY.encode()), "invalid_response", False, 1),
             (Reply(302, {}, {"Location": "/v1/elsewhere"}), "invalid_response", False, 1),
             (Reply(503, error_body("server_is_overloaded")), "unavailable", True, 3),
+            (Reply(500, error_body("server_error")), "server_error", False, 1),
+            (Reply(504, {}), "server_error", False, 1),
             (Reply(429, error_body("rate_limit_exceeded"), {"Retry-After": "7"}), "rate_limited", True, 3),
         ]
         for reply, token, fatal, requests in cases:
@@ -109,7 +116,7 @@ class OpenAIProviderTest(unittest.TestCase):
         self.assertEqual((len(stub.requests), sleeps), (3, [7.0, 7.0]))
         error, stub, sleeps = self.call(Reply(429, error_body("rate_limit_exceeded"), {"Retry-After": "120"}))
         self.assertEqual((error.token, error.fatal, len(stub.requests), sleeps), ("rate_limited", True, 1, []))
-        error, stub, sleeps = self.call(Reply(500, error_body("server_error")))
+        error, stub, sleeps = self.call(Reply(503, error_body("server_is_overloaded")))
         self.assertEqual((error.token, sleeps), ("unavailable", [2.0, 8.0]))
 
     def test_configuration_reads_the_key_only_for_a_run(self):
@@ -127,7 +134,7 @@ class OpenAIProviderTest(unittest.TestCase):
         self.assertEqual((other.api_key, other.max_output_tokens), (KEY, 2048))
         for options, message in (({"base_url": "https://x.example"}, "unknown openai option"),
                                  ({"api_key_env": "BAD NAME"}, "environment variable name"),
-                                 ({"max_output_tokens": 0}, "max_output_tokens"),
+                                 ({"max_output_tokens": 15}, "from 16 to"),
                                  ({"max_output_tokens": True}, "max_output_tokens")):
             with self.subTest(options=options), self.assertRaisesRegex(ProviderConfigError, message):
                 openai.OpenAIProvider.from_config(options, model="m", policy=None, environ={}, config_dir=None)

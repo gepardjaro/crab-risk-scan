@@ -11,9 +11,11 @@ from .base import RemoteProvider, Retry, answer_schema, error, retry_after, stat
 
 BASE_URL = "https://generativelanguage.googleapis.com"
 MODEL = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
-BLOCKED = frozenset({"SAFETY", "RECITATION", "LANGUAGE", "BLOCKLIST", "PROHIBITED_CONTENT", "SPII", "IMAGE_SAFETY"})
+BLOCKED = frozenset({"SAFETY", "RECITATION", "LANGUAGE", "BLOCKLIST", "PROHIBITED_CONTENT", "SPII", "IMAGE_SAFETY",
+                     "ESCALATION"})
 TRUNCATED = frozenset({"MAX_TOKENS", "CONTINUATION"})
 _DELAY = re.compile(r"([0-9]{1,6}(?:\.[0-9]{1,9})?)s")
+_SPEND = re.compile(r"spend(?:ing)?[ -](?:cap|limit)")
 
 
 class GeminiProvider(RemoteProvider):
@@ -68,6 +70,8 @@ class GeminiProvider(RemoteProvider):
         finish = candidate.get("finishReason")
         if finish in BLOCKED:
             raise error("blocked")
+        if finish == "PUP_LIMITED_DISABLED":
+            raise error("permission")  # the account is restricted under the usage policy
         if not finish or finish in TRUNCATED:
             return ProviderResult("", incomplete=True, usage=counts)
         if finish != "STOP":
@@ -100,7 +104,9 @@ def _failure(status, document, headers):
         quotas = [violation.get("quotaId") for item in _details(failure, "google.rpc.QuotaFailure")
                   for violation in (item.get("violations") if isinstance(item.get("violations"), list) else [])
                   if isinstance(violation, dict) and isinstance(violation.get("quotaId"), str)]
-        if any("perday" in quota.lower() for quota in quotas):
+        message = failure.get("message")
+        spend = isinstance(message, str) and _SPEND.search(message.lower())  # tested, never copied
+        if spend or any("perday" in quota.lower() or "permonth" in quota.lower() for quota in quotas):
             return error("quota_exhausted")
         # A per-minute limit stays temporary however often it repeats; only quota evidence ends the run.
         delays = [float(match[1]) for item in _details(failure, "google.rpc.RetryInfo")

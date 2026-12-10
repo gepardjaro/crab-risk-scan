@@ -92,8 +92,15 @@ class GeminiProviderTest(unittest.TestCase):
             (generated(candidates=[{"finishReason": "SAFETY", "safetyRatings": []}]), "blocked", False, 1),
             (generated(finish="RECITATION"), "blocked", False, 1),
             (generated(finish="PROHIBITED_CONTENT"), "blocked", False, 1),
+            (generated(finish="ESCALATION"), "blocked", False, 1),
+            (generated(finish="PUP_LIMITED_DISABLED"), "permission", True, 1),
             (generated(finish="MALFORMED_RESPONSE"), "invalid_response", False, 1),
             (failure(429, "RESOURCE_EXHAUSTED", per_day), "quota_exhausted", True, 1),
+            (failure(429, "RESOURCE_EXHAUSTED", {"@type": QUOTA_FAILURE, "violations": [
+                {"quotaId": "GenerateContentInputTokensPerMonthPerProject"}]}), "quota_exhausted", True, 1),
+            (Reply(429, {"error": {"code": 429, "status": "RESOURCE_EXHAUSTED",
+                                   "message": "Your project has exceeded its monthly spending cap."}}),
+             "quota_exhausted", True, 1),
             (failure(429, "RESOURCE_EXHAUSTED", {"@type": RETRY_INFO, "retryDelay": "30s"}, per_minute),
              "rate_limited", True, 3),
             (failure(402, "RESOURCE_EXHAUSTED"), "quota_exhausted", True, 1),
@@ -104,6 +111,8 @@ class GeminiProviderTest(unittest.TestCase):
             (failure(403, "PERMISSION_DENIED"), "permission", True, 1),
             (failure(404, "NOT_FOUND"), "model_not_found", True, 1),
             (failure(503, "UNAVAILABLE"), "unavailable", True, 3),
+            (failure(500, "INTERNAL"), "server_error", False, 1),
+            (failure(504, "DEADLINE_EXCEEDED"), "server_error", False, 1),
             (Reply(302, {}, {"Location": "/elsewhere"}), "invalid_response", False, 1),
         ]
         for reply, token, fatal, requests in cases:

@@ -1,7 +1,8 @@
 """OpenAI Responses API for Report Analysis (#61): metered OpenAI API usage with the operator's API key and model.
 
 One `POST /v1/responses` per finding with strict JSON-schema output and `store: false`. An answer is taken only
-from a `completed` response, from its final assistant message.
+from a `completed` response, from its final assistant message: a message marked as commentary, or one that is
+not completed, never becomes a verdict.
 """
 from ..providers import ProviderResult
 from .base import RemoteProvider, Retry, answer_schema, error, retry_after, status_error, usage
@@ -17,6 +18,7 @@ class OpenAIProvider(RemoteProvider):
     name = "openai"
     vendor = "OpenAI"
     api_key_env = "OPENAI_API_KEY"
+    min_output_tokens = 16  # the Responses API refuses a smaller max_output_tokens
 
     def endpoint(self):
         return f"{BASE_URL}/v1/responses"
@@ -50,20 +52,19 @@ class OpenAIProvider(RemoteProvider):
                 raise error("blocked")
             return ProviderResult("", incomplete=True, usage=counts)
         if state == "failed":
+            # The response may already have used tokens, so nothing here is retried.
             code = _code(document)
             if code in POLICY:
                 raise error("blocked")
             if code == "rate_limit_exceeded":
-                raise Retry("rate_limited")
+                raise error("rate_limited")
             if code == "server_error":
-                raise Retry("unavailable")
+                raise error("server_error")
             raise error("invalid_request" if code == "invalid_prompt" else "invalid_response")
         if state != "completed":
             raise error("invalid_response")
-        output = document.get("output")
-        messages = [item for item in output if isinstance(item, dict) and item.get("type") == "message"
-                    and item.get("role") == "assistant"] if isinstance(output, list) else []
-        content = messages[-1].get("content") if messages else None
+        message = _final_message(document.get("output"))
+        content = message.get("content") if message else None
         parts = [part for part in content if isinstance(part, dict)] if isinstance(content, list) else []
         if any(part.get("type") == "refusal" for part in parts):
             raise error("blocked")
@@ -72,6 +73,15 @@ class OpenAIProvider(RemoteProvider):
         if not text.strip():
             raise error("invalid_response")
         return ProviderResult(text, usage=counts)
+
+
+def _final_message(output):
+    """The last completed assistant message that is not commentary, preferring one marked final_answer."""
+    messages = [item for item in output if isinstance(item, dict) and item.get("type") == "message"
+                and item.get("role") == "assistant" and item.get("phase") != "commentary"
+                and item.get("status", "completed") == "completed"] if isinstance(output, list) else []
+    final = [item for item in messages if item.get("phase") == "final_answer"]
+    return (final or messages or [None])[-1]
 
 
 def _code(document):

@@ -82,6 +82,12 @@ class Provider:
         return {"name": self.name, "kind": self.kind, "origin": self.origin(), "model": self.model,
                 "billing": self.billing}
 
+    def settings(self):
+        """Request settings outside describe() that consent must cover, such as an output token cap or the
+        variable that holds the key: the preview shows them and payload_sha256 includes them. JSON values only;
+        never a secret."""
+        return {}
+
     def notes(self):
         """Fixed lines that `analysis preview` and `analysis run` print before consent and submission, such as
         billing and data use. They are not part of the payload digest; `describe()` is."""

@@ -91,7 +91,10 @@ def summary(plan, output):
                        excerpts=[_excerpt_label(excerpt) for excerpt in item["evidence"]["excerpts"]])
         findings.append(row)
     from . import prompt
-    return {"provider": plan.provider, "revision_check": plan.subject["revision_check"],
+    shown = {"provider": plan.provider}
+    if plan.settings:
+        shown["provider_settings"] = plan.settings
+    return {**shown, "revision_check": plan.subject["revision_check"],
             "unknown_revision_accepted": plan.subject["unknown_revision_accepted"], "fields": list(prompt.FIELDS),
             "rule_reference_used": sum(1 for row in findings if row["rule_reference"]),
             "selection": plan.selection, "findings": findings,

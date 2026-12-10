@@ -2,7 +2,9 @@
 
 One `POST /v1/messages` per finding with `output_config.format` JSON-schema output, which needs no beta header.
 The answer is the joined `text` content blocks of an `end_turn` message; thinking blocks are skipped. Tool use,
-truncation and refusals are failed analyses, and `x-should-retry: false` vetoes a retry.
+truncation and refusals are failed analyses. Rate limits (429) and overloads (529) are retried unless the
+server sends `x-should-retry: false`; other server errors and processing timeouts are not, because the request
+may already have been processed.
 """
 from ..providers import ProviderResult
 from .base import RemoteProvider, Retry, answer_schema, error, header, retry_after, status_error, usage
@@ -78,9 +80,10 @@ def _failure(status, document, headers):
     if status == 429:
         return error("quota_exhausted") if code in SPEND else Retry("rate_limited", after=retry_after(headers))
     if status == 400:
-        if "credit balance is too low" in text or "reached your specified api usage limits" in text:
+        # "You have reached your specified API usage limits" and "... specified workspace API usage limits".
+        if "credit balance is too low" in text or "api usage limits" in text:
             return error("quota_exhausted")
         return error("request_too_large" if "prompt is too long" in text else "invalid_request")
-    if status == 529 or kind in ("overloaded_error", "timeout_error", "api_error"):
+    if status == 529 or kind == "overloaded_error":
         return Retry("unavailable", after=retry_after(headers))
     return status_error(status, headers)

@@ -2,7 +2,7 @@
 
 **The open-source security scanner with claws.**
 
-CRAB checks a copy of a software repository for security risks: weaknesses in source code, credentials left in files, risky infrastructure and container settings, and dependencies with published vulnerabilities. It records the evidence for every finding, applies your policy, writes reports and exits with a status that a script or pipeline can act on. CRAB runs on your computer, in a continuous integration (CI) job or on a server you operate. Scanning involves no hosted service. Once its tools and data are prepared, a scan needs no network access; uploads, online engine modes and a model review of saved findings ([Report Analysis](docs/analysis.md)) are optional. Use network isolation when you scan code you do not trust.
+CRAB checks a copy of a software repository for security risks: weaknesses in source code, credentials left in files, risky infrastructure and container settings, and dependencies with published vulnerabilities. It records the evidence for every finding, applies your policy, writes reports and exits with a status that a script or pipeline can act on. CRAB runs on your computer, in a continuous integration (CI) job or on a server you operate. A default scan involves no hosted service. Once its tools and data are prepared, a scan needs no network access; uploads, online engine modes and a model review of saved findings ([Report Analysis](docs/analysis.md)) are optional. Use network isolation when you scan code you do not trust.
 
 ## Start here
 

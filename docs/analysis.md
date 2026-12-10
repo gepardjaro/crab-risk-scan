@@ -47,9 +47,9 @@ crab-risk-scan analysis preview report.json --source ./checkout --provider-confi
 
 The command validates the report against the bundled schema 3, checks the revision and every selected finding, and writes the full payload to `--output`. The output must be a **new** file in an existing directory outside `--source`. It is created with mode 0600 on POSIX; on Windows it inherits the directory's ACL. Choose a new path for each preview.
 
-stdout carries a JSON summary: the provider (`name`, `kind`, `origin`, `model`, `billing`), the revision check, whether an unknown revision was accepted (`unknown_revision_accepted`), the report fields sent, how many requests use a rule reference (`rule_reference_used`), the selection, per finding its fingerprint, rule, status, reason, source check and excerpt locations (`path:start-end role integrity redactions=N`), and the fingerprints left out by `--max-findings` (`over_limit`). It ends with `payload_sha256` and the `output` path. The summary never contains source or report text. stderr carries only fixed messages and counts. Exit `0` means the preview was written, **not** that any finding is a true or false positive. Exit `2` means an input, the configuration or the output was refused.
+stdout carries a JSON summary: the provider (`name`, `kind`, `origin`, `model`, `billing`), for a remote provider its request settings (`provider_settings`: the key variable `api_key_env` and `max_output_tokens`, never the key), the revision check, whether an unknown revision was accepted (`unknown_revision_accepted`), the report fields sent, how many requests use a rule reference (`rule_reference_used`), the selection, per finding its fingerprint, rule, status, reason, source check and excerpt locations (`path:start-end role integrity redactions=N`), and the fingerprints left out by `--max-findings` (`over_limit`). It ends with `payload_sha256` and the `output` path. The summary never contains source or report text. stderr carries only fixed messages and counts. Exit `0` means the preview was written, **not** that any finding is a true or false positive. Exit `2` means an input, the configuration or the output was refused.
 
-`payload_sha256` covers the provider description, the prompt version, the instructions, the list of fields sent and every request in order. A change to any of them gives a new digest. `analysis run` requires this digest as consent before sending anything (see [Run with consent](#run-with-consent)).
+`payload_sha256` covers the provider description, the provider's request settings when it has any, the prompt version, the instructions, the list of fields sent and every request in order. A change to any of them gives a new digest. `analysis run` requires this digest as consent before sending anything (see [Run with consent](#run-with-consent)).
 
 **The preview file contains redacted source excerpts.** Treat it like `--keep-raw` output: keep it private and do not publish it as a CI artifact.
 
@@ -70,11 +70,11 @@ crab-risk-scan analysis run report.json --source ./checkout --provider-config ..
 
 The command repeats every check of the preview and recomputes the payload. It refuses with exit `2`, before any provider call and without writing a file, when:
 
-- `--consent` is not the recomputed `payload_sha256`: `--consent does not match the payload digest; run analysis preview again and review it`. The digest covers exactly what is sent (see above). A change that alters a request or the provider description, such as other excerpts, a changed finding field that is sent, or selection options that pick other findings, gives a new digest, so preview again and review the new payload. A change that leaves every request the same keeps the digest: report fields that are not sent (such as `target`), `checkout_match` versus `asserted_match`, selection options that pick the same findings, and a different replay responses file. Consent is required even when no finding would be sent.
+- `--consent` is not the recomputed `payload_sha256`: `--consent does not match the payload digest; run analysis preview again and review it`. The digest covers exactly what is sent (see above). A change that alters a request, the provider description or the provider's request settings, such as other excerpts, a changed finding field that is sent, selection options that pick other findings, or another `max_output_tokens` or `api_key_env`, gives a new digest, so preview again and review the new payload. A change that leaves every request the same keeps the digest: report fields that are not sent (such as `target`), `checkout_match` versus `asserted_match`, selection options that pick the same findings, and a different replay responses file. Consent is required even when no finding would be sent.
 - the provider is of kind `remote` and the network policy is `offline`, or does not allow the provider's origin for the `analysis` purpose.
 - `--output` is not a new file in an existing directory outside `--source`. It is checked before anything is sent, so a provider is never asked for answers that cannot be written.
 
-Findings are then sent one per request, in report order, without follow-up requests. A remote provider retries a request that the server refuses as temporary (a rate limit or an overload) at most twice, with the same bytes, after the server's `Retry-After` or 2 and 8 seconds; a timeout or a dropped connection is never retried, because the metered request may already have run. A provider error that the provider marks as fatal, such as an exhausted quota, stops the run: every finding not yet sent is recorded as `failed` with the same reason. The document is validated against analysis v1 and written to `--output` as a new file with mode 0600 on POSIX; on Windows it inherits the directory's ACL.
+Findings are then sent one per request, in report order, without follow-up requests. A remote provider retries only a refusal that the server sends before generating anything (HTTP 429 for a rate limit, 503 or 529 for an overload, 408 for a request timeout), at most twice, with the same bytes, after the server's `Retry-After` or 2 and 8 seconds. Other server errors, a timeout or a dropped connection are never retried, because the metered request may already have run. A provider error that the provider marks as fatal, such as an exhausted quota, stops the run: every finding not yet sent is recorded as `failed` with the same reason. The document is validated against analysis v1 and written to `--output` as a new file with mode 0600 on POSIX; on Windows it inherits the directory's ACL.
 
 stdout carries a JSON summary: `provider`, `payload_sha256`, `counts` (`true_positive`, `false_positive`, `inconclusive`, `failed` and `not_submitted`), per result the `fingerprint`, `rule`, `status`, `verdict` and `reason`, and the `output` path. Before the first request, stderr repeats the provider's notes on billing and data use (`provider: ...`, also printed by the preview); after the run it adds one line of fixed guidance per failure reason the provider knows, such as where to check a quota. stderr ends with `N findings sent, F failed, K not submitted; model-assessed verdicts are advisory`, where `N` counts the findings actually passed to the provider; after a fatal error it is lower than the number planned. Neither stream carries model text, source or report text. Exit `0` means no result failed. Exit `2` means an input was refused or at least one result failed; the document is still written when results failed. `analysis run` never exits `1`, because it does not evaluate the policy.
 
@@ -251,14 +251,14 @@ All three remote providers report `billing: metered`, and the preview and the ru
 To set one up:
 
 1. Create an API key in the provider's console (the OpenAI platform, the Claude Console or Google AI Studio) and set any spend limit you need there.
-2. Put the key in the environment of the `analysis run` process, in the variable above or in the variable that `api_key_env` names. The key never appears in the configuration, the preview, the analysis document or diagnostics.
+2. Put the key in the environment of the `analysis run` process, in the variable above or in the variable that `api_key_env` names. CRAB accepts a key of printable ASCII characters without spaces. The key never appears in the configuration, the preview, the analysis document or diagnostics; the preview shows only the variable's name.
 3. Write the configuration outside the checkout with the provider name and a model your key may use, for example `{"version": 1, "provider": "anthropic", "model": "MODEL", "options": {}}`.
 4. Under a restricted [network policy](network.md), allow the provider origin for the `analysis` purpose, for example `{"origin": "https://api.anthropic.com", "purposes": ["analysis"]}`.
 
 | Remote option | Effect |
 |---|---|
 | `api_key_env` | The environment variable that holds the API key, instead of the provider's default |
-| `max_output_tokens` | The output token cap per finding, 1 to 1,000,000 (default 16384). Reasoning and thinking tokens count against it, so a low cap leads to `provider_incomplete`. |
+| `max_output_tokens` | The output token cap per finding, 1 to 1,000,000, and at least 16 for `openai` (default 16384). Reasoning and thinking tokens count against it, so a low cap leads to `provider_incomplete`. |
 
 Each request asks for structured JSON output in the response contract of the instructions: strict JSON-schema output on OpenAI (optional fields may be null), `output_config.format` on Anthropic and a response schema on Gemini. The answer is still checked as described in [How answers are checked](#how-answers-are-checked). No sampling parameters are sent. Requests use only the standard library: no vendor SDK is installed.
 
@@ -267,14 +267,15 @@ Each request asks for structured JSON output in the response contract of the ins
 | Reason | Cause | Effect |
 |---|---|---|
 | `provider_authentication` | The key is missing at the provider, invalid or revoked | Fatal: the run stops |
-| `provider_permission` | The key, project or region may not use the model | Fatal |
-| `provider_quota_exhausted` | Billing problem, credits used up, a spend limit, insufficient quota, or a Gemini daily quota | Fatal |
+| `provider_permission` | The key, project, account or region may not use the model, or Gemini restricted the account under its usage policy | Fatal |
+| `provider_quota_exhausted` | Billing problem, credits used up, a spend limit or cap, insufficient quota, an Anthropic API usage limit, or a Gemini daily or monthly quota | Fatal |
 | `provider_model_not_found` | The model does not exist for this key | Fatal |
-| `provider_rate_limited`, `provider_unavailable` | A rate limit or an overload that persisted through two retries, or a server that asked to wait longer than 60 seconds or not to retry | Fatal |
+| `provider_rate_limited`, `provider_unavailable` | A rate limit or an overload that persisted through two retries, a server that asked to wait longer than 60 seconds or not to retry, or an OpenAI response that failed on a rate limit after it started | Fatal |
 | `provider_network_policy` | The network policy refused the connection | Fatal |
 | `provider_blocked` | A refusal, safety block or content filter of the provider, such as an Anthropic refusal of category `cyber` or a Gemini `SAFETY` block | Only this finding fails |
 | `provider_incomplete` | The answer was cut off, for example at `max_output_tokens`, or Gemini returned no candidate | Only this finding fails |
 | `provider_timeout`, `provider_connection` | No answer within `--timeout`, or the connection failed; never retried | Only this finding fails |
+| `provider_server_error` | The provider reported a server error: HTTP 500, 502 or 504 (such as an Anthropic `api_error` or `timeout_error`), or an OpenAI response that failed with `server_error`. Never retried, because the request may already have been processed. | Only this finding fails |
 | `provider_request_too_large`, `provider_invalid_request` | The provider rejected the request, for example for its context window | Only this finding fails |
 | `provider_invalid_response` | The provider's reply was not the expected format, for example a redirect, which is never followed | Only this finding fails |
 
@@ -288,6 +289,7 @@ A provider subclasses `crab_risk_scan.analysis.providers.Provider`. In-process p
 |---|---|
 | `from_config(options, *, model, policy, environ, config_dir, untrusted)` | Validate the `options` of the configuration, resolve credentials from `environ` and refuse files inside `untrusted` (the checkout). `policy` is the loaded network policy, or None for `preview`. |
 | `describe()` | `name`, `kind` (`remote`, `local` or `replay`), `origin`, `model` and `billing` (`none`, `metered`, `subscription` or `unknown`). It is shown by the preview and bound into the payload digest. |
+| `settings()` | Request settings outside `describe()` that consent must cover, such as the key variable and the output token cap: JSON values, never a secret. The preview shows them as `provider_settings` and the digest includes them when present. Default: none. |
 | `notes()` | Fixed lines on billing and data use that the preview and the run print. They are not part of the digest. |
 | `advice(token)` | One fixed line of guidance for a `provider_<token>` failure, or None |
 | `complete(request)` | Receive one `ProviderRequest` (system text, enveloped evidence, timeout, maximum answer size, and the finding's fingerprint as a local key that must not be sent) and return a `ProviderResult` (text, `incomplete`, optional `usage`), or raise `ProviderError(token, fatal)` |
