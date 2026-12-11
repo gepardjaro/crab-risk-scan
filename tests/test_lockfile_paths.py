@@ -183,18 +183,28 @@ class NpmShapeTests(unittest.TestCase):
         self.assertEqual(graph.paths(pkg("out"))["status"], "no_path")
 
     def test_workspaces_are_the_links_that_no_file_dependency_explains(self):
-        # npm also links a workspace's `file:` dependency from the root's node_modules. CRAB does not match the
-        # `workspaces` patterns: every link there is a workspace unless another package's `file:` or `link:`
-        # dependency under that name leads to its folder.
+        # npm also links a workspace's local folder dependency from the root's node_modules. Where CRAB cannot
+        # evaluate the `workspaces` patterns, every link there is a workspace unless another package's local
+        # folder dependency under that name (`file:`, `link:`, or a relative or absolute path) leads to its folder.
         packages = {
             "node_modules/a": {"resolved": "packages/a", "link": True},
             "packages/a": {"name": "a", "version": "1.0.0",
-                           "dependencies": {"x": "file:../../libs/x", "b": "^1", "c": "file:../c-old"},
+                           "dependencies": {"x": "file:../../libs/x", "b": "^1", "c": "file:../c-old",
+                                            "y": "../../libs/y", "abs": "/src/app/libs/abs",
+                                            "absfile": "file:C:\\src\\app\\libs\\absfile"},
                            "devDependencies": {"devx": "link:..\\..\\libs\\devx"}},
             "node_modules/x": {"resolved": "libs/x", "link": True},
             "libs/x": {"name": "x", "version": "1.0.0", "dependencies": {"q": "^1"}},
             "node_modules/devx": {"resolved": "libs/devx", "link": True},
             "libs/devx": {"name": "devx", "version": "1.0.0"},
+            "node_modules/y": {"resolved": "libs/y", "link": True},
+            "libs/y": {"name": "y", "version": "1.0.0", "dependencies": {"z": "./../z"}},
+            "node_modules/z": {"resolved": "libs/z", "link": True},
+            "libs/z": {"name": "z", "version": "1.0.0"},
+            "node_modules/abs": {"resolved": "libs/abs", "link": True},
+            "libs/abs": {"name": "abs", "version": "1.0.0"},
+            "node_modules/absfile": {"resolved": "libs/absfile", "link": True},
+            "libs/absfile": {"name": "absfile", "version": "1.0.0"},
             "node_modules/q": {"version": "1.0.0"},
             # A `file:` dependency named like a workspace but leading elsewhere.
             "packages/a/node_modules/c": {"resolved": "packages/c-old", "link": True},
@@ -206,12 +216,15 @@ class NpmShapeTests(unittest.TestCase):
             "node_modules/c": {"resolved": "../shared/c", "link": True},
             "../shared/c": {"name": "c", "version": "1.0.0", "dependencies": {"q": "^2"}},
             "../shared/node_modules/q": {"version": "2.0.0"}}
-        for workspaces in (["{packages,libs}/*", "!packages/b"], {"packages": ["packages\\*", "../shared/*"]}, []):
+        for workspaces in (["packages/*", "../shared/*"], {"packages": ["{packages,../shared}/*"]},
+                           ["packages\\*", "[.]./shared/*"], []):
             with self.subTest(workspaces=workspaces):
                 graph = npm_graph(packages, root={"name": "app", "workspaces": workspaces})
                 self.assertEqual(refs(graph.paths(pkg("x"))), [[".", "packages/a", "libs/x"]])
                 self.assertEqual(refs(graph.paths(pkg("q"))), [[".", "packages/a", "libs/x", "node_modules/q"]])
-                self.assertEqual(refs(graph.paths(pkg("devx"))), [[".", "packages/a", "libs/devx"]])
+                for name in ("devx", "y", "abs", "absfile"):
+                    self.assertEqual(refs(graph.paths(pkg(name))), [[".", "packages/a", f"libs/{name}"]])
+                self.assertEqual(refs(graph.paths(pkg("z"))), [[".", "packages/a", "libs/y", "libs/z"]])
                 self.assertEqual(refs(graph.paths(pkg("a"))), [[".", "packages/a"]])
                 self.assertEqual(refs(graph.paths(pkg("b"))), [[".", "packages/b"], [".", "packages/a", "packages/b"]])
                 self.assertEqual(refs(graph.paths(pkg("q", "2.0.0"))), [[".", "../shared/c",
@@ -220,6 +233,64 @@ class NpmShapeTests(unittest.TestCase):
         # Without `workspaces`, links are reached only through dependencies.
         graph = npm_graph(packages, root={"name": "app"})
         self.assertEqual(graph.paths(pkg("a"))["status"], "no_path")
+
+    def test_workspaces_that_depend_on_each_other_through_file_specs(self):
+        # A common test-helper shape: core dev-depends on testing, which depends on core, both through `file:`.
+        packages = {
+            "node_modules/@org/core": {"resolved": "packages/core", "link": True},
+            "packages/core": {"name": "@org/core", "version": "1.0.0",
+                              "dependencies": {"util": "file:../../vendor/util"},
+                              "devDependencies": {"@org/testing": "file:../testing"}},
+            "node_modules/@org/testing": {"resolved": "packages/testing", "link": True},
+            "packages/testing": {"name": "@org/testing", "version": "1.0.0",
+                                 "dependencies": {"@org/core": "file:../core"}},
+            "node_modules/util": {"resolved": "vendor/util", "link": True},
+            "vendor/util": {"name": "util", "version": "1.0.0"}}
+        # The patterns include both workspaces, so the root depends on each.
+        for workspaces in (["packages/*"], ["./packages/{core,testing,docs}"], ["/packages/**", "!**/.cache"]):
+            with self.subTest(workspaces=workspaces):
+                graph = npm_graph(packages, root={"name": "app", "workspaces": workspaces})
+                self.assertEqual(refs(graph.paths(pkg("@org/core"))), [[".", "packages/core"],
+                                                                       [".", "packages/testing", "packages/core"]])
+                self.assertEqual(refs(graph.paths(pkg("@org/testing")))[0], [".", "packages/testing"])
+                self.assertEqual(refs(graph.paths(pkg("util")))[0], [".", "packages/core", "vendor/util"])
+        # An excluded folder is reached only through its dependents. Where CRAB cannot evaluate the patterns, the
+        # first link target, in path order, that the root cannot reach becomes a root in turn.
+        for workspaces in (["packages/*", "!packages/testing"], ["packages/[a-z]*"]):
+            with self.subTest(workspaces=workspaces):
+                graph = npm_graph(packages, root={"name": "app", "workspaces": workspaces})
+                self.assertEqual(refs(graph.paths(pkg("@org/core"))), [[".", "packages/core"]])
+                self.assertEqual(refs(graph.paths(pkg("@org/testing"))), [[".", "packages/core", "packages/testing"]])
+                self.assertEqual(refs(graph.paths(pkg("util"))), [[".", "packages/core", "vendor/util"]])
+
+    def test_workspace_patterns_like_map_workspaces(self):
+        folders = ["packages/a", "packages/b", "packages/.hidden", "packages/group/c", "apps/web/ui", "tools/t1",
+                   "tools/t22", "libs/core/x", "../shared/s", "node_modules/n", "packages/a/node_modules/n"]
+
+        def included(*patterns):
+            return sorted(lockfile_graph._pattern_workspaces(list(patterns), folders))
+
+        self.assertEqual(included("packages/*"), ["packages/a", "packages/b"])
+        self.assertEqual(included("./packages/*/", "/apps/*/*"), ["apps/web/ui", "packages/a", "packages/b"])
+        self.assertEqual(included("packages/**"), ["packages/a", "packages/b", "packages/group/c"])
+        self.assertEqual(included("packages/.*", "tools/t?", "**/x"), ["libs/core/x", "packages/.hidden", "tools/t1"])
+        self.assertEqual(included("{tools,lib{s,x}/core}/*", "../*/s"), ["../shared/s", "libs/core/x", "tools/t1",
+                                                                          "tools/t22"])
+        # `!!` includes, and nothing matches a folder inside node_modules or `..`, except a literal `..`.
+        self.assertEqual(included("**", "!!packages/a"), ["apps/web/ui", "libs/core/x", "packages/a", "packages/b",
+                                                          "packages/group/c", "tools/t1", "tools/t22"])
+        # An exclusion applies wherever it appears, and removes an inclusion whose text it matches.
+        self.assertEqual(included("!packages/a", "packages/*", "!!packages/b"), ["packages/b"])
+        self.assertEqual(included("packages/**", "!packages/*"), [])
+        # Syntax that CRAB does not evaluate includes nothing; in an exclusion, it disables the patterns.
+        self.assertEqual(included("packages/[ab]", "tools/t{1..2}", "+(tools)/*", "packages\\*", "packages/a"),
+                         ["packages/a"])
+        self.assertEqual(included("packages/*", "!packages/[a]"), [])
+        # Beyond the limits, the patterns include nothing.
+        for patterns in (["packages/*"] * 1025, ["packages/" + "*" * 248], [1], "packages/*"):
+            with self.subTest(patterns=str(patterns)[:40]):
+                self.assertEqual(lockfile_graph._pattern_workspaces(patterns, folders), set())
+        self.assertEqual(lockfile_graph._pattern_workspaces({"packages": ["packages/a"]}, folders), {"packages/a"})
 
     def test_many_workspaces_convert_quickly(self):
         # Like a lockfile of 1,000 explicitly listed workspaces, each depending on the previous one by version.
@@ -247,6 +318,24 @@ class NpmShapeTests(unittest.TestCase):
         doc = npm_document(raw, LOCK)
         self.assertLess(time.monotonic() - started, 2)
         self.assertEqual(len(doc["dependencies"][0]["dependsOn"]), 4000)
+
+    def test_hostile_workspace_patterns_fall_back_to_links_quickly(self):
+        # Many wildcard patterns against long link targets: matching has its own budget, and beyond it the links
+        # alone decide.
+        packages = {}
+        for i in range(1500):
+            target = "a" * 3990 + f"{i:08d}"
+            packages[f"node_modules/n{i}"] = {"resolved": target, "link": True}
+            packages[target] = {"name": f"n{i}", "version": "1.0.0"}
+        for workspaces in (["*a" * 122 + f"b{j}" for j in range(1024)], ["{a,b}" * 51] * 1024,
+                           [f"x{j}/**/*" for j in range(512)] + [f"!**/*/x{j}" for j in range(512)]):
+            with self.subTest(workspaces=workspaces[0]):
+                raw = npm_bytes(packages, root={"name": "app", "workspaces": workspaces})
+                self.assertLess(len(raw), 16 << 20)
+                started = time.monotonic()
+                doc = npm_document(raw, LOCK)
+                self.assertLess(time.monotonic() - started, 5)
+                self.assertEqual(len(doc["dependencies"][0]["dependsOn"]), 1500)
 
     def test_root_without_a_name_and_long_locations(self):
         deep = "/".join(["node_modules/p"] * 30) + "/node_modules/w"
@@ -325,12 +414,10 @@ class CargoShapeTests(unittest.TestCase):
                          [[".", "app@0.1.0", f"dep@1.0.0 ({one}#{'a' * 40})", "w@1.0.0"]])
 
     def test_git_sources_match_like_cargo_source_ids(self):
-        # Shapes written by cargo: version 1 and 2 lockfiles write `branch=master` in the package's source but not
-        # in dependency strings; versions 1 to 3 leave a `#` in a branch name unencoded, before the #commit.
+        # Shapes written by cargo: versions 1 to 3 leave a `#` in a branch name unencoded, before the #commit.
         sha = "#" + "d" * 40
         url = "git+https://git.example.test/"
-        cases = [(f"{url}m?branch=master{sha}", f"{url}m"),
-                 (f"{url}s?branch=feat/x#y{sha}", f"{url}s?branch=feat/x#y"),
+        cases = [(f"{url}s?branch=feat/x#y{sha}", f"{url}s?branch=feat/x#y"),
                  (f"{url}s?branch=feat%2Fx%23y{sha}", f"{url}s?branch=feat%2Fx%23y"),
                  (f"{url}t?tag=v1{sha}", f"{url}t?tag=v1"),
                  (f"{url}r?rev={'d' * 40}{sha}", f"{url}r?rev={'d' * 40}"),
@@ -352,6 +439,34 @@ class CargoShapeTests(unittest.TestCase):
             with self.subTest(source=source, written=written):
                 graph = cargo_graph(("app", "0.1.0", None, [f"g 0.1.0 ({written})"]), ("g", "0.1.0", source, ["w"]),
                                     ("w", "1.0.0", CRATES, []))
+                self.assertEqual(graph.paths(pkg("w", ecosystem="crates.io"))["status"], "no_path")
+
+    def test_the_default_branch_is_master_only_before_version_3(self):
+        sha = "#" + "d" * 40
+        url = "git+https://git.example.test/m"
+        # Version 1 and 2 lockfiles write `branch=master` in the package's source but not in dependency strings.
+        raw = cargo_lock(("app", "0.1.0", None, [f"m 0.1.0 ({url})", f"m 0.1.0 ({url}2)"]),
+                         ("m", "0.1.0", f"{url}?branch=master{sha}", ["w"]), ("m", "0.1.0", f"{url}2{sha}", []),
+                         ("w", "1.0.0", CRATES, [])).replace(b"version = 4\n", b"")
+        graph = DependencyGraph(cargo_document(raw, "Cargo.lock"))
+        self.assertEqual(refs(graph.paths(pkg("w", ecosystem="crates.io"))),
+                         [[".", "app@0.1.0", f"m@0.1.0 ({url}?branch=master{sha})", "w@1.0.0"]])
+        # From version 3, Cargo keeps the default branch and `branch=master` of one repository apart.
+        for version in (3, 4):
+            with self.subTest(version=version):
+                raw = cargo_lock(("app", "0.1.0", None, [f"m 0.1.0 ({url})", f"m 0.1.0 ({url}?branch=master)"]),
+                                 ("m", "0.1.0", url + sha, ["hub"]), ("m", "0.1.0", f"{url}?branch=master{sha}", ["w"]),
+                                 ("hub", "1.0.0", CRATES, []), ("w", "1.0.0", CRATES, []))
+                graph = DependencyGraph(cargo_document(raw.replace(b"version = 4", f"version = {version}".encode()),
+                                                       "Cargo.lock"))
+                self.assertEqual(refs(graph.paths(pkg("hub", ecosystem="crates.io"))),
+                                 [[".", "app@0.1.0", f"m@0.1.0 ({url}{sha})", "hub@1.0.0"]])
+                self.assertEqual(refs(graph.paths(pkg("w", ecosystem="crates.io"))),
+                                 [[".", "app@0.1.0", f"m@0.1.0 ({url}?branch=master{sha})", "w@1.0.0"]])
+                raw = cargo_lock(("app", "0.1.0", None, [f"m 0.1.0 ({url})"]),
+                                 ("m", "0.1.0", f"{url}?branch=master{sha}", ["w"]), ("w", "1.0.0", CRATES, []))
+                graph = DependencyGraph(cargo_document(raw.replace(b"version = 4", f"version = {version}".encode()),
+                                                       "Cargo.lock"))
                 self.assertEqual(graph.paths(pkg("w", ecosystem="crates.io"))["status"], "no_path")
 
     def test_members_in_a_cycle_are_still_roots(self):
