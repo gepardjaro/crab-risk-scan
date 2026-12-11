@@ -25,7 +25,7 @@ from .jinja import inspect_jinja
 from .pinch import html, mojo, postgres
 from .policy import exit_status
 from .reporting import collect
-from .reports.remediation_graph import load_graph
+from .reports.remediation_graph import MAX_GRAPHS, load_graph
 from .rules import inspect_dockerfile, is_dockerfile, python_tls
 from .sbom import SBOM_FORMATS, SbomError, generate
 
@@ -48,7 +48,7 @@ PARSER_ERRORS = {(ImportError, "Mojo grammar required"): "mojo_grammar_required"
 OPTIONAL_MODULES = frozenset(m for modules, _ in PARSERS.values() for m in modules)
 # The `compose` extra; without it Compose files are skipped like a missing parser family.
 COMPOSE_PARSER = ("yaml",)
-MAX_DEPENDENCY_GRAPHS = 32
+MAX_DEPENDENCY_GRAPHS = MAX_GRAPHS
 # Serialized per-image SBOM documents kept in memory for one scan, across all images and formats.
 IMAGE_SBOM_BYTES = 256 * 1024 * 1024
 
@@ -100,6 +100,8 @@ class ScanOptions:
     dockerfile_build: bool = False
     # Manifest -> (DependencyGraph, sha256 of the BOM bytes), loaded and validated before the scan.
     dependency_graphs: dict[str, tuple] = field(default_factory=dict)
+    # Derive graphs from supported lockfiles in the checkout for the other manifests (--derive-dependency-paths).
+    derive_dependency_paths: bool = False
     # Advisory-to-symbol metadata for Python reachability evidence, loaded and validated before the scan.
     advisory_symbols: "reachability.Metadata | None" = None
 
@@ -491,6 +493,9 @@ def add_scan_arguments(parser):
     parser.add_argument("--dependency-graph", nargs=2, action="append", default=[], metavar=("MANIFEST", "BOM.json"),
                         help="link a local CycloneDX dependency graph for one manifest recorded by dependency "
                              "findings (repeatable); paths describe installed components only")
+    parser.add_argument("--derive-dependency-paths", action="store_true",
+                        help="derive dependency paths from supported lockfiles in the checkout (npm "
+                             "package-lock.json v2/v3, Cargo.lock) for manifests without --dependency-graph")
     parser.add_argument("--advisory-symbols", type=Path, metavar="FILE",
                         help="offline advisory-to-symbol metadata for Python reachability evidence (trusted file "
                              "outside the checkout)")
@@ -682,7 +687,8 @@ def options_from_args(args):
             getattr(args, "docker_bench_target", None), getattr(args, "docker_bench_expect", None),
             getattr(args, "docker_bench_max_age", 30), directory),
         engine_manifest=load_engine_manifest(args.engine_manifest, directory, conflicts=bool(paths)),
-        dependency_graphs=graphs, advisory_symbols=symbols)
+        dependency_graphs=graphs, derive_dependency_paths=bool(getattr(args, "derive_dependency_paths", False)),
+        advisory_symbols=symbols)
 
 
 def load_engine_manifest(path, directory=None, *, conflicts=False):
@@ -1041,6 +1047,7 @@ def _run(options, root, work, local, images, inputs, inventory, sboms, image_sta
                    inventory=inventory, policy=options.policy, exceptions=options.exceptions,
                    fail_on=options.fail_on, new_since=options.new_since, epss=options.epss,
                    kev=options.kev, ownership=options.ownership, dependency_graphs=options.dependency_graphs,
+                   derive_dependency_paths=options.derive_dependency_paths,
                    advisory_symbols=options.advisory_symbols)
 
 

@@ -51,7 +51,7 @@ Built-in checks read regular UTF-8 files of up to 1 MiB and skip symlinks and co
 | Entity | Identity and purpose |
 |---|---|
 | Import | Ordinal, producer, origin (engine, report or manifest), version, rule pack and status. Skipped and failed entries carry a reason. |
-| Observation | Producer, rule or advisory, category, kind, normalized and original severity, location and a line-independent fingerprint. Optional evidence includes CWE, CVSS, fixed version, risk type, EPSS, KEV, package, image digest, help URI, manifest-scoped dependency paths from a supplied CycloneDX graph and Python reachability evidence (static first-party calls to symbols from a supplied metadata file). |
+| Observation | Producer, rule or advisory, category, kind, normalized and original severity, location and a line-independent fingerprint. Optional evidence includes CWE, CVSS, fixed version, risk type, EPSS, KEV, package, image digest, help URI, manifest-scoped dependency paths from a supplied CycloneDX graph or, on request, from the manifest's npm or Cargo lockfile in the checkout, and Python reachability evidence (static first-party calls to symbols from a supplied metadata file). |
 | Group | Observation fingerprints, revision, mapping version and highest severity |
 | Component | A CycloneDX component with licenses, direct-dependency status and linked observations. Components of a per-image inventory (`image_inventories`) link only observations of the same image digest; a join that the `arch`, `type` and `classifier` qualifiers cannot settle is recorded as ambiguous, not linked |
 

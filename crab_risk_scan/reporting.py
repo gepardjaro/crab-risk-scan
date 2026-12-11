@@ -152,11 +152,13 @@ def _checkov_coverage(entry, meta, batch=None, reason=None):
 
 def collect(local, *, root, inputs=(), run_manifest=None, revision=None, branch=None, repository=None,
             inventory=None, policy=None, exceptions=None, fail_on=None, new_since=None,
-            epss=None, kev=None, today=None, ownership=None, dependency_graphs=None, advisory_symbols=None):
+            epss=None, kev=None, today=None, ownership=None, dependency_graphs=None, advisory_symbols=None,
+            derive_dependency_paths=False):
     """Build a complete schema-3 report from built-in hits, producer reports and policy inputs.
 
     `dependency_graphs` maps a manifest to a loaded (DependencyGraph, sha256) pair, and `advisory_symbols` is
-    loaded reachability.Metadata. Paths and reachability evidence are attached after policy evaluation, so they
+    loaded reachability.Metadata. `derive_dependency_paths` derives graphs from supported lockfiles under `root`
+    for the other manifests that dependency advisories record. Paths and reachability evidence are attached after policy evaluation, so they
     never influence identity, groups, suppression or gates."""
     root = Path(root)
     errors = [dict(e) for e in local["errors"]]
@@ -294,9 +296,15 @@ def collect(local, *, root, inputs=(), run_manifest=None, revision=None, branch=
             errors.append({"reason": "invalid_inventory"})
     report = evaluate(report, policy=policy, exceptions=exceptions, fail_on=fail_on, new_since=new_since,
                       epss=epss, kev=kev, today=today, ownership=ownership)
-    if dependency_graphs:
-        from .reports.remediation_graph import attach_paths
-        report["dependency_graphs"] = attach_paths(report["findings"], dependency_graphs)
+    if dependency_graphs or derive_dependency_paths:
+        from .reports.remediation_graph import MAX_GRAPHS, attach_paths, eligible
+        graphs, statuses = dict(dependency_graphs or {}), {}
+        if derive_dependency_paths:
+            from .reports.lockfile_graph import derive
+            manifests = {hit["manifest"] for hit in report["findings"] if eligible(hit)} - graphs.keys()
+            derived, statuses = derive(root, manifests, MAX_GRAPHS - len(graphs))
+            graphs.update(derived)
+        report["dependency_graphs"] = attach_paths(report["findings"], graphs, statuses)
     if advisory_symbols is not None:
         from .reachability import assess
         report["reachability"] = assess(report["findings"], root, advisory_symbols)

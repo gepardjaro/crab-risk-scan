@@ -716,6 +716,19 @@ class FindingTests(ServerCase):
         report["findings"][0]["dependency_paths"] = {"status": "available", "paths": []}
         self.upload(report=report, status=422)
 
+    def test_lockfile_derived_paths_pass_through_unchanged(self):
+        report = fixture()
+        widget = next(f for f in report["findings"] if f["rule"] == "CVE-2099-0001")
+        widget["dependency_paths"] = {"status": "unreadable_manifest", "paths": []}
+        report["dependency_graphs"] = [{"manifest": "other/package-lock.json", "sha256": "b" * 64, "findings": 0,
+                                        "source": "lockfile"}]
+        scan = self.upload(report=report)["id"]
+        item, = self.ok("GET", f"/scans/{scan}/findings?q=WIDGET")["items"]
+        self.assertEqual(item["dependency_paths"], {"status": "unreadable_manifest", "paths": []})
+        self.assertEqual(item["fingerprint"], widget["fingerprint"])
+        report["dependency_graphs"][0]["source"] = "syft"
+        self.upload(report=report, status=422)
+
     def test_exceptions_round_trip_and_export(self):
         secret = fingerprint("aws-access-token")
         body = {"status": "accepted", "reason": "Rotated", "expires": "2999-01-01", "ticket": "SEC-1"}

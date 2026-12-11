@@ -216,9 +216,12 @@ export type DependencyPathStatus =
   | "unmatched_component"
   | "ambiguous_component"
   | "no_path"
-  | "not_supplied";
+  | "not_supplied"
+  | "unsupported_manifest"
+  | "unreadable_manifest";
 
-/** Installed-component paths from the manifest's root to the package (scan --dependency-graph). */
+/** Installed-component paths from the manifest's root to the package (scan --dependency-graph or
+ * --derive-dependency-paths). */
 export interface DependencyPaths {
   /** Unknown tokens from newer reports are kept as strings. */
   status: DependencyPathStatus | string;
@@ -291,7 +294,7 @@ export interface Finding {
   /** False for a credential finding without a credential identity; absent from older servers. */
   exception_eligible?: boolean;
   ownership?: FindingOwnership;
-  /** Absent from reports scanned without --dependency-graph. */
+  /** Absent from reports scanned without --dependency-graph or --derive-dependency-paths. */
   dependency_paths?: DependencyPaths;
   /** Absent from reports scanned without --advisory-symbols. */
   reachability?: Reachability;

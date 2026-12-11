@@ -16,6 +16,8 @@ MAX_PATHS = 8
 MAX_STEPS = 65536
 MAX_OUTPUT_NODES = 8192
 MAX_GRAPH_BYTES = 16 * 1024 * 1024
+# Graphs in one scan report, supplied with --dependency-graph or derived from lockfiles.
+MAX_GRAPHS = 32
 # Path evidence written into one scan report, counted once per finding that carries it.
 MAX_REPORT_PATH_BYTES = 8 * 1024 * 1024
 
@@ -77,7 +79,14 @@ def evidence(status, paths=()):
 
 
 class DependencyGraph:
-    def __init__(self, doc):
+    """Paths from the BOM's metadata component to a package.
+
+    With `merge_duplicates`, components that share one package key are copies of the same installed version
+    (an npm lockfile can place one name@version in several node_modules folders): paths to every copy are
+    listed instead of reporting `ambiguous_component`. Only CRAB's own lockfile conversion sets it."""
+
+    def __init__(self, doc, *, merge_duplicates=False):
+        self.merge_duplicates = merge_duplicates
         if doc["bomFormat"] != "CycloneDX" or not isinstance(doc["specVersion"], str):
             raise ValueError("expected CycloneDX")
         root = mapping(mapping(doc.get("metadata", {})).get("component", {}))
@@ -144,17 +153,15 @@ class DependencyGraph:
             return evidence("no_root")
         key = _recorded_key(package)
         refs = self.matches.get(key, ())
-        if len(refs) > 1:
+        if len(refs) > 1 and not self.merge_duplicates:
             return evidence("ambiguous_component")
-        if not refs or refs[0] is None:
+        if not refs or None in refs:
             return evidence("unmatched_component")
-        ref = refs[0]
-        if ref not in self.parents:
+        targets = sorted(ref for ref in set(refs) if ref in self.parents)
+        if not targets:
             return evidence("no_path")
         paths = []
         truncated = False
-        visiting = {ref}
-        path = [ref]
 
         def walk():
             nonlocal truncated
@@ -182,7 +189,14 @@ class DependencyGraph:
                 if truncated and len(paths) == MAX_PATHS:
                     return
 
-        walk()
+        for ref in targets:
+            visiting = {ref}
+            path = [ref]
+            walk()
+            if truncated and (len(paths) == MAX_PATHS or self.remaining == 0 or self.output_nodes < 2):
+                break
+        if not paths and not truncated:
+            return evidence("no_path")
         return evidence("truncated" if truncated else "available", paths)
 
 
@@ -229,14 +243,18 @@ def _size(value):
     return len(json.dumps(value, separators=(",", ":")).encode("utf-8"))
 
 
-def attach_paths(findings, graphs):
-    """Set dependency_paths on every eligible finding in place; `graphs` maps manifest -> (graph, sha256).
+def attach_paths(findings, graphs, statuses=None):
+    """Set dependency_paths on every eligible finding in place.
 
-    Scopes are visited in the remediation worklist's order and each graph's budgets restart per call, so a
-    finding receives the same evidence as `remediation --inventory` for the written report, unless the
-    report-wide budget replaced it with an empty truncated list. Only evidence that carries paths spends that
-    budget; fixed-size statuses without paths are always kept, so missing evidence stays explicit.
+    `graphs` maps manifest -> (graph, sha256) for a supplied BOM or (graph, sha256, source) for a graph CRAB
+    derived itself; `statuses` maps a manifest without a graph to the fixed path-free status its findings get
+    (default `not_supplied`). Scopes are visited in the remediation worklist's order and each graph's budgets
+    restart per call, so a finding receives the same evidence as `remediation --inventory` for the written
+    report, unless the report-wide budget replaced it with an empty truncated list. Only evidence that carries
+    paths spends that budget; fixed-size statuses without paths are always kept, so missing evidence stays
+    explicit.
     """
+    statuses = statuses or {}
     scopes = scoped(findings)
     counts = defaultdict(int)
     budget = MAX_REPORT_PATH_BYTES
@@ -247,7 +265,10 @@ def attach_paths(findings, graphs):
         if graph is not None and manifest != current:
             graph[0].reset()
         current = manifest
-        found = graph[0].paths(representative(hits)) if graph is not None else evidence("not_supplied")
+        if graph is not None:
+            found = graph[0].paths(representative(hits))
+        else:
+            found = evidence(statuses.get(manifest, "not_supplied"))
         if found["paths"]:
             cost = _size(found) * len(hits)
             if cost <= budget:
@@ -258,5 +279,10 @@ def attach_paths(findings, graphs):
             counts[manifest] += len(hits)
         for hit in hits:
             hit["dependency_paths"] = copy.deepcopy(found)
-    return [{"manifest": manifest, "sha256": graphs[manifest][1], "findings": counts[manifest]}
-            for manifest in sorted(graphs)]
+    listed = []
+    for manifest in sorted(graphs):
+        row = {"manifest": manifest, "sha256": graphs[manifest][1], "findings": counts[manifest]}
+        if len(graphs[manifest]) > 2:
+            row["source"] = graphs[manifest][2]
+        listed.append(row)
+    return listed

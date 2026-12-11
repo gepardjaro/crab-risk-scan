@@ -402,8 +402,11 @@ class ParityTests(unittest.TestCase):
     def test_unlimited_parity_and_status_vocabulary(self):
         entries = self.assert_parity(self.collect())
         self.assertEqual({e["status"] for e in entries.values()}, {"available", "not_supplied"})
+        # Scan reports add the statuses of lockfile derivation (--derive-dependency-paths); the worklist,
+        # which never reads lockfiles, keeps its own vocabulary.
         self.assertEqual(SCHEMA["$defs"]["dependencyPaths"]["properties"]["status"]["enum"],
-                         WORK_SCHEMA["$defs"]["paths"]["properties"]["status"]["enum"])
+                         WORK_SCHEMA["$defs"]["paths"]["properties"]["status"]["enum"]
+                         + ["unsupported_manifest", "unreadable_manifest"])
 
 
 class FailFastTests(ScanCase):

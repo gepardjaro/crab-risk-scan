@@ -9,6 +9,8 @@ const STATUS_TEXT: Record<DependencyPathStatus, string> = {
   unmatched_component: "The package is not a component of the dependency graph",
   ambiguous_component: "Several components of the dependency graph match the package",
   no_path: "The dependency graph has no path from its root to the package",
+  unsupported_manifest: "CRAB derives no dependency graph from this kind of manifest",
+  unreadable_manifest: "The manifest's lockfile could not be read from the checkout",
 };
 
 function statusText(status: string): string {
@@ -19,7 +21,8 @@ function nodeLabel(node: DependencyPathNode): string {
   return node.version ? `${node.name}@${node.version}` : node.name;
 }
 
-/** Manifest-to-package paths from a caller-supplied CycloneDX graph. Values are shown as plain text only. */
+/** Manifest-to-package paths from a caller-supplied CycloneDX graph or the manifest's lockfile. Values are shown
+ * as plain text only. */
 export function DependencyPathsSection({ evidence }: { evidence: DependencyPaths }) {
   return (
     <section className="card inset" aria-labelledby="dependency-paths-title">

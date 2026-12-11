@@ -587,11 +587,11 @@
       }
     },
     "dependencyPaths": {
-      "description": "Installed-component paths from the manifest's root to the finding's package in a caller-supplied CycloneDX graph.",
+      "description": "Installed-component paths from the manifest's root to the finding's package in a caller-supplied CycloneDX graph or a graph derived from the manifest's lockfile.",
       "type": "object", "additionalProperties": false, "required": ["status", "paths"],
       "properties": {
         "status": {"enum": ["available", "truncated", "no_root", "unmatched_component", "ambiguous_component",
-                            "no_path", "not_supplied"]},
+                            "no_path", "not_supplied", "unsupported_manifest", "unreadable_manifest"]},
         "paths": {"type": "array", "maxItems": 8, "items": {
           "type": "array", "minItems": 2, "maxItems": 32, "items": {
             "type": "object", "additionalProperties": false, "required": ["ref", "name", "version"],
@@ -700,7 +700,8 @@
       "properties": {
         "manifest": {"type": "string", "minLength": 1, "maxLength": 4096},
         "sha256": {"$ref": "#/$defs/sha256"},
-        "findings": {"type": "integer", "minimum": 0}
+        "findings": {"type": "integer", "minimum": 0},
+        "source": {"const": "lockfile", "description": "Derived from the manifest's lockfile in the checkout; absent for a graph supplied with --dependency-graph."}
       }
     },
     "group": {
