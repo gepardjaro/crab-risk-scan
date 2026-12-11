@@ -99,11 +99,11 @@ class OptionTests(Folder):
 
 
 class ScanPathTests(Folder):
-    def assert_refused(self, target, message, *flags, env=None):
+    def assert_refused(self, target, message, *flags):
         single, out = self.base / "single.json", self.base / "out"
         for command in ("scan", "ci"):
             with self.subTest(command=command, target=target, flags=flags):
-                run = cli(command, target, *flags, "--output", single, "--output-dir", out, env=env)
+                run = cli(command, target, *flags, "--output", single, "--output-dir", out)
                 self.assertEqual((run.returncode, run.stdout), (2, ""), run.stderr)
                 self.assertEqual(run.stderr, f"crab-risk-scan {command}: error: {message}\n")
                 self.assertFalse(single.exists())
@@ -127,6 +127,35 @@ class ScanPathTests(Folder):
         for target in (str(alias), str(alias) + os.sep):
             self.assert_refused(target, "scan target is a symbolic link. Pass the real directory",
                                 "--engines", "all", "--sbom")
+
+    def test_symlink_loops_fail_before_scan_or_ci_output(self):
+        first, second = self.base / "private_canary", self.base / "other"
+        self.symlink(first, second)
+        self.symlink(second, first)
+        flags = ("--engines", "none")
+        self.assert_refused(first, "scan target is a symbolic link. Pass the real directory", *flags)
+        self.assert_refused(first / "repo", "cannot inspect scan target", *flags)
+        for engines in ("none", "gitleaks"):
+            self.assert_refused(DEMO, "--cache-dir: unsafe engine cache path",
+                                "--engines", engines, "--cache-dir", first)
+        self.assert_refused(DEMO, "--ownership-root must contain the scanned directory",
+                            *flags, "--codeowners", "auto", "--ownership-root", first)
+        self.assert_refused(DEMO, "--mojo-grammar requires a trusted library outside the scanned directory",
+                            *flags, "--mojo-grammar", first)
+
+    def test_ci_ownership_rejects_looped_workspace(self):
+        loop = self.base / "private_canary"
+        self.symlink(loop, loop)
+        env = dict(os.environ, GITHUB_ACTIONS="true", GITHUB_WORKSPACE=str(loop))
+        out = self.base / "out"
+        run = cli("ci", DEMO, "--engines", "none", "--codeowners", "auto", "--output-dir", out, env=env)
+        self.assertEqual((run.returncode, run.stdout), (2, ""), run.stderr)
+        self.assertEqual(run.stderr, "crab-risk-scan ci: error: cannot resolve CI workspace\n")
+        self.assertFalse(out.exists())
+
+    def test_ci_ownership_falls_back_to_target_for_missing_host_workspace(self):
+        options = pipeline.options_from_args(parse(DEMO, "--codeowners", "auto"), workspace=self.base / "host")
+        self.assertEqual((options.ownership.root, options.ownership.prefix), (DEMO, ""))
 
 
 class ExecuteTests(Folder):

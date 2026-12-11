@@ -158,7 +158,7 @@ def path_prefix(directory, workspace):
         return ""
     try:
         relative = Path(directory).resolve().relative_to(Path(workspace).resolve())
-    except (ValueError, OSError):
+    except (ValueError, OSError, RuntimeError):
         return ""
     return "" if relative == Path(".") else relative.as_posix() + "/"
 

@@ -589,6 +589,16 @@ class ScanPathError(ValueError):
     """A fixed diagnostic for an invalid scan path, safe to show without the full command usage."""
 
 
+def _resolve_scan_path(path, message, *, missing_ok=False):
+    # Non-strict resolve() leaves a loop unresolved on 3.13+ and raises RuntimeError on older Python.
+    try:
+        return path.resolve(strict=True)
+    except (OSError, RuntimeError) as exc:
+        if missing_ok and isinstance(exc, (FileNotFoundError, NotADirectoryError)):
+            return None
+        raise ScanPathError(message) from None
+
+
 def _check_scan_directory(directory):
     # Inspect the final component before resolving any options relative to the checkout.
     try:
@@ -603,26 +613,29 @@ def _check_scan_directory(directory):
         raise ScanPathError("scan target is a symbolic link. Pass the real directory")
     if not stat.S_ISDIR(mode):
         raise ScanPathError("scan target is not a directory")
+    return _resolve_scan_path(directory, "cannot resolve scan target")
 
 
-def ownership_settings(args, *, workspace=None):
+def ownership_settings(args, directory, *, workspace=None):
     """Ownership inputs from --service-map, --codeowners and --ownership-root, or None when not requested."""
     service_map, codeowners, root = args.service_map, args.codeowners, args.ownership_root
     if service_map is None and codeowners is None:
         if root is not None:
             raise ValueError("--ownership-root requires --service-map or --codeowners")
         return None
-    directory = args.directory.resolve()
-    if root is None and workspace:
+    if root is not None:
+        root = _resolve_scan_path(root, "--ownership-root must contain the scanned directory")
+    elif workspace:
         # A CI job may scan one service but use ownership paths relative to the whole checkout.
-        checkout = Path(workspace).resolve()
-        if directory.is_relative_to(checkout):
+        # A host workspace path may be absent in a container.
+        checkout = _resolve_scan_path(Path(workspace), "cannot resolve CI workspace", missing_ok=True)
+        if checkout is not None and directory.is_relative_to(checkout):
             root = checkout
-    root = root.resolve() if root is not None else directory
+    root = root or directory
     try:
         relative = directory.relative_to(root)
     except ValueError:
-        raise ValueError("--ownership-root must contain the scanned directory") from None
+        raise ScanPathError("--ownership-root must contain the scanned directory") from None
     prefix = "" if relative == Path(".") else relative.as_posix() + "/"
     return ownership.Settings(root=root, prefix=prefix, service_map=service_map,
                               codeowners=codeowners if codeowners in (None, "auto") else Path(codeowners))
@@ -658,7 +671,7 @@ def options_from_args(args, *, workspace=None):
     `workspace` is the CI checkout root (`ci` only): --keep-raw must stay outside it, and links inside it are
     refused on the --keep-raw and cache paths, as for the report outputs."""
     directory = args.directory
-    _check_scan_directory(directory)
+    target = _check_scan_directory(directory)
     # The checkout root as the keep-raw checks see it: not the filesystem root or the home directory.
     checkout = next(iter(rawreports.roots(None, workspace)), None)
     if args.image_archive and len(args.image_archive) > 16:
@@ -691,9 +704,11 @@ def options_from_args(args, *, workspace=None):
                                  "single image")
     selection = engines.parse_selection(args.engines, image=args.image or args.image_archive)
     grammar = args.mojo_grammar
-    if grammar and (not grammar.is_absolute() or not grammar.is_file()
-                    or grammar.resolve().is_relative_to(directory.resolve())):
-        raise ValueError("--mojo-grammar requires a trusted library outside the scanned directory")
+    if grammar:
+        message = "--mojo-grammar requires a trusted library outside the scanned directory"
+        if (not grammar.is_absolute() or _resolve_scan_path(grammar, message).is_relative_to(target)
+                or not grammar.is_file()):
+            raise ScanPathError(message)
     paths = dict(args.engine_path)
     if len(paths) != len(args.engine_path):
         raise ValueError("--engine-path lists an engine more than once")
@@ -701,10 +716,10 @@ def options_from_args(args, *, workspace=None):
         # Check the path as spelled before resolving it: a link in the checkout could lead the cache elsewhere.
         try:
             cache = engines.checked_cache_dir(args.cache_dir, directory, untrusted=(checkout,))
-        except engines.EngineError as exc:
-            raise ValueError(f"--cache-dir: {exc}") from None
-        if cache.is_relative_to(directory.resolve()):
-            raise ValueError("--cache-dir must be outside the scanned directory")
+        except engines.EngineError:
+            raise ScanPathError("--cache-dir: unsafe engine cache path") from None
+        if cache.is_relative_to(target):
+            raise ScanPathError("--cache-dir must be outside the scanned directory")
     graphs = dependency_graphs(getattr(args, "dependency_graph", None) or [])
     symbols = getattr(args, "advisory_symbols", None)
     symbols = reachability.load(symbols, directory) if symbols is not None else None
@@ -743,12 +758,12 @@ def options_from_args(args, *, workspace=None):
         compose_rendered=args.compose_rendered,
         compose_metadata=rendered_compose.settings(args.compose_rendered, args.compose_deployment,
                                                    args.compose_profile, args.compose_provenance),
-        ownership=ownership_settings(args, workspace=workspace), keep_raw=keep_raw,
+        ownership=ownership_settings(args, target, workspace=workspace), keep_raw=keep_raw,
         keep_raw_roots=rawreports.roots(directory, workspace) if keep_raw is not None else (),
         runtime_bench=runtime_bench.settings(getattr(args, "docker_bench", []),
             getattr(args, "docker_bench_target", None), getattr(args, "docker_bench_expect", None),
             getattr(args, "docker_bench_max_age", 30), directory),
-        engine_manifest=load_engine_manifest(args.engine_manifest, directory, conflicts=bool(paths)),
+        engine_manifest=load_engine_manifest(args.engine_manifest, target, conflicts=bool(paths)),
         dependency_graphs=graphs, derive_dependency_paths=bool(getattr(args, "derive_dependency_paths", False)),
         advisory_symbols=symbols)
 
