@@ -809,6 +809,38 @@ class IsolationTests(Folder):
             with engines.private_workspace(self.target, parent=self.target):
                 pass
 
+    def test_scan_and_ci_refuse_engine_workspace_inside_target(self):
+        from crab_risk_scan.__main__ import main
+
+        (self.target / "a.py").write_text("x = 1\n")
+        temp = self.target / "private_canary"
+        temp.mkdir()
+        for command, message in (("scan", "crab-risk-scan scan: error: EngineError\n"),
+                                 ("ci", "error: scan failed: EngineError\n")):
+            # The version probe must refuse its workspace before launching the executable.
+            with (self.subTest(command=command), mock.patch.object(tempfile, "tempdir", str(temp)),
+                  mock.patch.object(engines, "run_isolated") as run,
+                  contextlib.redirect_stdout(io.StringIO()) as stdout,
+                  contextlib.redirect_stderr(io.StringIO()) as stderr):
+                out = self.base / command
+                single = out.with_suffix(".json")
+                status = main([command, str(self.target), "--engines", "gitleaks",
+                               "--engine-path", f"gitleaks={sys.executable}", "--cache-dir", str(self.base / "cache"),
+                               "--output", str(single), "--output-dir", str(out)])
+                run.assert_not_called()
+                self.assertEqual((status, stdout.getvalue(), stderr.getvalue()), (2, "", message))
+                self.assertEqual(list(temp.iterdir()), [])
+                self.assertFalse(single.exists())
+                if command == "scan":
+                    self.assertFalse(out.exists())
+                else:
+                    self.assertEqual(list(out.iterdir()), [out / "crab-run.json"])
+                    record = (out / "crab-run.json").read_text(encoding="utf-8")
+                    self.assertNotIn("private_canary", record)
+                    failed = json.loads(record)
+                    self.assertEqual((failed["exit_code"], failed["scan_error"], failed["outputs"]),
+                                     (2, "EngineError", []))
+
 
 class QuietHandler(http.server.SimpleHTTPRequestHandler):
     def log_message(self, *args):

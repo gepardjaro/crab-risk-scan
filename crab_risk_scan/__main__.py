@@ -44,9 +44,8 @@ def run_scan(args):
         return fail("scan", exc)
     try:
         result = pipeline.execute(options)
-    except (OSError, ValueError) as exc:
-        # Like `ci`, echo only a plain ValueError's fixed message: subclasses may carry
-        # input-derived text and an OSError a path, so only their class name is shown.
+    except (engines.EngineError, OSError, ValueError) as exc:
+        # Like `ci`, echo only a plain ValueError's fixed message. Other errors may carry input or paths.
         status = fail("scan", runner.plain(str(exc) if type(exc) is ValueError else type(exc).__name__))
         if raw_error := getattr(exc, "raw_error", None):
             # --keep-raw also copies a failed scan's raw reports; report a refused copy as on success.

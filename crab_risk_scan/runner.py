@@ -901,7 +901,7 @@ def add_cli(subparsers):
 
 def run_ci(args):
     """`crab-risk-scan ci` handler."""
-    from . import image_trust, pipeline, reachability
+    from . import engines, image_trust, pipeline, reachability
     from .integrity import IntegrityError
 
     for stream in (sys.stdout, sys.stderr):
@@ -951,7 +951,7 @@ def run_ci(args):
         parser.error(image_trust.MESSAGE)
     try:
         result = pipeline.execute(options)
-    except (OSError, ValueError) as exc:
+    except (engines.EngineError, OSError, ValueError) as exc:
         reason = str(exc) if type(exc) is ValueError else type(exc).__name__
         print(f"error: scan failed: {plain(reason)}", file=sys.stderr)
         raw_error = getattr(exc, "raw_error", None)

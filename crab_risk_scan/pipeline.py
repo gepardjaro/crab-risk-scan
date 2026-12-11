@@ -999,10 +999,10 @@ def execute(options):
     archive and for inconsistent image platform requests, for an invalid or untrusted lifecycle or image
     reference policy file, for an image trust policy without an archive, for bundles without that policy and
     for unreadable bundles, and for image_sbom_formats without image_sbom and an archive or combined with
-    sbom_formats or inventory. May also raise OSError, for example when the temporary filesystem is full;
-    with keep_raw, an exception raised while engines, archives, SBOMs or collection run carries `raw_error`
-    (a rawreports token or None). Callers show only a plain ValueError's message to users, and only the
-    class name of an OSError."""
+    sbom_formats or inventory. May also raise OSError when the temporary filesystem is full or EngineError
+    when an engine refuses its workspace. With keep_raw, an exception raised while engines, archives,
+    SBOMs or collection run carries `raw_error` (a rawreports token or None). Callers show a plain
+    ValueError's message to users and only the class name for other exceptions."""
     if options.image_secrets and not options.image_archive:
         raise ValueError("--image-secrets requires at least one local image archive")
     image_state = None
