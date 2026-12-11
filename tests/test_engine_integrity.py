@@ -476,8 +476,10 @@ class ManifestLocationTests(Installation):
             self.skipTest(f"cannot create symbolic links here: {exc}")
         self.addCleanup(os.chdir, os.getcwd())
         os.chdir(checkout)
-        for manifest, message in ((Path("ci") / "engines.json", "link inside the working directory"),
-                                  (self.base / "missing" / "engines.json", "FileNotFoundError")):
+        (checkout / "afile").write_text("x")
+        for manifest, message in ((Path("ci") / "engines.json", "link or junction inside the working directory"),
+                                  (self.base / "missing" / "engines.json", "FileNotFoundError"),
+                                  (Path("afile") / "engines.json", "is not a directory")):
             with self.subTest(manifest=str(manifest)), self.assertRaisesRegex(engines.EngineError, message):
                 engines.install(self.base / "engines", ["gitleaks"], lock=self.lock, manifest=manifest,
                                 opener=lambda url, timeout: self.fail("downloaded before the manifest was checked"),
@@ -489,7 +491,7 @@ class ManifestLocationTests(Installation):
         with mock.patch.object(engines, "_manifest_location"), \
                 mock.patch("crab_risk_scan.reports.files.atomic_write",
                            side_effect=UnsafeOutputError("x: is a link", "link")), \
-                self.assertRaisesRegex(engines.EngineError, "manifest not written: the manifest must not pass"):
+                self.assertRaisesRegex(engines.EngineError, "manifest not written: the manifest must not pass through a link"):
             self.install(["gitleaks"])
         self.assertFalse((self.base / "engines-manifest.json").exists())
 

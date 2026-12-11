@@ -1609,6 +1609,15 @@ def _manifest_preflight(dest, output, platform_key, pwsh):
             raise EngineError("the PowerShell folder must be separate from the installation and the manifest")
 
 
+def _unsafe_manifest(exc):
+    """A fixed message for an UnsafeOutputError on the manifest path, by its reason."""
+    return {"link": "the manifest must not pass through a link or junction inside the working directory",
+            "changed": "a folder on the manifest path changed while it was checked",
+            "not_directory": "a folder on the manifest path is not a directory",
+            "not_regular_file": "the manifest path exists and is not a regular file",
+            "path": "the manifest must be a local path"}.get(exc.reason, "the manifest path is unsafe")
+
+
 def _manifest_location(output):
     """Refuse, before anything is downloaded, a manifest path that the write would refuse: a link inside the
     working directory, a missing folder or an existing entry that is not a regular file."""
@@ -1618,8 +1627,8 @@ def _manifest_location(output):
         target = normalize(output)
         with checked_parent(target, create=False) as parent:
             existing = parent.lstat(target.name)
-    except UnsafeOutputError:
-        raise EngineError("the manifest must not pass through a link inside the working directory") from None
+    except UnsafeOutputError as exc:
+        raise EngineError(_unsafe_manifest(exc)) from None
     except OSError as exc:
         raise EngineError(f"the manifest folder cannot be used: {type(exc).__name__}") from None
     if existing is not None and not stat.S_ISREG(existing.st_mode):
@@ -1680,9 +1689,8 @@ def _write_manifest(dest, output, platform_key, entries, records, previous, pwsh
         integrity.write(output, document)
     except integrity.IntegrityError as exc:
         raise EngineError(f"manifest not written: {exc}") from None
-    except UnsafeOutputError:
-        raise EngineError("manifest not written: the manifest must not pass through a link inside the working "
-                          "directory, and an existing manifest must be a regular file") from None
+    except UnsafeOutputError as exc:
+        raise EngineError(f"manifest not written: {_unsafe_manifest(exc)}") from None
     except ValueError as exc:
         raise EngineError(f"manifest not written: {exc}") from None
     except OSError as exc:
