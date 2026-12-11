@@ -30,6 +30,8 @@ ROOT = Path(__file__).resolve().parents[1]
 DOC = ROOT / "docs" / "data-handling.md"
 ACTION = ROOT / "integrations" / "github-actions" / "action.yml"
 SCHEMA = ROOT / "crab_risk_scan" / "schemas" / "network-policy-v1.schema.json"
+# Pages that must lead readers to the data handling reference.
+LINKED_FROM = ["README.md", "docs/ci.md", "docs/guides/system-owners.md", "docs/network.md"]
 
 # Flags the page names, per subcommand. Each must appear on the page and in the subcommand's --help.
 DOC_FLAGS = {
@@ -83,6 +85,23 @@ class DataHandlingDocTests(unittest.TestCase):
                 path = Path(tmp) / "policy.json"
                 path.write_text(example, encoding="utf-8")
                 self.assertTrue(netpolicy.load([path], environ={}, system_path=None).active)
+
+    def test_linked_from_required_documents(self):
+        own = slugs(self.text)
+        for name in LINKED_FROM:
+            source = ROOT / name
+            with self.subTest(document=name):
+                found = 0
+                for target in LINK.findall(without_code(source.read_text(encoding="utf-8"))):
+                    if target.startswith(EXTERNAL):
+                        continue
+                    path, _, anchor = target.partition("#")
+                    if not path or (source.parent / path).resolve() != DOC:
+                        continue
+                    found += 1
+                    if anchor:
+                        self.assertIn(anchor, own, target)
+                self.assertGreater(found, 0)
 
     def test_documented_flags_exist(self):
         for command, flags in DOC_FLAGS.items():

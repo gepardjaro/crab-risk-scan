@@ -1,6 +1,6 @@
 # Network policy
 
-CRAB opens network connections for a few operations: connected-mode uploads, workers, engine installation, database updates and Report Analysis with a remote provider. A network policy restricts them to listed HTTPS destinations, or refuses them all. Without a policy, behaviour is unchanged.
+CRAB opens network connections for a few operations: connected-mode uploads, workers, engine installation, database updates and Report Analysis with a remote provider. A network policy restricts them to listed HTTPS destinations, or refuses them all. Without a policy, behaviour is unchanged. [Network communication and data handling](data-handling.md) lists the payload, credential and stored files of each operation, including the CI templates.
 
 | Purpose | Operation | Connection |
 |---|---|---|
@@ -88,7 +88,7 @@ Under a policy, CRAB's own connections follow these rules:
 
 `engine_network: allow` tells CRAB that the network layer confines engine processes, for example a firewall or proxy that admits only the registries and indexes you approved. CRAB itself still checks its own transfers. Without a policy or with `engine_network: allow`, `--online` engines and the Trivy update receive the proxy variables (`HTTP_PROXY`, `HTTPS_PROXY`, `NO_PROXY`) and `SSL_CERT_FILE` and `SSL_CERT_DIR`.
 
-Offline scans use each engine's offline flags, and engines, version probes and Syft run without proxy variables. CRAB does not firewall these processes. For a guarantee, run the scan without a network: `docker run --network none`, a Kubernetes NetworkPolicy, or host firewall rules. The GitHub Action and the Azure Pipelines template add `--network none` when no server is configured. With `server-url`/`serverUrl`, the whole scan container has network access. To keep the scan isolated, scan in one container without a network and upload from a separate step, or enforce egress at the network layer.
+Offline scans use each engine's offline flags, and engines, version probes and Syft run without proxy variables. CRAB does not firewall these processes. For a guarantee, run the scan without a network: `docker run --network none`, a Kubernetes NetworkPolicy, or host firewall rules. The GitHub Action, the Azure Pipelines template and the Jenkinsfile add `--network none` when no server is configured. The GitLab template runs the job in the scanner image on the runner's network. With `server-url`, `serverUrl` or `CRAB_SERVER_URL`, the whole scan container has network access. To keep the scan isolated, scan in one container without a network and upload from a separate step, or enforce egress at the network layer.
 
 ## CI templates
 

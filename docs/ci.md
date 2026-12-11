@@ -108,7 +108,7 @@ Image configuration uses the same native rule and scanner version. Package compa
 
 ## Standalone and connected modes
 
-Standalone mode is the default. The scan opens no connection of its own and engines run with their offline flags. Everything the job publishes goes through the CI system: the SARIF upload, artifacts, the job summary and annotations. Each template lists these channels and the switches that disable them in the [network policy guide](network.md#ci-templates). A [network policy](network.md) restricts or refuses CRAB's own connections.
+Standalone mode is the default. The scan opens no connection of its own and engines run with their offline flags. Everything the job publishes goes through the CI system: the SARIF upload, artifacts, the job summary and annotations. Each template lists these channels and the switches that disable them in the [network policy guide](network.md#ci-templates). A [network policy](network.md) restricts or refuses CRAB's own connections. [Network communication and data handling](data-handling.md) lists what each mode sends, which credential it uses and what stays on disk.
 
 Connected mode sends `POST /api/v1/projects/{key}/scans` to the server with the report, the checkout or single-image SBOM when generated (per-image SBOM files are not uploaded), `source: runner` and the platform and run URL. See the [API reference](api.md).
 
@@ -326,6 +326,8 @@ jobs:
 `persist-credentials: false` keeps the checkout token out of `.git/config`, where the scanned tree and its engines could read it. When you pin the action by commit SHA, the image tag still defaults to the release version of that commit, never `latest`. Pin `image-tag` with a digest for immutable runs.
 
 The container gets the workspace read-only. Only the results folder, the cache directory and the `GITHUB_OUTPUT` and `GITHUB_STEP_SUMMARY` files are writable, and it runs with `--cap-drop ALL` and `no-new-privileges`. Policy, exception and baseline paths must be inside the workspace. Code scanning resolves SARIF locations against the repository root, so scan the repository root when you rely on code scanning alerts. Annotations handle subdirectories.
+
+To publish nothing through GitHub except the job summary and the step outputs, see [GitHub Actions without SARIF or artifacts](data-handling.md#github-actions-without-sarif-or-artifacts).
 
 ## GitLab CI
 

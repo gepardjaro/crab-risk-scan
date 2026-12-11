@@ -62,7 +62,7 @@ flowchart LR
 | [Git sources](#enable-git-sources) | Yes, from the worker to your Git host | Only the hosts in `CRAB_GIT_HOSTS` |
 | CI uploads | Yes, from CI to the server | Your proxy |
 
-A [network policy](../network.md) restricts or refuses the connections that CRAB itself opens, such as database downloads and worker calls. The Compose worker calls the API as `http://api:8080`, which a network policy refuses: under a policy, give the worker an HTTPS endpoint ([workers](../server.md#workers)).
+A [network policy](../network.md) restricts or refuses the connections that CRAB itself opens, such as database downloads and worker calls. The Compose worker calls the API as `http://api:8080`, which a network policy refuses: under a policy, give the worker an HTTPS endpoint ([workers](../server.md#workers)). For what each step sends and which credential it uses, see [network communication and data handling](../data-handling.md#what-leaves-the-scan-environment).
 
 ## Deploy with Docker Compose and SQLite
 
@@ -415,7 +415,7 @@ unset PGPW
 
 ## Back up and restore
 
-Database backups contain password hashes, token digests, every stored report and SBOM, and the source paths and messages of every finding. Encrypt them and keep copies away from the Docker host. `.env`, `compose.override.yaml`, the credential key and the checked-out revision belong in your configuration and secret stores. The vulnerability cache needs no backup.
+Database backups contain password hashes, token digests, every stored report and SBOM, and the source paths and messages of every finding. Encrypt them and keep copies away from the Docker host. `.env`, `compose.override.yaml`, the credential key and the checked-out revision belong in your configuration and secret stores. The vulnerability cache needs no backup. CRAB deletes no scans, findings or job logs on its own; see [what stays on disk](../data-handling.md#what-stays-on-disk) for the retention decisions this leaves to you.
 
 Both procedures write to a private directory on the host and name each backup by its time in UTC. Set the variables in every new shell before you back up; to restore an older backup, set `STAMP` to its time instead:
 
@@ -616,4 +616,4 @@ If you upgraded CI runners or other producers, roll them back before the server.
 | The dashboard shows the wrong posture scan | A maintainer chooses another with `PUT /api/v1/projects/{key}/posture` ([dashboards](../api.md#dashboards)) |
 | Credential key lost or changed | Put the new key in `.env`, run `docker compose up -d worker` and give CI runners of the same projects the same key. Review the credential exceptions again and establish a new baseline; findings that turn fixed or resolved after the change are not remediation ([credential identity](../integrations.md#credential-identity)). |
 
-[Server reference](../server.md) · [API reference](../api.md) · [WebUI](../webui.md) · [Network policy](../network.md) · [Integrations](../integrations.md) · [CI runner](../ci.md) · [Roadmap and migrations](../roadmap.md)
+[Server reference](../server.md) · [API reference](../api.md) · [WebUI](../webui.md) · [Network policy](../network.md) · [Data handling](../data-handling.md) · [Integrations](../integrations.md) · [CI runner](../ci.md) · [Roadmap and migrations](../roadmap.md)
