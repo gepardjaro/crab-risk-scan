@@ -28,6 +28,10 @@ BUILTIN_CWE.update({"CRAB-COMPOSE-" + rule: [cwe] for rule, cwe in (
     ("010", "CWE-250"), ("011", "CWE-1327"), ("012", "CWE-250"), ("013", "CWE-693"), ("014", "CWE-770"),
     ("015", "CWE-770"))})
 BUILTIN_CWE.update(dockerfile_build.CWE)
+# Missing or unsigned-only trust evidence (insufficient verification of authenticity), and evidence that failed
+# verification, names an unallowed signer or a denied builder (improper verification of a signature).
+BUILTIN_CWE.update({"CRAB-IMGTRUST-001": ["CWE-345"], "CRAB-IMGTRUST-002": ["CWE-347"],
+                    "CRAB-IMGTRUST-003": ["CWE-345"], "CRAB-IMGTRUST-004": ["CWE-347"]})
 STATUSES = {"complete", "partial", "failed", "skipped"}
 
 
@@ -87,6 +91,8 @@ def builtin(local, root, sources):
         elif "image_digest" in hit:
             entry["image_digest"] = hit["image_digest"]
             entry["fingerprint"] = fingerprint(["crab", hit["rule"], hit["image_digest"]])
+            if "image_trust" in hit:
+                entry["image_trust"] = hit["image_trust"]
         elif "rendered_compose" in hit:
             entry.update(framework="compose-rendered", resource=hit["resource"], rendered_compose=hit["rendered_compose"],
                          fingerprint=hit["fingerprint"])
