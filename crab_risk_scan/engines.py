@@ -13,6 +13,7 @@ import json
 import os
 import platform
 import re
+import secrets
 import shutil
 import signal
 import socket
@@ -30,6 +31,7 @@ from pathlib import Path, PurePosixPath, PureWindowsPath
 
 from . import __version__, checkov_wheel, integrity, netpolicy
 from .evidence import token
+from .reports.files import UnsafeOutputError, checked_parent, normalize
 from .rules import is_dockerfile
 
 PACKAGE = Path(__file__).resolve().parent
@@ -124,6 +126,27 @@ def default_cache_dir():
     else:
         base = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache")
     return base / "crab-risk-scan"
+
+
+def checked_cache_dir(cache_dir=None, directory=None, *, untrusted=()):
+    """The engine cache (`cache_dir`, else the default), resolved only after its path as spelled was checked.
+
+    Below the scanned directory, the CI workspace and the working directory no folder on the path may be a
+    symbolic link, junction or other reparse point, the rule for output paths. Resolving first would let a
+    checkout plant `cache -> /elsewhere` and pass the not-inside-target checks, which compare resolved paths.
+    Nothing is created. Raises EngineError."""
+    spelled = Path(os.path.abspath(cache_dir or default_cache_dir()))
+    roots = tuple(path for path in (directory, *untrusted) if path)
+    try:
+        with checked_parent(normalize(spelled / "cache"), untrusted=roots, create=False):
+            pass
+    except FileNotFoundError:
+        pass  # the walk stopped at the first missing folder; nothing below it exists, so nothing is a link
+    except UnsafeOutputError as exc:
+        raise EngineError(f"unsafe engine cache: {exc}") from None
+    except OSError as exc:
+        raise EngineError(f"the engine cache folder cannot be checked: {type(exc).__name__}") from None
+    return spelled.resolve()
 
 
 def load_lock(path=LOCK_FILE):
@@ -1100,7 +1123,7 @@ def run_engine(engine, ctx, timeout):
     return ("partial" if "partial" in statuses else "complete"), None
 
 
-def _prepare(engine, options, target, files, cache_dir, module_manifest=None):
+def _prepare(engine, options, target, files, cache_dir, module_manifest=None, *, cache_refused=False):
     """Resolve one engine. Returns (meta, Launch) or (meta with status and reason, None).
 
     With an engine manifest the engine runs only from its verified installation, each launch is verified
@@ -1134,7 +1157,7 @@ def _prepare(engine, options, target, files, cache_dir, module_manifest=None):
         status = "skipped" if options.engines == "auto" else "failed"
         return dict(meta, status=status, reason=reason or "not_installed"), None
     meta["version"] = version
-    if _inside(cache_dir, target):
+    if cache_refused or _inside(cache_dir, target):
         return dict(meta, status="failed", reason="cache_inside_target"), None
     if engine.tool == "trivy":
         if options.offline and not trivy_database_present(cache_dir):
@@ -1163,7 +1186,12 @@ def run_engines(options, work_root, *, archive=None, omit_image=False, into=None
         return []
     target = Path(options.directory).resolve()
     files = inventory(target)
-    cache_dir = Path(options.cache_dir or default_cache_dir()).resolve()
+    try:
+        cache_dir, cache_refused = checked_cache_dir(options.cache_dir, options.directory,
+                                                     untrusted=(options.ci_workspace,)), False
+    except EngineError as exc:
+        print(f"crab-risk-scan: {exc}", file=sys.stderr)
+        cache_dir, cache_refused = Path(os.path.abspath(options.cache_dir or default_cache_dir())), True
     unsafe = _inside(work_root, target)
     results = [] if into is None else into
     for name in names:
@@ -1172,7 +1200,7 @@ def run_engines(options, work_root, *, archive=None, omit_image=False, into=None
         # Strict mode takes the module from the manifest; discovery would search other module folders.
         manifest = pssa_manifest(target) if engine.tool == "psscriptanalyzer" and options.engine_manifest is None \
             else None
-        meta, launch = _prepare(engine, options, target, files, cache_dir, manifest)
+        meta, launch = _prepare(engine, options, target, files, cache_dir, manifest, cache_refused=cache_refused)
         if launch is not None and unsafe:
             meta, launch = dict(meta, status="failed", reason="work_dir_inside_target"), None
         if launch is None:
@@ -1363,6 +1391,66 @@ def _make_folders(path):
         folder.mkdir(mode=0o755, exist_ok=True)
 
 
+def _is_link(info):
+    return stat.S_ISLNK(info.st_mode) or bool(getattr(info, "st_file_attributes", 0) & 0x400)  # REPARSE_POINT
+
+
+def _installation_folders(dest, relative):
+    """Check DEST/relative and every folder between it and DEST without following links. Returns whether
+    DEST/relative exists. `mkdir`, writes and `rmtree` below a folder that is a link, junction or other
+    reparse point would reach outside DEST, so such a folder is refused."""
+    path, parts = dest, PurePosixPath(relative).parts
+    for index, name in enumerate(parts):
+        path = path / name
+        shown = "/".join(parts[:index + 1])
+        try:
+            info = os.lstat(path)
+        except FileNotFoundError:
+            return False
+        if _is_link(info):
+            raise EngineError(f"{shown} in the installation folder is a link, junction or reparse point; "
+                              "remove it or choose another --dest")
+        if not stat.S_ISDIR(info.st_mode):
+            raise EngineError(f"{shown} in the installation folder is not a folder")
+    return True
+
+
+def _discard(dest, relative):
+    """Remove the folder DEST/relative that an earlier installation left, after _installation_folders.
+
+    The folder is first renamed into a new private folder beside it, so `rmtree` walks only that folder and
+    the rename stays on one file system even when `venvs` or `modules` is a separate mount. On POSIX every
+    step goes through descriptors opened without following links, so a folder replaced by a link after the
+    check makes the rename fail instead of moving a directory from elsewhere."""
+    if not _installation_folders(dest, relative):
+        return
+    parts = PurePosixPath(relative).parts
+    if os.name != "posix":
+        parent = dest.joinpath(*parts[:-1])
+        trash = Path(tempfile.mkdtemp(prefix=".crab-old-", dir=parent))
+        try:
+            os.rename(parent / parts[-1], trash / "old")
+        finally:
+            shutil.rmtree(trash)
+        return
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC
+    trash = f".crab-old-{secrets.token_hex(8)}"
+    fds = [os.open(dest, flags)]
+    try:
+        for name in parts[:-1]:
+            fds.append(os.open(name, flags | os.O_NOFOLLOW, dir_fd=fds[-1]))
+        parent = fds[-1]
+        os.mkdir(trash, 0o700, dir_fd=parent)
+        try:
+            fds.append(os.open(trash, flags | os.O_NOFOLLOW, dir_fd=parent))
+            os.rename(parts[-1], "old", src_dir_fd=parent, dst_dir_fd=fds[-1])
+        finally:
+            shutil.rmtree(trash, dir_fd=parent)
+    finally:
+        for fd in fds:
+            os.close(fd)
+
+
 def _write_file(path, stream, mode):
     """Write atomically and return the manifest record of the bytes written."""
     _make_folders(path.parent)
@@ -1415,16 +1503,22 @@ def _install_download(tool, entry, asset, dest, opener):
 
 
 def _install_module(tool, entry, asset, dest, opener):
-    folder = dest / "modules" / entry["module"] / entry["version"]
+    relative = PurePosixPath("modules", entry["module"], entry["version"])
+    folder = dest.joinpath(*relative.parts)
     with tempfile.TemporaryDirectory(dir=dest) as scratch:
         archive = download(asset["url"], asset["sha256"], Path(scratch) / "download", opener=opener)
-        staging = Path(scratch) / "module"
-        staging.mkdir(mode=0o755)
-        written = extract(archive, asset.get("format", "zip"), None, staging)
-        if folder.exists():
-            shutil.rmtree(folder)
+        # Stage beside the version folder, so the final rename never crosses into another file system.
+        _installation_folders(dest, relative.parent)
         _make_folders(folder.parent)
-        shutil.move(str(staging), str(folder))
+        staging = Path(tempfile.mkdtemp(prefix=".crab-new-", dir=folder.parent))
+        try:
+            os.chmod(staging, 0o755)
+            written = extract(archive, asset.get("format", "zip"), None, staging)
+            _discard(dest, relative)
+            os.rename(staging, folder)
+        except BaseException:
+            shutil.rmtree(staging, ignore_errors=True)
+            raise
     tree = dict(written)
     for relative in written:
         for parent in PurePosixPath(relative).parents:
@@ -1458,8 +1552,7 @@ def _install_pip(tool, entry, dest, opener=urllib.request.urlopen, policy=netpol
     policy.require_engine_network(f"installing {tool} with pip")
     requirements = pip_requirements(entry)
     venv = dest / "venvs" / tool
-    if venv.exists():
-        shutil.rmtree(venv)
+    _discard(dest, f"venvs/{tool}")
     _make_folders(venv.parent)
     # On POSIX the venv stays private until it is recorded, so nobody else can add files to it meanwhile.
     venv.mkdir(mode=0o700 if os.name == "posix" else 0o777)
@@ -1551,6 +1644,9 @@ def install(dest, names=None, platform_key=None, *, lock=None, opener=None, poli
     unknown = [n for n in names if n not in lock]
     if unknown:
         raise EngineError(f"unknown engine {', '.join(unknown)}")
+    # Only DEST itself is resolved: the folders the installer writes into or replaces below it must be real.
+    for folder in ("bin", "venvs", "modules"):
+        _installation_folders(dest, folder)
     _make_folders(dest / "bin")
     previous = None
     if manifest is not None:
@@ -1703,14 +1799,16 @@ def _write_manifest(dest, output, platform_key, entries, records, previous, pwsh
 
 
 def update_databases(cache_dir=None, directory=None, *, engine_paths=None, timeout=1800,
-                     opener=None, policy=netpolicy.NO_POLICY, log=print, manifest=None):
+                     opener=None, policy=netpolicy.NO_POLICY, log=print, manifest=None, untrusted=()):
     """Download the Trivy and OSV databases into the cache (networked).
 
     OSV archives go through the network policy (purpose `databases`). Trivy contacts registries that
     CRAB cannot check, so under a policy it runs only with `engine_network: allow`. With an engine
-    manifest, Trivy runs only from its verified installation, checked before each launch."""
+    manifest, Trivy runs only from its verified installation, checked before each launch. The cache path
+    may not pass through a link inside DIRECTORY, the `untrusted` folders (the CI workspace) or the working
+    directory."""
     opener = opener or policy.opener("databases")
-    cache_dir = Path(cache_dir or default_cache_dir()).resolve()
+    cache_dir = checked_cache_dir(cache_dir, directory, untrusted=untrusted)
     target = Path(directory).resolve() if directory else None
     if target is not None and (not target.is_dir() or _inside(cache_dir, target)):
         raise EngineError("DIRECTORY must be a directory that does not contain the cache")

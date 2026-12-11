@@ -3,7 +3,7 @@ import json
 import sys
 from pathlib import Path
 
-from . import engines, netpolicy, pipeline, runner
+from . import engines, netpolicy, pipeline, rawreports, runner
 from .analysis import cli as analysis_cli
 from .evidence import INVALID, LEVELS, array, load_json, mapping, network_path, validate_saved_flow
 from .policy import exit_status, reevaluate
@@ -172,7 +172,8 @@ def run_db_update(args):
         manifest = pipeline.load_engine_manifest(args.engine_manifest, args.directory,
                                                  conflicts=bool(args.engine_path))
         results = engines.update_databases(args.cache_dir, args.directory, engine_paths=dict(args.engine_path),
-                                           policy=policy, manifest=manifest)
+                                           policy=policy, manifest=manifest,
+                                           untrusted=rawreports.roots(None, runner.detect_platform().workspace))
     except (engines.EngineError, OSError, ValueError) as exc:
         return fail("db update", exc)
     return 2 if any(status != "updated" for _, status, _ in results) else 0
