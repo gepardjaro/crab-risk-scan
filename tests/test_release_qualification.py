@@ -270,6 +270,30 @@ class ReleaseEvidenceTests(unittest.TestCase):
                 with self.assertRaisesRegex(release_evidence.EvidenceError, "SHA256SUMS"):
                     release_evidence.verify(release, repository=REPOSITORY, tag=TAG, commit=COMMIT)
 
+    def test_public_assets_must_match_the_attested_files(self):
+        self.assemble()
+        self.assemble("public")
+        release, public = self.tmp / "release", self.tmp / "public"
+        release_evidence.verify(public, repository=REPOSITORY, tag=TAG, commit=COMMIT, same_as=release)
+        # A self-consistent replacement set passes the internal checks but not the comparison.
+        (self.dist / self.wheel).write_bytes(b"replaced wheel")
+        hashes = dict(self.hashes, **{self.wheel: hashlib.sha256(b"replaced wheel").hexdigest()})
+        (public / self.wheel).write_bytes(b"replaced wheel")
+        (public / "SHA256SUMS").write_text(release_evidence.sums_text(hashes))
+        manifest = json.loads((public / self.manifest).read_text())
+        manifest["distributions"][self.wheel]["sha256"] = hashes[self.wheel]
+        (public / self.manifest).write_text(release_evidence.canonical(manifest))
+        release_evidence.verify(public, repository=REPOSITORY, tag=TAG, commit=COMMIT)
+        with self.assertRaisesRegex(release_evidence.EvidenceError, "differs from the attested file"):
+            release_evidence.verify(public, repository=REPOSITORY, tag=TAG, commit=COMMIT, same_as=release)
+
+    def test_hostile_json_fails_with_a_fixed_reason(self):
+        for text in ("[" * 100000, "1" * 5000, '[{"verificationResult": {"signature": [1], "statement": {}}}]'):
+            path = self.tmp / "result.json"
+            path.write_text(text)
+            with self.subTest(text=text[:20]), self.assertRaises(release_evidence.EvidenceError):
+                release_evidence.check_attestation(path, repository=REPOSITORY, tag=TAG, commit=COMMIT, sha256="e" * 64)
+
     def test_diagnostics_do_not_echo_file_contents(self):
         self.assemble()
         release = self.tmp / "release"

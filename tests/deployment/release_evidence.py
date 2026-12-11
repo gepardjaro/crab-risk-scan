@@ -66,7 +66,8 @@ def file_sha256(path, limit=LARGE):
 def load(path, limit=SMALL):
     try:
         return json.loads(regular(path, limit).read_bytes())
-    except (UnicodeDecodeError, json.JSONDecodeError):
+    except (ValueError, RecursionError):
+        # Covers invalid UTF-8 and JSON, oversized integers and excessive nesting.
         raise EvidenceError(f"unreadable JSON: {path.name}") from None
 
 
@@ -185,8 +186,11 @@ def assemble(dist, refs, evidence, output, *, repository, tag, commit, run_id):
     return manifest
 
 
-def verify(directory, *, repository, tag, commit):
-    """Check a downloaded set of release assets against the expected source identity."""
+def verify(directory, *, repository, tag, commit, same_as=None):
+    """Check a downloaded set of release assets against the expected source identity.
+
+    With `same_as`, every asset must also be byte-identical to the file of that name there (the attested set).
+    """
     version = identity(repository, tag, commit)
     wheel, sdist, manifest_name = names(version)
     require({path.name for path in directory.iterdir()} == {wheel, sdist, SUMS, manifest_name},
@@ -211,6 +215,10 @@ def verify(directory, *, repository, tag, commit):
         require(file_sha256(directory / name) == sums[name], f"SHA-256 differs from the release evidence: {name}")
     require(regular(directory / manifest_name, SMALL).read_text(encoding="ascii", errors="replace") == canonical(manifest),
             "release manifest is not in canonical form")
+    if same_as is not None:
+        for name in (wheel, sdist, SUMS, manifest_name):
+            require(file_sha256(directory / name) == file_sha256(same_as / name),
+                    f"release asset differs from the attested file: {name}")
     return manifest
 
 
@@ -228,7 +236,8 @@ def check_attestation(path, *, repository, tag, commit, sha256):
     for result in results:
         verified = result.get("verificationResult") if isinstance(result, dict) else None
         require(isinstance(verified, dict), "malformed attestation result")
-        certificate = (verified.get("signature") or {}).get("certificate")
+        signature = verified.get("signature")
+        certificate = signature.get("certificate") if isinstance(signature, dict) else None
         statement = verified.get("statement")
         require(isinstance(certificate, dict) and isinstance(statement, dict), "malformed attestation result")
         for key, value in expected.items():
@@ -283,6 +292,7 @@ def main(argv=None):
 
     check = commands.add_parser("verify", parents=[common], help="verify downloaded release assets")
     check.add_argument("directory", type=Path)
+    check.add_argument("--same-as", type=Path, help="require byte-identical files in this directory")
 
     attestation = commands.add_parser("check-attestation", parents=[common], help="check gh attestation verify JSON")
     attestation.add_argument("result", type=Path)
@@ -300,7 +310,7 @@ def main(argv=None):
             assemble(args.dist, args.refs, args.evidence, args.output, repository=args.repository, tag=args.tag,
                      commit=args.commit, run_id=args.run_id)
         elif args.command == "verify":
-            verify(args.directory, repository=args.repository, tag=args.tag, commit=args.commit)
+            verify(args.directory, repository=args.repository, tag=args.tag, commit=args.commit, same_as=args.same_as)
         elif args.command == "check-attestation":
             check_attestation(args.result, repository=args.repository, tag=args.tag, commit=args.commit,
                               sha256=args.sha256)
