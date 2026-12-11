@@ -13,7 +13,7 @@ from datetime import date, datetime, time, timedelta
 from pathlib import Path
 from urllib.parse import unquote_to_bytes, urlsplit
 
-from sqlalchemy import and_, case, delete, exists, func, not_, or_, select, update
+from sqlalchemy import and_, case, delete, func, not_, or_, select, update
 
 from .. import engines as engine_registry
 from ..evidence import CREDENTIAL_RULES, exception_eligible
@@ -495,10 +495,16 @@ def validate_exception(fingerprint, body):
 def check_exception_applies(db, project_id, fingerprint):
     """Reject an exception no stored finding of the project can take: every finding carrying `fingerprint`
     is a credential finding without a credential identity. The check reads the scans stored when it runs,
-    so a fingerprint that no stored finding carries yet is accepted."""
+    so a fingerprint that no stored finding carries yet is accepted.
+
+    One finding settles the usual case. Only when it cannot take an exception are the eligible findings of the
+    fingerprint counted: an EXISTS on them lets PostgreSQL expect an early match for a frequent fingerprint and
+    read the whole table when there is none."""
     match = (Finding.project_id == project_id, Finding.fingerprint == fingerprint)
-    stored, eligible = db.execute(select(exists().where(*match), exists().where(*match, eligible_clause()))).one()
-    if stored and not eligible:
+    first = db.execute(select(eligible_clause()).where(*match).limit(1)).first()
+    if first is None or first[0]:
+        return
+    if not db.scalar(select(func.count()).where(*match, eligible_clause())):
         raise ApiError(422, "exceptions do not apply to credential findings without a credential identity")
 
 
