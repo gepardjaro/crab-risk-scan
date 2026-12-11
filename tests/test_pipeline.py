@@ -134,7 +134,9 @@ class ScanPathTests(Folder):
         self.symlink(second, first)
         flags = ("--engines", "none")
         self.assert_refused(first, "scan target is a symbolic link. Pass the real directory", *flags)
-        self.assert_refused(first / "repo", "cannot inspect scan target", *flags)
+        # lstat reports a missing child on Windows and ELOOP on POSIX when a parent is a loop.
+        message = "scan target does not exist" if os.name == "nt" else "cannot inspect scan target"
+        self.assert_refused(first / "repo", message, *flags)
         for engines in ("none", "gitleaks"):
             self.assert_refused(DEMO, "--cache-dir: unsafe engine cache path",
                                 "--engines", engines, "--cache-dir", first)
