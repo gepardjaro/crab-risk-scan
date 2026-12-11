@@ -222,3 +222,17 @@ Record the exact emitted ID, trigger, default severity, limitations and positive
 ### Image secret review
 
 `CRAB-IMGSEC-private-key`, `CRAB-IMGSEC-github-token`, `CRAB-IMGSEC-aws-access-key` and `CRAB-IMGSEC-credential-assignment` are high-severity review signals (CWE-798). They are opt-in and retain only image digest, detector and redacted coordinates. See `image_secrets.py` and `tests/test_image_secrets.py` for positive, corrected and whiteout fixtures. Encoded, encrypted and unrecognized credentials are not detected by this initial pack.
+
+
+### Image signature and provenance policy
+
+Enabled only by `--image-trust-policy`, for required checks of each verified archive image (container category, no checkout path, fingerprint of rule and image digest):
+
+| Rule | Severity | CWE | Trigger |
+|---|---|---|---|
+| `crab/CRAB-IMGTRUST-001` | medium | CWE-345 | Required signature `not_satisfied`: no bound signature evidence (`missing`) or only unsigned evidence |
+| `crab/CRAB-IMGTRUST-002` | high | CWE-347 | Required signature `not_satisfied` with invalid evidence: `signature_invalid`, `verification_failed` or `signer_not_allowed` |
+| `crab/CRAB-IMGTRUST-003` | medium | CWE-345 | Required provenance `not_satisfied`: none bound, or only unsigned BuildKit statements (`unsigned_only`) |
+| `crab/CRAB-IMGTRUST-004` | high | CWE-347 | Required provenance `not_satisfied` with invalid evidence, including `builder_denied` on a valid signed statement |
+
+Each finding carries `image_trust {check, outcome, reason}`. Undetermined checks are errors, not findings. See `image_trust.py` and `tests/test_image_trust.py` for valid, wrong-digest, untrusted-signer, tampered and missing-trust fixtures.

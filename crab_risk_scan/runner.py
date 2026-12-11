@@ -447,6 +447,12 @@ def summary_lines(report, *, exit_code, output_dir=None, upload=None):
             if base := image.get("base"):
                 lines.append(f"Base image {plain(base['expected_digest'])}: {plain(base['status'])}"
                              + (f" ({plain(base['reason'])})" if base.get("reason") else f"; {base['prefix_layers']} inherited layers"))
+            if trust := image.get("trust"):
+                # Fixed outcome and reason tokens only; never identities, builders or statements.
+                checks = [f"{name} {plain(trust[name]['outcome'])}"
+                          + (f" ({plain(trust[name]['reason'])})" if trust[name].get("reason") else "")
+                          for name in ("signature", "provenance") if name in trust]
+                lines.append(f"Image trust: {plain(trust['verdict'])}; " + ", ".join(checks))
     for row in report.get("image_inventories") or ():
         label = f"Image inventory {plain(row.get('image_digest'))} ({plain(row.get('platform'))}): "
         if row.get("status") == "complete":
@@ -895,7 +901,7 @@ def add_cli(subparsers):
 
 def run_ci(args):
     """`crab-risk-scan ci` handler."""
-    from . import pipeline, reachability
+    from . import image_trust, pipeline, reachability
     from .integrity import IntegrityError
 
     for stream in (sys.stdout, sys.stderr):
@@ -930,7 +936,7 @@ def run_ci(args):
         # The whole checkout is untrusted in CI, not only the scanned subdirectory.
         parser.error(reachability.MESSAGE)
     try:
-        options = pipeline.options_from_args(args, ci_workspace=platform.workspace)
+        options = pipeline.options_from_args(args, workspace=platform.workspace)
     except IntegrityError as exc:
         # Strict mode was requested but cannot be honoured: record why, like any scan without a report.
         print(f"error: {plain(str(exc))}", file=sys.stderr)
@@ -939,6 +945,10 @@ def run_ci(args):
         return 2
     except ValueError as exc:
         parser.error(str(exc))
+    trust = options.image_trust_policy
+    if trust is not None and platform.workspace and trust.inside(platform.workspace):
+        # The trust policy and the material it names are operator files; the whole checkout is untrusted in CI.
+        parser.error(image_trust.MESSAGE)
     try:
         result = pipeline.execute(options)
     except (OSError, ValueError) as exc:

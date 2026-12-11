@@ -3,11 +3,13 @@ import copy
 import io
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
 import threading
 import unittest
+import uuid
 from datetime import timedelta
 from pathlib import Path
 from unittest import mock
@@ -1788,6 +1790,139 @@ class PathSourceTests(ServerCase):
             self.assertFalse(safety.contained(os.path.normpath("/elsewhere/demo"), [alias]))
 
 
+class UnidentifiedCredentialTests(ServerCase):
+    """#104: no exception applies to a credential finding without a credential identity, so every summary counts it
+    as open, as the findings list and report downloads do. Project keys are unique per test, so the PostgreSQL
+    subclass can share one database."""
+
+    def setUp(self):
+        super().setUp()
+        self.key = self.unique_project("other")
+
+    def unique_project(self, prefix):
+        key = f"{prefix}-{uuid.uuid4().hex[:12]}"
+        self.project(key, prefix.title())
+        return key
+
+    @staticmethod
+    def keyless(branch="main"):
+        """The fixture with the credential identity of its Gitleaks finding removed, and that finding's fingerprint."""
+        report = fixture()
+        report["branch"] = branch
+        secret = next(f for f in report["findings"] if f["category"] == "secrets")
+        secret.pop("credential_identity")
+        return report, secret["fingerprint"]
+
+    def tallies(self, scan):
+        """Counts, categories, open total and suppressed total of a scan, taken from its findings list."""
+        listed = self.ok("GET", f"/scans/{scan}/findings?status=open&page_size=100")
+        counts, categories = service.zero_counts()
+        for item in listed["items"]:
+            counts[item["severity"]] += 1
+            categories[item["category"]] += 1
+        suppressed = self.ok("GET", f"/scans/{scan}/findings?status=suppressed")["total"]
+        return counts, categories, listed["total"], suppressed
+
+    @staticmethod
+    def summary(item):
+        return item["counts"], item["categories"], item["total"], item["suppressed"]
+
+    def test_summaries_count_unidentified_credentials_as_open(self):
+        report, secret = self.keyless()
+        bandit = next(f for f in report["findings"] if f["producer"] == "bandit")
+        embedded = {"status": "accepted", "reason": "Synthetic placeholder.", "reviewer": "dev"}
+        for fp, identity in (("d" * 64, {}), ("e" * 64, {"credential_identity": "hmac-sha256-v1"})):
+            # Bandit B105 is a credential rule outside `secrets`; the report embeds its own exception.
+            password = dict(bandit, rule="B105", cwe=["CWE-259"], fingerprint=fp, suppressed=True,
+                            exception=embedded, **identity)
+            password.pop("help_uri", None)
+            report["findings"].append(password)
+        # Recorded before any scan of the project carried the fingerprint, so the API accepted it.
+        self.ok("PUT", f"/projects/{self.key}/exceptions/{secret}", json={"status": "accepted", "reason": "Rotated"})
+        self.ok("PATCH", f"/projects/{self.key}", json={"default_branch": "main"})
+        main = self.upload(self.key, report=report)
+        listed = {item["fingerprint"]: item for item in self.ok("GET", f"/scans/{main['id']}/findings")["items"]}
+        self.assertEqual([(listed[fp]["suppressed"], listed[fp]["exception"]) for fp in (secret, "d" * 64)],
+                         [(False, None)] * 2)
+        downloaded = self.call("GET", f"/scans/{main['id']}/report?format=json").json()
+        flags = {f["fingerprint"]: f["suppressed"] for f in downloaded["findings"]}
+        self.assertEqual([flags[fp] for fp in (secret, "d" * 64, "e" * 64)], [False, False, True])
+        # A later scan of another branch, without one critical finding, is the latest scan but not the posture scan.
+        cve = next(f["fingerprint"] for f in report["findings"] if f["rule"] == "CVE-2099-0001")
+        feature = self.upload(self.key, report=dict(report, branch="feature",
+                                                    findings=[f for f in report["findings"] if f["fingerprint"] != cve]))
+        expected = {scan["id"]: self.tallies(scan["id"]) for scan in (main, feature)}
+        self.assertEqual([expected[scan["id"]][0]["critical"] for scan in (main, feature)], [3, 2])
+        for scan in (main, feature):
+            self.assertEqual(self.summary(scan), expected[scan["id"]])
+            self.assertEqual(self.summary(self.ok("GET", f"/scans/{scan['id']}")), expected[scan["id"]])
+        dashboard = self.ok("GET", f"/projects/{self.key}/dashboard")
+        for view in (self.ok("GET", f"/projects/{self.key}"), dashboard):
+            self.assertEqual((view["latest_scan"]["id"], view["posture_scan"]["id"]), (feature["id"], main["id"]))
+            self.assertEqual((self.summary(view["latest_scan"]), self.summary(view["posture_scan"])),
+                             (expected[feature["id"]], expected[main["id"]]))
+        # Dashboard counts and the trend follow the posture scan.
+        counts, categories = expected[main["id"]][:2]
+        self.assertEqual((dashboard["counts"], dashboard["categories"], dashboard["trend"][-1]["counts"]),
+                         (counts, categories, counts))
+        self.assertEqual({scan["id"]: self.summary(scan) for scan in dashboard["recent_scans"]}, expected)
+        compared = self.ok("GET", f"/scans/{feature['id']}/compare?base={main['id']}")
+        self.assertEqual((self.summary(compared["base"]), self.summary(compared["head"])),
+                         (expected[main["id"]], expected[feature["id"]]))
+
+    def test_exception_put_rejects_unidentified_credentials(self):
+        # The keyed fixture in another project does not let the exception apply here.
+        self.upload(self.unique_project("demo"))
+        report, secret = self.keyless()
+        path, body = f"/projects/{self.key}/exceptions/{secret}", {"status": "accepted", "reason": "Rotated"}
+        self.ok("PUT", path, json=body)
+        self.upload(self.key, report=report)
+        # Every finding of the project with the fingerprint lacks an identity.
+        # The stored exception can no longer be changed, but stays listed, exported and deletable.
+        response = self.call("PUT", path, json=dict(body, expires="2999-01-01"))
+        self.assertEqual(response.status_code, 422, response.text)
+        self.assertEqual(response.json()["detail"],
+                         "exceptions do not apply to credential findings without a credential identity")
+        listed = self.ok("GET", f"/projects/{self.key}/exceptions")["items"]
+        self.assertEqual([(e["fingerprint"], e["expires"]) for e in listed], [(secret, None)])
+        exported = self.ok("GET", f"/projects/{self.key}/exceptions/export")["exceptions"]
+        self.assertEqual([e["fingerprint"] for e in exported], [secret])
+        self.assertEqual(self.call("DELETE", path).status_code, 204)
+        self.assertEqual(self.call("PUT", path, json=body).status_code, 422)
+        self.assertEqual(self.ok("GET", f"/projects/{self.key}/exceptions")["total"], 0)
+        # One keyed occurrence in any scan of the project, here on another branch, lets the exception apply.
+        keyed = fixture()
+        keyed["branch"] = "feature"
+        self.upload(self.key, report=keyed)
+        self.assertEqual(self.ok("PUT", path, json=body)["fingerprint"], secret)
+
+    def test_history_review_is_the_project_exception_on_tracking_entries(self):
+        # Normal scans derive keyed and keyless fingerprints differently; reusing an uploaded fingerprint stores both
+        # identities under one, keyed on `main` and keyless on `feature`.
+        keyed = self.upload(self.key)["id"]
+        report, secret = self.keyless(branch="feature")
+        keyless = self.upload(self.key, report=report)["id"]
+        self.ok("PUT", f"/projects/{self.key}/remediation-policy", json={"windows": {"critical": 30}})
+        self.ok("PUT", f"/projects/{self.key}/exceptions/{secret}", json={"status": "accepted", "reason": "Rotated"})
+        history = self.ok("GET", f"/projects/{self.key}/findings/{secret}")
+        review = history["review"]
+        self.assertEqual((review["status"], review["reason"]), ("accepted", "Rotated"))
+        # Both entries show the project exception, but only the stable one is suppressed and counts as reviewed.
+        self.assertEqual(sorted((e["stream"]["branch"], e["identity"], e["review"]) for e in history["streams"]),
+                         [("feature", "tracking", review), ("main", "stable", review)])
+        items = [self.ok("GET", f"/scans/{scan}/findings?category=secrets")["items"] for scan in (keyed, keyless)]
+        self.assertEqual([[(i["fingerprint"], i["status"], i["exception"] is not None) for i in rows] for rows in items],
+                         [[(secret, "suppressed", True)], [(secret, "open", False)]])
+        deadlines = {row["stream"]["branch"]: row["remediation"]["state"]
+                     for row in self.ok("GET", f"/projects/{self.key}/remediation")["items"] if row["fingerprint"] == secret}
+        self.assertEqual(deadlines, {"main": "reviewed", "feature": "insufficient_history"})
+
+
+@unittest.skipUnless(os.environ.get("CRAB_TEST_POSTGRES"), "requires a disposable PostgreSQL database")
+class PostgresUnidentifiedCredentialTests(UnidentifiedCredentialTests):
+    settings_overrides = {"database_url": os.environ.get("CRAB_TEST_POSTGRES")}
+
+
 @unittest.skipUnless(os.environ.get("CRAB_TEST_POSTGRES"), "requires a disposable PostgreSQL database")
 class ConcurrentCompletionTests(ServerCase):
     settings_overrides = {"database_url": os.environ.get("CRAB_TEST_POSTGRES")}
@@ -2043,6 +2178,170 @@ class TokenFileTests(ServerCase):
             admin.create_token(self.settings, "uncommitted", ["worker"], output_file=target)
         self.assertFalse(target.exists())
         self.assertEqual([name for name in self.token_names() if name in {"linked", "unwritten", "uncommitted"}], [])
+
+
+class SqliteStorageTests(unittest.TestCase):
+    """The SQLite data directory and database files are private and are not reached through planted links."""
+
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        self.addCleanup(temp.cleanup)
+        # The real path, so that a symbolic link in the temporary directory's own ancestors does not count.
+        self.base = Path(os.path.realpath(temp.name))
+        self.addCleanup(os.chdir, os.getcwd())
+        os.chdir(self.base)
+
+    def open_database(self, url):
+        from crab_risk_scan.server.db import initialize, make_engine
+
+        engine = make_engine(url)
+        self.addCleanup(engine.dispose)
+        initialize(engine)
+        return engine
+
+    def outside(self):
+        """A directory beside the working directory: the test that plants a link must not write into it."""
+        outside = self.base.parent / f"{self.base.name}-outside"
+        outside.mkdir()
+        self.addCleanup(shutil.rmtree, outside, ignore_errors=True)
+        return outside
+
+    def link(self, target, link):
+        try:
+            os.symlink(target, link, target_is_directory=True)
+        except OSError:
+            self.skipTest("cannot create symbolic links here")
+
+    @unittest.skipIf(os.name == "nt", "POSIX permissions")
+    def test_new_data_directory_and_database_files_are_private(self):
+        previous = os.umask(0o022)
+        self.addCleanup(os.umask, previous)
+        (self.base / "d").mkdir(mode=0o755)
+        os.chmod(self.base / "d", 0o755)
+        engine = self.open_database("sqlite:///d/sub/crab.db")
+        with engine.begin() as connection:
+            connection.exec_driver_sql("SELECT COUNT(*) FROM users")
+        modes = {name: os.stat(self.base / name).st_mode & 0o777
+                 for name in ("d", "d/sub", "d/sub/crab.db", "d/sub/crab.db-wal", "d/sub/crab.db-shm")}
+        self.assertEqual(modes, {"d": 0o755, "d/sub": 0o700, "d/sub/crab.db": 0o600,
+                                 "d/sub/crab.db-wal": 0o600, "d/sub/crab.db-shm": 0o600})
+
+    @unittest.skipIf(os.name == "nt", "POSIX permissions")
+    def test_existing_database_keeps_its_permissions(self):
+        database = self.base / "crab.db"
+        database.touch()
+        os.chmod(database, 0o640)
+        with self.assertLogs("crab_risk_scan.server", "WARNING") as logs:
+            self.open_database(f"sqlite:///{database.as_posix()}")
+        self.assertEqual(os.stat(database).st_mode & 0o777, 0o640)
+        self.assertIn("accessible to other accounts: crab.db", logs.output[0])
+        self.assertIn("chmod 600", logs.output[0])
+
+    @unittest.skipIf(os.name == "nt", "POSIX permissions")
+    def test_private_database_starts_without_a_warning(self):
+        database = self.base / "crab.db"
+        database.touch()
+        os.chmod(database, 0o600)
+        with self.assertNoLogs("crab_risk_scan.server", "WARNING"):
+            self.open_database(f"sqlite:///{database.as_posix()}")
+
+    @unittest.skipUnless(hasattr(os, "O_PATH"), "parents need read permission without O_PATH")
+    def test_parents_need_only_search_permission(self):
+        # Meaningful only for a non-root account: root bypasses directory permissions.
+        locked = self.base / "locked"
+        (locked / "open").mkdir(parents=True)
+        os.chmod(locked, 0o300)
+        self.addCleanup(os.chmod, locked, 0o700)
+        self.open_database("sqlite:///locked/open/data/crab.db")
+        self.assertTrue((locked / "open" / "data" / "crab.db").exists())
+
+    def test_links_and_non_files_are_refused(self):
+        outside = self.outside()
+        self.link(outside, self.base / "data")
+        (self.base / "real").mkdir()
+        (self.base / "real" / "crab.db").mkdir()
+        for url in ("sqlite:///data/crab.db", "sqlite:///data/sub/crab.db", "sqlite:///real/crab.db"):
+            with self.subTest(url=url), self.assertRaisesRegex(RuntimeError, "cannot prepare the SQLite database"):
+                self.open_database(url)
+        with self.assertRaisesRegex(RuntimeError, "inside the working directory"):
+            self.open_database("sqlite:///data/crab.db")
+        if os.name != "nt":
+            os.symlink(outside / "crab.db", self.base / "real" / "linked.db")
+            with self.assertRaisesRegex(RuntimeError, "not a regular file"):
+                self.open_database("sqlite:///real/linked.db")
+            for suffix in ("-wal", "-shm", "-journal"):
+                with self.subTest(suffix=suffix):
+                    os.symlink(outside / "victim", self.base / "real" / f"companion.db{suffix}")
+                    with self.assertRaisesRegex(RuntimeError, f"companion.db{suffix}: exists and is not a regular"):
+                        self.open_database("sqlite:///real/companion.db")
+                    os.unlink(self.base / "real" / f"companion.db{suffix}")
+        self.assertEqual(list(outside.iterdir()), [])
+
+    def test_companions_without_their_database_are_refused(self):
+        (self.base / "data").mkdir()
+        (self.base / "data" / "crab.db-wal").write_bytes(b"stale")
+        with self.assertRaisesRegex(RuntimeError, "crab.db-wal exist without crab.db; remove them"):
+            self.open_database("sqlite:///data/crab.db")
+        self.assertFalse((self.base / "data" / "crab.db").exists())
+        (self.base / "data" / "crab.db-wal").unlink()
+        self.open_database("sqlite:///data/crab.db")
+
+    def test_uri_databases_are_left_to_sqlite(self):
+        from crab_risk_scan.server import db
+
+        for value, expected in ((None, False), ("0", False), ("false", False), ("t", True), ("Y", True),
+                                ("1", True), (("0", "1"), True), ("maybe", True)):
+            with self.subTest(value=value):
+                self.assertIs(db._uri_mode(value), expected)
+        target = self.base / "uri" / "crab.db"
+        target.parent.mkdir()
+        self.open_database(f"sqlite:///file:{target.as_posix()}?uri=t")
+        self.assertTrue(target.exists())
+        self.assertEqual(sorted(path.name for path in self.base.iterdir()), ["uri"])
+
+    def test_database_locations(self):
+        from crab_risk_scan.reports.files import UnsafeOutputError
+        from crab_risk_scan.server.db import _sqlite_location
+
+        cases = [("//srv/crab/crab.db", False, ("/srv/crab/crab.db", True)),
+                 ("data/crab.db", False, ("data/crab.db", True)),
+                 ("C:/crab/crab.db", True, ("C:\\crab\\crab.db", True)),
+                 ("\\\\?\\C:\\crab\\crab.db", True, ("C:\\crab\\crab.db", True)),
+                 ("\\\\?\\UNC\\nas\\share\\crab.db", True, ("\\\\nas\\share\\crab.db", False)),
+                 ("//nas/share/crab.db", True, ("\\\\nas\\share\\crab.db", False))]
+        for database, windows, expected in cases:
+            with self.subTest(database=database):
+                self.assertEqual(_sqlite_location(database, windows), expected)
+        for database in ("\\\\.\\pipe\\crab.db", "\\\\?\\Volume{0}\\crab.db"):
+            with self.subTest(database=database), self.assertRaisesRegex(UnsafeOutputError, "device path"):
+                _sqlite_location(database, True)
+
+    def test_network_data_directory_is_created_without_link_checks(self):
+        from crab_risk_scan.server import db
+
+        target = self.base / "share" / "crab" / "crab.db"
+        with mock.patch.object(db, "_sqlite_location", return_value=(str(target), False)), \
+                mock.patch.object(db, "checked_parent", side_effect=AssertionError("link checks ran")):
+            self.open_database(f"sqlite:///{target.as_posix()}")
+        self.assertTrue(target.exists())
+        if os.name != "nt":
+            self.assertEqual(os.stat(target.parent).st_mode & 0o777, 0o700)
+        (self.base / "other").mkdir()
+        (self.base / "other" / "crab.db").mkdir()
+        other = self.base / "other" / "crab.db"
+        with mock.patch.object(db, "_sqlite_location", return_value=(str(other), False)), \
+                self.assertRaisesRegex(RuntimeError, "not a regular file"):
+            self.open_database(f"sqlite:///{other.as_posix()}")
+
+    def test_admin_reports_an_unsafe_database_path(self):
+        from crab_risk_scan.server import admin
+
+        outside = self.outside()
+        self.link(outside, self.base / "data")
+        settings = Settings(database_url="sqlite:///data/x/crab.db", data_dir=Path("data/x"))
+        with self.assertRaisesRegex(admin.AdminError, "link"):
+            admin.list_tokens(settings)
+        self.assertEqual(list(outside.iterdir()), [])
 
 
 if __name__ == "__main__":

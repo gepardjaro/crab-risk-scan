@@ -1088,8 +1088,8 @@ class CacheLinkTests(Folder):
         with self.assertRaises(engines.EngineError):
             engines.checked_cache_dir(self.link, scanned, untrusted=(workspace,))
         with self.assertRaisesRegex(ValueError, "--cache-dir"):
-            pipeline.options_from_args(self.parse(scanned, "--cache-dir", self.link), ci_workspace=workspace)
-        options = pipeline.options_from_args(self.parse(scanned, "--cache-dir", self.outside), ci_workspace=workspace)
+            pipeline.options_from_args(self.parse(scanned, "--cache-dir", self.link), workspace=workspace)
+        options = pipeline.options_from_args(self.parse(scanned, "--cache-dir", self.outside), workspace=workspace)
         self.assertEqual(options.ci_workspace, workspace)
 
     def parse(self, *argv):

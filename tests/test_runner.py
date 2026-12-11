@@ -543,6 +543,36 @@ class CommandLine(unittest.TestCase):
         self.assertEqual(insecure.returncode, 2)
         self.assertIn("must use https", insecure.stderr)
 
+    def test_ci_scan_of_a_subdirectory_checks_links_elsewhere_in_the_checkout(self):
+        # The whole checkout is untrusted in CI: --cache-dir and --keep-raw are both refused when they pass
+        # through a link the checkout holds outside the scanned subdirectory.
+        with tempfile.TemporaryDirectory() as folder:
+            base = Path(folder).resolve()
+            workspace, outside = base / "checkout", base / "outside"
+            (workspace / "service").mkdir(parents=True)
+            (workspace / "service" / "app.py").write_text("print(1)\n", encoding="utf-8")
+            outside.mkdir()
+            try:
+                (workspace / "cache").symlink_to(outside, target_is_directory=True)
+                (workspace / "debug").symlink_to(outside, target_is_directory=True)
+            except OSError:
+                self.skipTest("symbolic links are not available")
+            environ = clean_environ(**(GITHUB | {"GITHUB_WORKSPACE": str(workspace)}))
+            scanned = workspace / "service"
+            cache = self.run_ci(scanned, "--cache-dir", workspace / "cache", "--output-dir", base / "results-1",
+                                environ=environ)
+            self.assertEqual(cache.returncode, 2, cache.stderr)
+            self.assertIn("--cache-dir: unsafe engine cache", cache.stderr)
+            raw = self.run_ci(scanned, "--cache-dir", base / "cache", "--keep-raw", workspace / "debug" / "raw",
+                              "--output-dir", base / "results-2", environ=environ)
+            self.assertEqual(raw.returncode, 2, raw.stderr)
+            self.assertIn("--keep-raw", raw.stderr)
+            self.assertEqual(list(outside.iterdir()), [])
+            accepted = self.run_ci(scanned, "--cache-dir", base / "cache", "--keep-raw", base / "raw",
+                                   "--output-dir", base / "results-3", environ=environ)
+            self.assertIn(accepted.returncode, (0, 1), accepted.stderr)
+            self.assertTrue((base / "results-3" / "report.json").is_file())
+
     def test_end_to_end_on_github(self):
         with tempfile.TemporaryDirectory() as folder:
             folder = Path(folder)

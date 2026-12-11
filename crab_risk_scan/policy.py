@@ -20,7 +20,8 @@ STATUSES = ("accepted", "false_positive", "not_affected")
 JUSTIFICATIONS = ("code_not_present", "code_not_reachable", "requires_configuration", "requires_dependency",
                   "requires_environment", "protected_by_compiler", "protected_at_runtime",
                   "protected_at_perimeter", "protected_by_mitigating_control")
-GATES = ("secrets", "malicious", "kev", "epss", "licenses", "max", "image_origin", "image_eol", "image_secrets")
+GATES = ("secrets", "malicious", "kev", "epss", "licenses", "max", "image_origin", "image_eol", "image_secrets",
+         "image_trust")
 RULE_KEY = re.compile(r"[\w@.+:~^!-]{1,256}/[\w@.+:/~^!-]{1,256}", re.ASCII)
 FINGERPRINT = re.compile(r"[0-9a-f]{64}")
 DATE = re.compile(r"\d{4}-\d{2}-\d{2}")
@@ -54,7 +55,8 @@ class Policy:
     new_only: bool = False
     include_review: bool = True
     gates: dict = field(default_factory=lambda: {"secrets": True, "malicious": True, "kev": True, "epss": None,
-                                                 "licenses": True, "max": {}, "image_origin": {}, "image_eol": False, "image_secrets": None})
+                                                 "licenses": True, "max": {}, "image_origin": {}, "image_eol": False, "image_secrets": None,
+                                                 "image_trust": False})
     disabled: frozenset = frozenset()
     severity: dict = field(default_factory=dict)
     deny: frozenset = frozenset()
@@ -109,7 +111,7 @@ def parse_policy(doc):
         result.include_review = boolean(doc["include_review"], reason, "include_review")
     gates = doc.get("gates", {})
     only_keys(gates, GATES, reason, "gates")
-    for name in ("secrets", "malicious", "kev", "licenses", "image_eol", "image_secrets"):
+    for name in ("secrets", "malicious", "kev", "licenses", "image_eol", "image_secrets", "image_trust"):
         if name in gates:
             result.gates[name] = boolean(gates[name], reason, "gates." + name)
     if "epss" in gates:
@@ -468,7 +470,8 @@ def evaluate(report, *, policy=None, exceptions=None, fail_on=None, new_since=No
     # Comparison gate errors are not scan evidence. Recompute them below.
     errors[:] = [error for error in errors if error not in (
         {"reason": "image_baseline_unverified"}, {"reason": "rendered_compose_baseline_unverified"},
-        {"reason": "runtime_bench_baseline_unverified"}, {"reason": "image_secret_coverage_missing"})]
+        {"reason": "runtime_bench_baseline_unverified"}, {"reason": "image_secret_coverage_missing"},
+        {"reason": "image_trust_coverage_missing"})]
     today = today or date.today()
     previous = report.get("policy") or {}
     rules = Policy()
@@ -669,6 +672,14 @@ def evaluate(report, *, policy=None, exceptions=None, fail_on=None, new_since=No
             errors.append({"reason": "image_eol_coverage_missing"})
         if count := statuses.count("eol"):
             violations.append({"gate": "image_eol", "count": count})
+    # Counts images whose trust verdict is not_satisfied, whatever fail_on, exceptions or disabled rules do to
+    # the CRAB-IMGTRUST findings. An image without a determinate verdict is missing coverage.
+    if gates["image_trust"]:
+        verdicts = [row.get("trust", {}).get("verdict") for row in report.get("image_archives", [])]
+        if not verdicts or any(verdict not in ("satisfied", "not_satisfied") for verdict in verdicts):
+            errors.append({"reason": "image_trust_coverage_missing"})
+        if count := verdicts.count("not_satisfied"):
+            violations.append({"gate": "image_trust", "count": count})
     for origin in ORIGINS:
         if origin in gates["image_origin"]:
             limit = LEVELS.index(gates["image_origin"][origin])

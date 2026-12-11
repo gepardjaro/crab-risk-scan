@@ -66,7 +66,14 @@ export default function Exceptions() {
                     <td>{formatDate(item.updated_at)}</td>
                     <Can allowed={canMaintain}>
                       <td className="row-actions">
-                        <button type="button" className="btn" onClick={() => setEditing(item)}>
+                        <button
+                          type="button"
+                          className="btn"
+                          onClick={() => {
+                            setNotice("");
+                            setEditing(item);
+                          }}
+                        >
                           Edit
                         </button>
                         <button

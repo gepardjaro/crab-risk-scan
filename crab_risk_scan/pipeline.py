@@ -18,7 +18,7 @@ from .compose import (DEFAULT_ADMIN_PORTS, ComposeSettings, inspect_compose, is_
 from .evidence import INVALID, LEVELS, flow_path, network_path, token
 from .image_config import ImageArchiveError, iter_platforms, prepare_image
 from . import dockerfile_build as build_checks
-from . import image_comparison, image_lifecycle, image_reference_policy, image_secrets
+from . import image_comparison, image_lifecycle, image_reference_policy, image_secrets, image_trust
 from .image_provenance import DIGEST as IMAGE_DIGEST, base_evidence
 from .image_targets import Inventory, parse_platform
 from .jinja import inspect_jinja
@@ -73,7 +73,7 @@ class ScanOptions:
     kev: Path | None = None
     offline: bool = True
     cache_dir: Path | None = None
-    # The CI checkout root (`ci`): a cache path may not pass through a link inside it.
+    # The CI checkout root (`ci`, see rawreports.roots): a cache path may not pass through a link inside it.
     ci_workspace: Path | None = None
     engine_paths: dict[str, Path] = field(default_factory=dict)
     engine_timeout: int = 900
@@ -95,8 +95,13 @@ class ScanOptions:
     engine_manifest: integrity.Manifest | None = None
     ownership: "ownership.Settings | None" = None  # quoted: the field name shadows the module in the class body
     keep_raw: Path | None = None
+    # Untrusted directories for the --keep-raw path checks (rawreports.roots); empty means the scanned directory.
+    keep_raw_roots: tuple = ()
     runtime_bench: tuple | None = None
     image_reference_policy: Path | None = None
+    # Loaded image_trust.Policy (options_from_args or image_trust.load) and the local bundle files it evaluates.
+    image_trust_policy: "image_trust.Policy | None" = None
+    image_trust_bundles: list[Path] = field(default_factory=list)
     image_lifecycle: Path | None = None
     image_secrets: bool = False
     dockerfile_build: bool = False
@@ -466,6 +471,12 @@ def add_scan_arguments(parser):
                         help="trusted offline OS lifecycle snapshot outside the checkout")
     parser.add_argument("--image-reference-policy", type=Path, metavar="FILE",
                         help="trusted offline image reference policy JSON outside the checkout")
+    parser.add_argument("--image-trust-policy", type=Path, metavar="FILE",
+                        help="trusted offline image signature and provenance policy JSON outside the checkout "
+                             "(requires the image-trust extra and --image-archive)")
+    parser.add_argument("--image-trust-bundle", type=Path, action="append", default=[], metavar="FILE",
+                        help="local Sigstore bundle to verify against --image-trust-policy (repeatable, at most "
+                             f"{image_trust.MAX_BUNDLES}); nothing is fetched")
     parser.add_argument("--discover-images", action="store_true",
                         help="require local archive coverage for all discovered image references")
     parser.add_argument("--compose-rendered", type=Path, metavar="FILE",
@@ -616,9 +627,14 @@ def dependency_graphs(pairs):
     return graphs
 
 
-def options_from_args(args, *, ci_workspace=None):
-    """Convert parsed scan arguments. Raises ValueError for inconsistent options."""
+def options_from_args(args, *, workspace=None):
+    """Convert parsed scan arguments. Raises ValueError for inconsistent options.
+
+    `workspace` is the CI checkout root (`ci` only): --keep-raw must stay outside it, and links inside it are
+    refused on the --keep-raw and cache paths, as for the report outputs."""
     directory = args.directory
+    # The checkout root as the keep-raw checks see it: not the filesystem root or the home directory.
+    checkout = next(iter(rawreports.roots(None, workspace)), None)
     if args.image_archive and len(args.image_archive) > 16:
         raise ValueError("at most 16 image archives are supported")
     archives = args.image_archive or []
@@ -658,7 +674,7 @@ def options_from_args(args, *, ci_workspace=None):
     if args.cache_dir:
         # Check the path as spelled before resolving it: a link in the checkout could lead the cache elsewhere.
         try:
-            cache = engines.checked_cache_dir(args.cache_dir, directory, untrusted=(ci_workspace,))
+            cache = engines.checked_cache_dir(args.cache_dir, directory, untrusted=(checkout,))
         except engines.EngineError as exc:
             raise ValueError(f"--cache-dir: {exc}") from None
         if cache.is_relative_to(directory.resolve()):
@@ -666,10 +682,20 @@ def options_from_args(args, *, ci_workspace=None):
     graphs = dependency_graphs(getattr(args, "dependency_graph", None) or [])
     symbols = getattr(args, "advisory_symbols", None)
     symbols = reachability.load(symbols, directory) if symbols is not None else None
+    trust, bundles = getattr(args, "image_trust_policy", None), getattr(args, "image_trust_bundle", None) or []
+    if bundles and trust is None:
+        raise ValueError("--image-trust-bundle requires --image-trust-policy")
+    if trust is not None:
+        if not archives:
+            raise ValueError("--image-trust-policy requires at least one local image archive")
+        if not image_trust.available():
+            raise ValueError(image_trust.EXTRA_MESSAGE)
+        trust = image_trust.load(trust, directory)
     keep_raw = getattr(args, "keep_raw", None)
     if keep_raw is not None:
         keep_raw = rawreports.validate(keep_raw, directory, output_dir=getattr(args, "output_dir", None),
-                                       cache_dir=args.cache_dir or engines.default_cache_dir(), engines=selection)
+                                       cache_dir=args.cache_dir or engines.default_cache_dir(), engines=selection,
+                                       workspace=workspace)
     policy = netpolicy.load(args.network_policy)
     if not args.offline:
         policy.require_engine_network("--online")
@@ -681,16 +707,18 @@ def options_from_args(args, *, ci_workspace=None):
         discover_images=args.discover_images, image_sbom=args.image_sbom,
         image_sbom_formats=sorted({"cyclonedx-json", *image_sbom_format}) if per_image else [],
         image_reference_policy=args.image_reference_policy, image_lifecycle=args.image_lifecycle,
+        image_trust_policy=trust, image_trust_bundles=list(bundles),
         image_secrets=args.image_secrets, dockerfile_build=args.dockerfile_build_checks,
         inventory=args.inventory, sbom_formats=_sbom_formats(args, per_image), policy=args.policy,
         exceptions=args.exceptions, fail_on=args.fail_on, new_since=args.new_since, epss=args.epss,
-        kev=args.kev, offline=args.offline, cache_dir=args.cache_dir, ci_workspace=ci_workspace, engine_paths=paths,
+        kev=args.kev, offline=args.offline, cache_dir=args.cache_dir, ci_workspace=checkout, engine_paths=paths,
         engine_timeout=args.engine_timeout, mojo_grammar=grammar, network_policy=policy,
         compose=ComposeSettings(args.compose_hardening, args.compose_admin_ports),
         compose_rendered=args.compose_rendered,
         compose_metadata=rendered_compose.settings(args.compose_rendered, args.compose_deployment,
                                                    args.compose_profile, args.compose_provenance),
         ownership=ownership_settings(args), keep_raw=keep_raw,
+        keep_raw_roots=rawreports.roots(directory, workspace) if keep_raw is not None else (),
         runtime_bench=runtime_bench.settings(getattr(args, "docker_bench", []),
             getattr(args, "docker_bench_target", None), getattr(args, "docker_bench_expect", None),
             getattr(args, "docker_bench_max_age", 30), directory),
@@ -741,7 +769,7 @@ def _platform_archive(options, work, local, inputs, ordinal, path, budget, lifec
     reasons = set()
     try:
         with closing(iter_platforms(path, options.image_platforms, selector=options.image_select, limit=budget,
-                                    child=child)) as entries:
+                                    child=child, attestations=options.image_trust_policy is not None)) as entries:
             for entry in entries:
                 local.setdefault("image_platforms", []).append(entry.as_dict(ordinal))
                 if (entry.index_digest and entry.image_digest and entry.status != "scanned"
@@ -770,6 +798,9 @@ def _archive_image(options, work, local, inputs, ordinal, image, output, probe, 
     key = image.digest, image.platform
     if key in unique:
         unique[key].tags.update(image.tags)
+        if image.attestations is not None and unique[key].attestations is not None:
+            # Before the duplicate is dropped: the trust evidence of every parent index that listed the digest.
+            unique[key].attestations.merge(image.attestations)
         for previous in local.get("image_archives", []):
             if previous.get("image_digest") == image.digest and previous.get("platform") == image.platform:
                 previous["repository_names"] = image_comparison.names(unique[key].tags)
@@ -907,7 +938,7 @@ def _complete_inventory(entry, image, documents, state):
     return None
 
 
-def _archives(options, work, local, images, inputs, image_state=None):
+def _archives(options, work, local, images, inputs, image_state=None, trust=None):
     scope = local["container_coverage"]["image-config"]
     paths = options.image_archive or []
     if isinstance(paths, Path):
@@ -930,7 +961,8 @@ def _archives(options, work, local, images, inputs, image_state=None):
         probe = image_lifecycle.OSProbe() if lifecycle else None
         secret_probe = image_secrets.SecretProbe() if options.image_secrets else None
         observer = image_secrets.Observers(probe, secret_probe) if probe or secret_probe else None
-        image, error = prepare_image(path, selector=options.image_select, output=output, observer=observer)
+        image, error = prepare_image(path, selector=options.image_select, output=output, observer=observer,
+                                     attestations=trust is not None)
         if error:
             if output:
                 output.unlink(missing_ok=True)
@@ -951,6 +983,10 @@ def _archives(options, work, local, images, inputs, image_state=None):
     if options.discover_images:
         for status in sorted({row["status"] for row in targets} - {"matched"}):
             local["errors"].append({"producer": "crab", "reason": "image_" + status})
+    if trust is not None:
+        rows = {(row["image_digest"], row["platform"]): row
+                for row in local.get("image_archives", []) if "image_digest" in row}
+        image_trust.assess(trust, [(rows[key], image) for key, image in unique.items()], local)
     return next(iter(unique.values()), None)
 
 
@@ -960,8 +996,9 @@ def execute(options):
     Raises netpolicy.PolicyError or PolicyDenied (both ValueError) before any engine starts when
     the network policy is invalid or refuses an online scan. Raises plain ValueError with a fixed message,
     before any engine starts, for --image-secrets, --image-lifecycle or --image-platform without a local
-    archive, for inconsistent image platform requests and for an invalid or untrusted lifecycle or image
-    reference policy file, and for image_sbom_formats without image_sbom and an archive or combined with
+    archive and for inconsistent image platform requests, for an invalid or untrusted lifecycle or image
+    reference policy file, for an image trust policy without an archive, for bundles without that policy and
+    for unreadable bundles, and for image_sbom_formats without image_sbom and an archive or combined with
     sbom_formats or inventory. May also raise OSError, for example when the temporary filesystem is full;
     with keep_raw, an exception raised while engines, archives, SBOMs or collection run carries `raw_error`
     (a rawreports token or None). Callers show only a plain ValueError's message to users, and only the
@@ -993,6 +1030,15 @@ def execute(options):
         image_reference_policy.load(options.image_reference_policy, options.directory)
     if not options.offline:
         (options.network_policy or netpolicy.load()).require_engine_network("--online")
+    trust = None
+    if options.image_trust_policy is not None:
+        if not options.image_archive:
+            raise ValueError("--image-trust-policy requires at least one local image archive")
+        # Each bundle is read and verified once, offline, before any engine starts.
+        trust = image_trust.Evidence.verify(options.image_trust_policy,
+                                            image_trust.read_bundles(options.image_trust_bundles))
+    elif options.image_trust_bundles:
+        raise ValueError("--image-trust-bundle requires --image-trust-policy")
     root = options.directory
     images = Inventory()
     local = scan(root, grammar=options.mojo_grammar, strict=options.engines == "all",
@@ -1010,7 +1056,7 @@ def execute(options):
         work = Path(work)
         inputs = []
         try:
-            report = _run(options, root, work, local, images, inputs, inventory, sboms, image_state)
+            report = _run(options, root, work, local, images, inputs, inventory, sboms, image_state, trust)
         except BaseException as exc:
             if options.keep_raw:
                 # A scan that raised is the one worth debugging; the caller reads the token from the exception.
@@ -1025,16 +1071,17 @@ def execute(options):
 def _keep(options, inputs, revision):
     """rawreports.keep, which must never replace the scan's result or exception."""
     try:
-        return rawreports.keep(options.keep_raw, inputs, revision)
-    except OSError:
+        return rawreports.keep(options.keep_raw, inputs, revision,
+                               untrusted=options.keep_raw_roots or rawreports.roots(options.directory))
+    except (OSError, ValueError):
         return "write_failed"
 
 
-def _run(options, root, work, local, images, inputs, inventory, sboms, image_state=None):
+def _run(options, root, work, local, images, inputs, inventory, sboms, image_state=None, trust=None):
     """Engines, archives, SBOM and collect() inside the private work folder. Appends to `inputs` and `sboms`."""
     if not local["errors"] or local["errors"][0]["reason"] != "expected_directory":
         engines.run_engines(options, work, omit_image=bool(options.image_archive and not options.image), into=inputs)
-        archive = _archives(options, work, local, images, inputs, image_state)
+        archive = _archives(options, work, local, images, inputs, image_state, trust)
         if options.sbom_formats and (not options.image_sbom or archive is not None):
             try:
                 sboms.update(generate(root, options.engine_paths.get("syft"), options.sbom_formats,

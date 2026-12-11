@@ -135,4 +135,6 @@ Image reference policy (opt-in): evaluates static Dockerfile FROM/external COPY 
 
 Image secret review (opt-in): verified regular file content, image configuration and history, including observed deleted/overwritten layer content. Separate coverage is reported; file/aggregate bounds, unknown metadata and unsupported layer formats never establish complete coverage. Does not follow symlinks or decode arbitrary nested archives.
 
+Image signature and provenance policy (opt-in, `image-trust` extra): verifies local Sigstore bundles offline against an operator trusted root and pinned keys and reads BuildKit provenance from verified OCI archives, per image digest. `container_coverage["image-trust"]` counts evaluated images, findings, undetermined reasons and `unbound` bundles (evidence for no scanned image). Docker save archives, missing trust material and unsupported bundles are undetermined, never satisfied. No revocation, TUF refresh or registry lookup; key bundles' log entries are not verified.
+
 [Fixture and integration tests](../tests/) · [Producer formats, parsing dependencies and examples](integrations.md) · [Open gaps](roadmap.md#later) · [Release evidence](release-0.3.0.md) · [SARIF specification](https://docs.oasis-open.org/sarif/sarif/v2.1.0/sarif-v2.1.0.html)

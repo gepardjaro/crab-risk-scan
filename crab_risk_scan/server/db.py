@@ -1,4 +1,8 @@
 """SQLAlchemy 2 persistence: SQLite by default, PostgreSQL through postgresql+psycopg:// URLs."""
+import logging
+import os
+import re
+import stat
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -8,6 +12,9 @@ from sqlalchemy.engine import make_url
 from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, sessionmaker
 from sqlalchemy.schema import CreateIndex
+from sqlalchemy.util import asbool
+
+from ..reports.files import UnsafeOutputError, checked_parent, existing_file, normalize
 
 SCHEMA_VERSION = 4
 
@@ -280,14 +287,142 @@ class Schedule(Base):
     updated_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, onupdate=utcnow)
 
 
+class StorageError(RuntimeError):
+    """The SQLite database location is unsafe or cannot be prepared."""
+
+
+log = logging.getLogger("crab_risk_scan.server")
+# Files SQLite keeps beside the database: WAL mode uses -wal and -shm, a rollback journal -journal.
+COMPANIONS = ("-wal", "-shm", "-journal")
+# Diagnostics name the only untrusted directory for the server: its working directory.
+WORKING_DIRECTORY = "the working directory"
+
+
+def _uri_mode(value):
+    """Whether SQLAlchemy's pysqlite dialect opens the database as an SQLite URI (its `uri` query flag)."""
+    if value is None:
+        return False
+    try:
+        return asbool(value)
+    except ValueError:
+        return True  # SQLAlchemy rejects the URL when it connects; leave the path alone.
+
+
+def _sqlite_location(database, windows=None):
+    r"""The path CRAB prepares for `database`, and whether the link checks apply to it.
+
+    POSIX `//dir` is `/dir`. On Windows, `\\?\C:\dir` is `C:\dir` and `\\?\UNC\server\share` is
+    `\\server\share`. A UNC path is the operator's own choice (a checkout cannot name one in a relative
+    data directory), so it is created without the link checks, which refuse network paths. Device paths
+    are refused.
+    """
+    windows = os.name == "nt" if windows is None else windows
+    text = str(database)
+    if not windows:
+        return ("/" + text.lstrip("/") if text.startswith("//") else text), True
+    text = text.replace("/", "\\")
+    if text[:8].upper() == "\\\\?\\UNC\\":
+        text = "\\\\" + text[8:]
+    elif text.startswith("\\\\?\\") and re.match(r"[A-Za-z]:\\", text[4:]):
+        text = text[4:]
+    if text.startswith(("\\\\?\\", "\\\\.\\")):
+        raise UnsafeOutputError(f"{database}: is a device path", "path")
+    return text, not text.startswith("\\\\")
+
+
+class _PlainParent:
+    """An operator-chosen network directory, addressed by path (no link checks)."""
+
+    def __init__(self, path):
+        self.path = path
+
+    def file(self, name):
+        """The lstat result of a regular file, None if absent; refuses links and other file types."""
+        try:
+            st = os.lstat(self.path / name)
+        except FileNotFoundError:
+            return None
+        if (stat.S_ISLNK(st.st_mode) or getattr(st, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+                or not stat.S_ISREG(st.st_mode)):
+            raise UnsafeOutputError(f"{self.path / name}: exists and is not a regular file", "not_regular_file")
+        return st
+
+
+def _plain_directories(directory):
+    """Create the missing components of an operator-chosen network directory, each with mode 0700."""
+    missing = []
+    while not directory.exists() and directory.parent != directory:
+        missing.append(directory)
+        directory = directory.parent
+    for path in reversed(missing):
+        try:
+            os.mkdir(path, 0o700)
+        except FileExistsError:
+            pass
+
+
+def _check_database(file, target, existing):
+    """Refuse linked companions, and companions left without their database; report exposed files.
+
+    `file(name)` returns the lstat result of a regular file in the database directory or None.
+    """
+    found = {suffix: file(target.name + suffix) for suffix in COMPANIONS}
+    if existing is None and any(found.values()):
+        # Another instance may have created the database meanwhile; otherwise these files are stale and
+        # SQLite would replay a stale journal into the new database.
+        existing = file(target.name)
+        if existing is None:
+            names = ", ".join(target.name + suffix for suffix, st in found.items() if st)
+            raise UnsafeOutputError(f"{target.parent}: {names} exist without {target.name}; remove them")
+    if os.name == "nt":
+        return []
+    files = [(target.name, existing)] + [(target.name + suffix, st) for suffix, st in found.items()]
+    return [name for name, st in files if st is not None and st.st_mode & 0o077]
+
+
+def _prepare_sqlite(database):
+    """Create the database's directory and, on POSIX, the database file itself, privately and without links.
+
+    Missing directories are created with mode 0700 and existing ones keep their permissions; links follow the
+    report output rules (crab_risk_scan.reports.files). A missing database file is created empty with mode
+    0600 before SQLite opens it: SQLite gives the -wal and -shm files the database file's permissions. An
+    existing file keeps its permissions. On Windows SQLite creates the file, which inherits the directory's ACL.
+    Returns the names of existing database files that other accounts can access (POSIX).
+    """
+    location, checked = _sqlite_location(database)
+    if not checked:
+        target = Path(os.path.abspath(location))
+        _plain_directories(target.parent)
+        parent = _PlainParent(target.parent)
+        return _check_database(parent.file, target, parent.file(target.name))
+    target = normalize(location)
+    with checked_parent(target, label=WORKING_DIRECTORY) as parent:
+        existing = existing_file(parent, target.name, target)
+        exposed = _check_database(lambda name: existing_file(parent, name, target.with_name(name)), target, existing)
+        if existing is None and os.name != "nt":
+            try:
+                os.close(parent.create(target.name))
+            except FileExistsError:
+                pass  # Another instance created it first.
+            existing_file(parent, target.name, target)
+        return exposed
+
+
 def make_engine(url):
     """Create an engine. SQLite gets WAL, foreign keys, a busy timeout and immediate transactions
     so that read-then-write sequences (claims, schedule enqueues) serialize instead of failing."""
     parsed = make_url(url)
     if parsed.get_backend_name() != "sqlite":
         return create_engine(url, pool_pre_ping=True)
-    if parsed.database and parsed.database != ":memory:":
-        Path(parsed.database).parent.mkdir(parents=True, exist_ok=True)
+    if parsed.database and parsed.database != ":memory:" and not _uri_mode(parsed.query.get("uri")):
+        try:
+            exposed = _prepare_sqlite(parsed.database)
+        except (UnsafeOutputError, OSError) as exc:
+            reason = exc if isinstance(exc, UnsafeOutputError) else (exc.strerror or type(exc).__name__)
+            raise StorageError(f"cannot prepare the SQLite database: {reason}") from None
+        if exposed:
+            log.warning("SQLite database files are accessible to other accounts: %s. Stop the server and run "
+                        "chmod 600 on them; see 'SQLite data directory' in docs/server.md.", ", ".join(exposed))
     engine = create_engine(url, connect_args={"check_same_thread": False, "timeout": 30})
 
     @event.listens_for(engine, "connect")
