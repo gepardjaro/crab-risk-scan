@@ -96,9 +96,12 @@ def _operator_folder(path):
 
 
 def roots(directory, workspace=None):
-    """The untrusted directories of the keep-raw path checks: the scanned directory and the CI workspace.
+    """The untrusted directories of the keep-raw path checks: the scanned directory and the CI workspace,
+    unless the workspace is the filesystem root or the home directory, as for the working directory.
 
     The working directory is always added by the checks themselves."""
+    if workspace is not None and _operator_folder(workspace):
+        workspace = None
     return tuple(path for path in (directory, workspace) if path is not None)
 
 
@@ -115,6 +118,7 @@ def validate(path, directory, *, output_dir=None, cache_dir=None, engines="auto"
         raise ValueError("--keep-raw requires an existing parent directory")
     if workspace is not None and _operator_folder(workspace):
         workspace = None
+    untrusted = roots(directory, workspace)
     for base, label in ((directory, "the scanned directory"), (output_dir, "--output-dir"),
                         (cache_dir, "the engine cache"), (workspace, "the CI workspace")):
         if base is not None and _overlaps(absolute, base):
@@ -125,7 +129,7 @@ def validate(path, directory, *, output_dir=None, cache_dir=None, engines="auto"
     except UnsafeOutputError:
         raise ValueError("--keep-raw must be a local path") from None
     try:
-        with checked_parent(target, untrusted=roots(directory, workspace), create=False) as parent:
+        with checked_parent(target, untrusted=untrusted, create=False) as parent:
             exists = parent.lstat(target.name) is not None
     except UnsafeOutputError:
         raise ValueError("--keep-raw must not pass through a link or junction inside the scanned directory, the CI "
