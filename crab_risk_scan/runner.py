@@ -927,16 +927,15 @@ def run_ci(args):
     args.revision = args.revision or platform.revision
     args.branch = args.branch or platform.branch
     args.repository = args.repository or platform.repository
-    if (args.ownership_root is None and (args.service_map or args.codeowners) and platform.workspace
-            and Path(args.directory).resolve().is_relative_to(Path(platform.workspace).resolve())):
-        # Monorepo jobs scan a subdirectory; CODEOWNERS and service paths are relative to the checkout.
-        args.ownership_root = Path(platform.workspace)
     symbols = getattr(args, "advisory_symbols", None)
     if symbols is not None and platform.workspace and reachability.inside(symbols, platform.workspace):
         # The whole checkout is untrusted in CI, not only the scanned subdirectory.
         parser.error(reachability.MESSAGE)
     try:
         options = pipeline.options_from_args(args, workspace=platform.workspace)
+    except pipeline.ScanPathError as exc:
+        print(f"crab-risk-scan ci: error: {exc}", file=sys.stderr)
+        return 2
     except IntegrityError as exc:
         # Strict mode was requested but cannot be honoured: record why, like any scan without a report.
         print(f"error: {plain(str(exc))}", file=sys.stderr)

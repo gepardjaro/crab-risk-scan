@@ -39,14 +39,14 @@ class OptionTests(Folder):
     def test_defaults(self):
         with mock.patch.object(netpolicy, "system_policy_path", return_value=None), \
                 mock.patch.dict(os.environ, {netpolicy.ENVIRONMENT: ""}):
-            options = pipeline.options_from_args(parse("repo"))
-        self.assertEqual(options, ScanOptions(Path("repo"), network_policy=netpolicy.NO_POLICY))
+            options = pipeline.options_from_args(parse(self.base))
+        self.assertEqual(options, ScanOptions(self.base, network_policy=netpolicy.NO_POLICY))
         self.assertTrue(options.offline)
         self.assertEqual(options.engine_timeout, 900)
 
     def test_full_surface(self):
         engine = self.base / "bin" / "gitleaks"
-        args = parse("repo", "--engines", "bandit,gitleaks", "--trivy", "t.json", "--bandit", "b.json",
+        args = parse(DEMO, "--engines", "bandit,gitleaks", "--trivy", "t.json", "--bandit", "b.json",
                      "--sarif", "s.sarif", "--trivy-image", "i.json", "--run-manifest", "run.json",
                      "--revision", "abc123", "--branch", "feature/x", "--repository", "https://example.test/r",
                      "--image", "app:1", "--policy", "p.json", "--exceptions", "e.json", "--fail-on", "none",
@@ -67,10 +67,10 @@ class OptionTests(Folder):
         self.assertEqual(args.format, "markdown")
 
     def test_sbom_formats(self):
-        self.assertEqual(pipeline.options_from_args(parse("repo", "--sbom")).sbom_formats, ["cyclonedx-json"])
-        options = pipeline.options_from_args(parse("repo", "--output", "x.spdx.json", "--output", "r.json"))
+        self.assertEqual(pipeline.options_from_args(parse(DEMO, "--sbom")).sbom_formats, ["cyclonedx-json"])
+        options = pipeline.options_from_args(parse(DEMO, "--output", "x.spdx.json", "--output", "r.json"))
         self.assertEqual(options.sbom_formats, ["cyclonedx-json", "spdx-json"])
-        options = pipeline.options_from_args(parse("repo", "--output", "bom.cdx.json"))
+        options = pipeline.options_from_args(parse(DEMO, "--output", "bom.cdx.json"))
         self.assertEqual(options.sbom_formats, ["cyclonedx-json"])
         with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
             parse("repo", "--sbom", "--inventory", "bom.json")
@@ -96,6 +96,37 @@ class OptionTests(Folder):
         for argv in inconsistent:
             with self.subTest(argv=argv), self.assertRaises(ValueError):
                 pipeline.options_from_args(parse(*argv))
+
+
+class ScanPathTests(Folder):
+    def assert_refused(self, target, message, *flags, env=None):
+        single, out = self.base / "single.json", self.base / "out"
+        for command in ("scan", "ci"):
+            with self.subTest(command=command, target=target, flags=flags):
+                run = cli(command, target, *flags, "--output", single, "--output-dir", out, env=env)
+                self.assertEqual((run.returncode, run.stdout), (2, ""), run.stderr)
+                self.assertEqual(run.stderr, f"crab-risk-scan {command}: error: {message}\n")
+                self.assertFalse(single.exists())
+                self.assertFalse(out.exists())
+
+    def symlink(self, link, target):
+        try:
+            link.symlink_to(target, target_is_directory=True)
+        except (OSError, NotImplementedError):
+            self.skipTest("symbolic links are not available")
+
+    def test_missing_and_file_targets_do_not_produce_reports(self):
+        target = self.base / "private_canary"
+        self.assert_refused(target, "scan target does not exist", "--engines", "all", "--sbom")
+        target.write_text("x = 1\n")
+        self.assert_refused(target, "scan target is not a directory", "--engines", "all", "--sbom")
+
+    def test_symlink_target_with_or_without_trailing_separator(self):
+        alias = self.base / "alias"
+        self.symlink(alias, DEMO)
+        for target in (str(alias), str(alias) + os.sep):
+            self.assert_refused(target, "scan target is a symbolic link. Pass the real directory",
+                                "--engines", "all", "--sbom")
 
 
 class ExecuteTests(Folder):

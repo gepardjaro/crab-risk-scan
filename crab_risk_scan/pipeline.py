@@ -430,7 +430,7 @@ def add_output_arguments(parser):
 
 def add_scan_arguments(parser):
     """Register every `scan` flag. The runner and workers reuse this parser surface."""
-    parser.add_argument("directory", type=Path, help="local repository snapshot")
+    parser.add_argument("directory", type=Path, help="existing repository directory (use its real path for a symlink)")
     parser.add_argument("--engines", default="auto", metavar="auto|all|none|NAME[,NAME]",
                         help="engines to run (default auto: installed engines whose file types are present); "
                              "osv is accepted for osv-scanner")
@@ -585,7 +585,27 @@ def _sbom_formats(args, per_image=False):
     return sorted(formats)
 
 
-def ownership_settings(args):
+class ScanPathError(ValueError):
+    """A fixed diagnostic for an invalid scan path, safe to show without the full command usage."""
+
+
+def _check_scan_directory(directory):
+    # Inspect the final component before resolving any options relative to the checkout.
+    try:
+        mode = directory.lstat().st_mode
+    except FileNotFoundError:
+        raise ScanPathError("scan target does not exist") from None
+    except NotADirectoryError:
+        raise ScanPathError("scan target is not a directory") from None
+    except OSError:
+        raise ScanPathError("cannot inspect scan target") from None
+    if stat.S_ISLNK(mode):
+        raise ScanPathError("scan target is a symbolic link. Pass the real directory")
+    if not stat.S_ISDIR(mode):
+        raise ScanPathError("scan target is not a directory")
+
+
+def ownership_settings(args, *, workspace=None):
     """Ownership inputs from --service-map, --codeowners and --ownership-root, or None when not requested."""
     service_map, codeowners, root = args.service_map, args.codeowners, args.ownership_root
     if service_map is None and codeowners is None:
@@ -593,7 +613,12 @@ def ownership_settings(args):
             raise ValueError("--ownership-root requires --service-map or --codeowners")
         return None
     directory = args.directory.resolve()
-    root = (root or args.directory).resolve()
+    if root is None and workspace:
+        # A CI job may scan one service but use ownership paths relative to the whole checkout.
+        checkout = Path(workspace).resolve()
+        if directory.is_relative_to(checkout):
+            root = checkout
+    root = root.resolve() if root is not None else directory
     try:
         relative = directory.relative_to(root)
     except ValueError:
@@ -633,6 +658,7 @@ def options_from_args(args, *, workspace=None):
     `workspace` is the CI checkout root (`ci` only): --keep-raw must stay outside it, and links inside it are
     refused on the --keep-raw and cache paths, as for the report outputs."""
     directory = args.directory
+    _check_scan_directory(directory)
     # The checkout root as the keep-raw checks see it: not the filesystem root or the home directory.
     checkout = next(iter(rawreports.roots(None, workspace)), None)
     if args.image_archive and len(args.image_archive) > 16:
@@ -717,7 +743,7 @@ def options_from_args(args, *, workspace=None):
         compose_rendered=args.compose_rendered,
         compose_metadata=rendered_compose.settings(args.compose_rendered, args.compose_deployment,
                                                    args.compose_profile, args.compose_provenance),
-        ownership=ownership_settings(args), keep_raw=keep_raw,
+        ownership=ownership_settings(args, workspace=workspace), keep_raw=keep_raw,
         keep_raw_roots=rawreports.roots(directory, workspace) if keep_raw is not None else (),
         runtime_bench=runtime_bench.settings(getattr(args, "docker_bench", []),
             getattr(args, "docker_bench_target", None), getattr(args, "docker_bench_expect", None),
