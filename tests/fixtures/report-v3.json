@@ -435,7 +435,7 @@
         "status": "accepted",
         "reason": "Word splitting is intended for the flag list.",
         "reviewer": "security-team",
-        "expires": "2027-03-31",
+        "expires": "2099-12-31",
         "ticket": "SEC-42"
       }
     },
