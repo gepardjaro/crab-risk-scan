@@ -8,14 +8,15 @@ Supported: npm `package-lock.json` and `npm-shrinkwrap.json` with lockfileVersio
 Copies of one npm name@version in several node_modules folders count as one package with several paths; one
 Cargo name@version from two sources stays `ambiguous_component`.
 """
-import fnmatch
 import hashlib
 import json
+import posixpath
 import re
 import tomllib
 from collections import defaultdict
 from itertools import accumulate
 from pathlib import PurePosixPath
+from urllib.parse import unquote_plus, urlsplit
 
 from .. import ownership
 from ..evidence import INVALID, array, flow_path, mapping, package_url, reject_constant
@@ -25,13 +26,11 @@ ROOT_REF = "."
 MAX_KEY = 4096
 # Folders probed by npm module lookups in one lockfile; deep install locations make each lookup expensive.
 MAX_LOOKUP_STEPS = 1 << 19
-MAX_WORKSPACE_PATTERNS = 1024
-MAX_WORKSPACE_PATTERN = 256
-# Characters compared while matching link targets against the root's workspace patterns.
-MAX_WORKSPACE_STEPS = 1 << 22
 NPM_LOCKFILES = ("package-lock.json", "npm-shrinkwrap.json")
 CARGO_LOCKFILES = ("Cargo.lock",)
 SUPPORTED = NPM_LOCKFILES + CARGO_LOCKFILES
+# The query fields that name a git reference; as in Cargo, the last one wins and `ref` is a branch.
+GIT_REFERENCE = re.compile(r"(?:^|&)(branch|ref|tag|rev)(?:=([^&]*))?(?=&|$)")
 
 
 class Unsupported(ValueError):
@@ -130,71 +129,39 @@ def _link_target(packages, entry):
     return target
 
 
-def _workspace_patterns(declared):
-    """The root's workspace patterns, in order, from a list or `{"packages": [...]}`: (negated, segments), where
-    each segment is `**`, a literal folder name or a compiled pattern for one folder name."""
-    if isinstance(declared, dict):
-        declared = declared.get("packages")
-    if declared is None:
-        return []
-    declared = array(declared)
-    if len(declared) > MAX_WORKSPACE_PATTERNS:
-        raise ValueError("lockfile workspace limit")
-    compiled, patterns = {}, []
-    for pattern in declared:
-        if not isinstance(pattern, str) or len(pattern) > MAX_WORKSPACE_PATTERN:
-            raise ValueError("invalid lockfile workspace")
-        bangs = len(pattern) - len(pattern.lstrip("!"))
-        # As in @npmcli/map-workspaces: an odd number of leading `!` excludes, and leading `/` is ignored.
-        segments = []
-        for part in pattern[bangs:].lstrip("/").split("/"):
-            if part in ("", "."):
-                continue
-            if part != "**" and any(c in part for c in "*?["):
-                if part not in compiled:
-                    compiled[part] = re.compile(fnmatch.translate(part)).match
-                segments.append((part, compiled[part]))
-            else:
-                segments.append((part, None))
-        if segments:
-            patterns.append((bangs % 2 == 1, segments))
-    return patterns
+def _file_target(key, spec):
+    """The folder that a `file:` or `link:` spec declared by the package at `key` points to, or None."""
+    if not isinstance(spec, str):
+        return None
+    for prefix in ("file:", "link:"):
+        if spec.startswith(prefix):
+            return posixpath.normpath(posixpath.join(key, spec[len(prefix):].replace("\\", "/")))
+    return None
 
 
-def _segment_matches(segment, part, spend):
-    pattern, match = segment
-    if match is None:
-        return pattern == part
-    # Like glob without `dot`, a wildcard does not match a hidden folder.
-    if part.startswith(".") and not pattern.startswith("."):
-        return False
-    spend(len(pattern) + len(part))
-    return match(part) is not None
+def _workspaces(packages):
+    """The folders that the root depends on as workspaces: the targets of the links in the root's node_modules.
 
-
-def _glob_matches(segments, parts, spend):
-    """True when the folder `parts` matches the glob `segments`: `*`, `?` and `[...]` within one folder name,
-    `**` for any number of folders."""
-    spend((len(segments) + 1) * (len(parts) + 1))
-    reach = [True] + [False] * len(parts)  # reach[j]: the segments so far match the first j folders
-    for segment in segments:
-        if segment[0] == "**":
-            for j in range(1, len(parts) + 1):
-                reach[j] = reach[j] or (reach[j - 1] and not parts[j - 1].startswith("."))
-        else:
-            reach = [False] + [reach[j - 1] and _segment_matches(segment, parts[j - 1], spend)
-                               for j in range(1, len(parts) + 1)]
-    return reach[-1]
-
-
-def _is_workspace(patterns, folder, spend):
-    """True when the last of the root's workspace patterns that matches `folder` includes it."""
-    parts = folder.split("/")
-    included = False
-    for negated, segments in patterns:
-        if included == negated and _glob_matches(segments, parts, spend):
-            included = not negated
-    return included
+    npm records workspaces only in the root's `workspaces` patterns and as these links. It also links there the
+    `file:` dependencies of workspaces, which are not dependencies of the root. Instead of matching the patterns
+    (globs, braces, negations), a link target counts as a workspace unless a package other than the root
+    declares a `file:` or `link:` dependency under the link's name that leads to it.
+    """
+    links = {}
+    for key, entry in packages.items():
+        if entry.get("link") is True and key.rfind("node_modules/") == 0:
+            target = _link_target(packages, entry)
+            if target:
+                links[key[len("node_modules/"):]] = target
+    declared = set()
+    for key, entry in packages.items():
+        if not key:
+            continue
+        for field in ("dependencies", "optionalDependencies", "peerDependencies", "devDependencies"):
+            for name, spec in entry.get(field, {}).items():
+                if name in links and _file_target(key, spec) == links[name]:
+                    declared.add(name)
+    return {target for name, target in links.items() if name not in declared}
 
 
 def npm_document(raw, manifest):
@@ -239,24 +206,47 @@ def npm_document(raw, manifest):
             target = _lookup(packages, folders, name, spend)
             if target and target != key:
                 children.add(_ref(target))
-    patterns = _workspace_patterns(root.get("workspaces"))
-    if patterns:
-        spend = _meter(MAX_WORKSPACE_STEPS, "lockfile workspace limit")
-        # npm records workspaces only in the root's `workspaces` patterns and as links in the root's node_modules
-        # to folders inside the root; like npm, the root depends on each linked folder that the patterns match.
-        # Other links there, such as a workspace's `file:` dependency, are not dependencies of the root.
-        for key, entry in packages.items():
-            if entry.get("link") is True and key.rfind("node_modules/") == 0:
-                target = _link_target(packages, entry)
-                if (target and not _installed(target) and target.split("/", 1)[0] != ".."
-                        and _is_workspace(patterns, target, spend)):
-                    edges[ROOT_REF].add(_ref(target))
+    if isinstance(root.get("workspaces"), (list, dict)):
+        edges[ROOT_REF].update(_ref(target) for target in _workspaces(packages))
     name = root.get("name") if isinstance(root.get("name"), str) and root["name"].strip() else None
     version = root.get("version") if name and isinstance(root.get("version"), str) else None
     return _document(name or PurePosixPath(manifest).name, version, components, edges)
 
 
 # Cargo ----------------------------------------------------------------------------------------------------
+
+def _canonical_url(url):
+    """A URL as Cargo's CanonicalUrl compares it: without one trailing `/` or a `.git` suffix, and on github.com
+    with the https scheme and a lower-case path."""
+    try:
+        parts = urlsplit(url)
+        host = parts.hostname
+    except ValueError:
+        return url
+    scheme, path = parts.scheme.lower(), parts.path
+    if path.endswith("/"):
+        path = path[:-1]
+    if host == "github.com":
+        scheme, path = "https", path.lower()
+    if path.endswith(".git"):
+        path = path[:-4]
+    return scheme, parts.netloc.lower(), path, parts.query
+
+
+def _source_key(source):
+    """A Cargo source as SourceId equality compares it: kind and canonical URL, and for git the branch, tag or
+    revision, but not the commit. No reference is the default branch, which Cargo equates with `master`: version 1
+    and 2 lockfiles write `branch=master` in the package's source but not in dependency strings."""
+    kind, plus, url = source.partition("+")
+    if not plus:
+        return source
+    if kind != "git":
+        return kind, _canonical_url(url)
+    url, _, query = url.partition("?")
+    found = GIT_REFERENCE.findall(query)
+    key, value = found[-1] if found else ("branch", "master")
+    return kind, _canonical_url(url), ("branch" if key == "ref" else key, unquote_plus(value))
+
 
 def cargo_document(raw, manifest):
     doc = tomllib.loads(raw.decode("utf-8-sig"))
@@ -279,8 +269,10 @@ def cargo_document(raw, manifest):
         by_name[item[0]].append(item)
         by_version[item[:2]].append(item)
         if item[2] is not None:
-            # Dependency strings name a git source without its #commit fragment.
-            by_source[(*item[:2], item[2].split("#", 1)[0])].append(item)
+            # Dependency strings name a git source without its #commit fragment. Lockfile versions 1 to 3 do not
+            # encode a `#` in a branch name, so the commit follows the last one.
+            source = item[2].rpartition("#")[0] if "#" in item[2] else item[2]
+            by_source[(*item[:2], _source_key(source))].append(item)
     refs = {}
     for item in packages:
         name, version, source, _ = item
@@ -306,8 +298,9 @@ def cargo_document(raw, manifest):
         parts = spec.split(" ", 2)
         if len(parts) < 3:
             return by_spec.get(tuple(parts))
-        source = parts[2][1:-1] if parts[2][:1] == "(" and parts[2][-1:] == ")" else None
-        found = by_source.get((parts[0], parts[1], source), ())
+        if parts[2][:1] != "(" or parts[2][-1:] != ")":
+            return None
+        found = by_source.get((parts[0], parts[1], _source_key(parts[2][1:-1])), ())
         return refs[found[0]] if len(found) == 1 else None
 
     components, edges, incoming = [], defaultdict(set), set()
