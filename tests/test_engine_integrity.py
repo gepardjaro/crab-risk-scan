@@ -11,6 +11,7 @@ import json
 import os
 import platform
 import shutil
+import stat
 import sys
 import tempfile
 import threading
@@ -26,6 +27,7 @@ import jsonschema
 from crab_risk_scan import __main__ as cli
 from crab_risk_scan import engines, integrity
 from crab_risk_scan import worker as worker_module
+from crab_risk_scan.reports.files import UnsafeOutputError
 
 ROOT = Path(__file__).resolve().parents[1]
 SCHEMA = json.loads((ROOT / "crab_risk_scan/schemas/report-v3.schema.json").read_text(encoding="utf-8"))
@@ -449,6 +451,47 @@ class ManifestTests(Installation):
             with self.assertRaisesRegex(engines.EngineError, "other users"):
                 engines.install(shared / "engines", ["gitleaks"], lock=self.lock, manifest=self.base / "s.json",
                                 log=lambda line: None)
+
+
+class ManifestLocationTests(Installation):
+    @unittest.skipUnless(os.name == "posix", "POSIX modes")
+    def test_manifest_is_readable_by_everyone_whatever_the_umask(self):
+        for umask in (0o077, 0o002):
+            with self.subTest(umask=oct(umask)):
+                previous = os.umask(umask)
+                try:
+                    _, manifest, _ = self.install(["gitleaks"], manifest=self.base / f"m-{umask:o}.json")
+                finally:
+                    os.umask(previous)
+                self.assertEqual(stat.S_IMODE(os.stat(manifest).st_mode), 0o644)
+                self.assertEqual([p.name for p in self.base.iterdir() if p.name.startswith(".crab-")], [])
+
+    def test_a_link_in_the_working_directory_or_a_missing_folder_is_refused_before_installing(self):
+        checkout, elsewhere = self.base / "checkout", self.base / "elsewhere"
+        checkout.mkdir()
+        elsewhere.mkdir()
+        try:
+            os.symlink(elsewhere, checkout / "ci", target_is_directory=True)
+        except (OSError, NotImplementedError) as exc:
+            self.skipTest(f"cannot create symbolic links here: {exc}")
+        self.addCleanup(os.chdir, os.getcwd())
+        os.chdir(checkout)
+        for manifest, message in ((Path("ci") / "engines.json", "link inside the working directory"),
+                                  (self.base / "missing" / "engines.json", "FileNotFoundError")):
+            with self.subTest(manifest=str(manifest)), self.assertRaisesRegex(engines.EngineError, message):
+                engines.install(self.base / "engines", ["gitleaks"], lock=self.lock, manifest=manifest,
+                                opener=lambda url, timeout: self.fail("downloaded before the manifest was checked"),
+                                log=lambda line: None)
+        self.assertEqual(list(elsewhere.iterdir()), [])
+        self.assertFalse((self.base / "missing").exists())
+
+    def test_a_refused_write_is_reported_without_a_traceback(self):
+        with mock.patch.object(engines, "_manifest_location"), \
+                mock.patch("crab_risk_scan.reports.files.atomic_write",
+                           side_effect=UnsafeOutputError("x: is a link", "link")), \
+                self.assertRaisesRegex(engines.EngineError, "manifest not written: the manifest must not pass"):
+            self.install(["gitleaks"])
+        self.assertFalse((self.base / "engines-manifest.json").exists())
 
 
 class SbomTests(Installation):

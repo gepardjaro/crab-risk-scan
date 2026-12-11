@@ -1599,6 +1599,7 @@ def _manifest_preflight(dest, output, platform_key, pwsh):
     if not integrity.protected(dest):
         raise EngineError("the installation folder or a folder above it can be changed by other users, so a manifest "
                           "could not protect it")
+    _manifest_location(output)
     if pwsh is not None:
         pwsh = Path(pwsh)
         if not pwsh.is_absolute() or not integrity.local_path(pwsh) or not pwsh.is_file():
@@ -1606,6 +1607,23 @@ def _manifest_preflight(dest, output, platform_key, pwsh):
         runtime = Path(os.path.realpath(pwsh)).parent
         if not integrity.disjoint(runtime, dest) or Path(os.path.realpath(output)).is_relative_to(runtime):
             raise EngineError("the PowerShell folder must be separate from the installation and the manifest")
+
+
+def _manifest_location(output):
+    """Refuse, before anything is downloaded, a manifest path that the write would refuse: a link inside the
+    working directory, a missing folder or an existing entry that is not a regular file."""
+    from .reports.files import UnsafeOutputError, checked_parent, normalize
+
+    try:
+        target = normalize(output)
+        with checked_parent(target, create=False) as parent:
+            existing = parent.lstat(target.name)
+    except UnsafeOutputError:
+        raise EngineError("the manifest must not pass through a link inside the working directory") from None
+    except OSError as exc:
+        raise EngineError(f"the manifest folder cannot be used: {type(exc).__name__}") from None
+    if existing is not None and not stat.S_ISREG(existing.st_mode):
+        raise EngineError("the manifest path exists and is not a regular file")
 
 
 def _previous_manifest(output, platform_key):
@@ -1653,12 +1671,19 @@ def _write_manifest(dest, output, platform_key, entries, records, previous, pwsh
                 "installation": str(dest), "generator": f"crab-risk-scan {__version__}",
                 "bin": sorted(key.removeprefix("bin/") for record in recorded.values() for key in record["files"]),
                 "engines": recorded}
+    from .reports.files import UnsafeOutputError
+
     try:
         manifest = integrity.Manifest(integrity.validate(document, platform_key), str(output))
         for tool in recorded:
             verify_engine(manifest, tool, entries=entries)
         integrity.write(output, document)
     except integrity.IntegrityError as exc:
+        raise EngineError(f"manifest not written: {exc}") from None
+    except UnsafeOutputError:
+        raise EngineError("manifest not written: the manifest must not pass through a link inside the working "
+                          "directory, and an existing manifest must be a regular file") from None
+    except ValueError as exc:
         raise EngineError(f"manifest not written: {exc}") from None
     except OSError as exc:
         raise EngineError(f"manifest not written: {type(exc).__name__}") from None
