@@ -63,7 +63,9 @@ jobs:
         with:
           python-version: '3.13'
       - run: python -m pip install '.[server,postgres,dev]'
-      - run: python -m unittest discover -s tests -p test_server.py -k ConcurrentCompletionTests -v
+      - run: >-
+          python -m unittest discover -s tests -p test_server.py -v
+          -k ConcurrentCompletionTests -k PostgresUnidentifiedCredentialTests
         env:
           CRAB_TEST_POSTGRES: postgresql+psycopg://postgres:ci-fixture@localhost:5432/crab_test
 

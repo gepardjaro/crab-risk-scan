@@ -13,7 +13,7 @@ from datetime import date, datetime, time, timedelta
 from pathlib import Path
 from urllib.parse import unquote_to_bytes, urlsplit
 
-from sqlalchemy import and_, delete, func, not_, or_, select, update
+from sqlalchemy import and_, case, delete, func, not_, or_, select, update
 
 from .. import engines as engine_registry
 from ..evidence import CREDENTIAL_RULES, exception_eligible
@@ -297,15 +297,22 @@ def _exception_join(stmt):
                                                  ProjectException.fingerprint == Finding.fingerprint))
 
 
+def eligible_clause():
+    """SQL truth value of `exception_eligible` over the stored columns: a credential finding takes an
+    exception only with a credential identity."""
+    credential = or_(Finding.category == "secrets", *(and_(Finding.producer == producer, Finding.rule == rule)
+                                                      for producer, rule in CREDENTIAL_RULES))
+    return or_(not_(credential), Finding.credential_match.is_(True))
+
+
 def suppressed_clause(day):
     """SQL truth value of "currently suppressed": a project exception wins over the report's own
-    exception; expired exceptions (on or after `expires`) never suppress."""
+    exception; expired exceptions (on or after `expires`) never suppress, and no exception suppresses
+    a finding outside `eligible_clause`."""
     project_active = or_(ProjectException.expires.is_(None), ProjectException.expires > day)
     embedded_active = and_(Finding.embedded_suppressed.is_(True),
                            or_(Finding.embedded_expires.is_(None), Finding.embedded_expires > day))
-    credential = or_(Finding.category == "secrets", *(and_(Finding.producer == producer, Finding.rule == rule)
-                                                      for producer, rule in CREDENTIAL_RULES))
-    return and_(or_(not_(credential), Finding.credential_match.is_(True)),
+    return and_(eligible_clause(),
                 or_(and_(ProjectException.status.is_not(None), project_active),
                     and_(ProjectException.status.is_(None), embedded_active)))
 
@@ -319,29 +326,25 @@ def zero_counts():
 
 
 def aggregate(db, scan_ids, day=None):
-    """Current unsuppressed severity and category counts per scan, plus suppressed totals."""
+    """Current unsuppressed severity and category counts per scan, plus suppressed totals. A finding counts
+    as suppressed by `suppressed_clause`, the definition the findings list filters by."""
     day = day or today()
     result = {}
     for scan_id in scan_ids:
         counts, categories = zero_counts()
         result[scan_id] = {"counts": counts, "categories": categories, "suppressed": 0}
+    hidden = func.count(case((suppressed_clause(day), 1)))
     for batch in chunks(scan_ids):
-        stmt = _exception_join(select(
-            Finding.scan_id, Finding.severity, Finding.category, Finding.embedded_suppressed,
-            Finding.embedded_expires, ProjectException.status, ProjectException.expires, func.count()
-        ).select_from(Finding)).where(Finding.scan_id.in_(batch)).group_by(
-            Finding.scan_id, Finding.severity, Finding.category, Finding.embedded_suppressed,
-            Finding.embedded_expires, ProjectException.status, ProjectException.expires)
-        for scan_id, severity, category, emb, emb_expires, exc_status, exc_expires, count in db.execute(stmt):
+        stmt = _exception_join(select(Finding.scan_id, Finding.severity, Finding.category, func.count(), hidden)
+                               .select_from(Finding)).where(Finding.scan_id.in_(batch)).group_by(
+            Finding.scan_id, Finding.severity, Finding.category)
+        for scan_id, severity, category, total, suppressed in db.execute(stmt):
             entry = result[scan_id]
-            suppressed = active(exc_expires, day) if exc_status is not None else (emb and active(emb_expires, day))
-            if suppressed:
-                entry["suppressed"] += count
-            else:
-                if severity in entry["counts"]:
-                    entry["counts"][severity] += count
-                if category in entry["categories"]:
-                    entry["categories"][category] += count
+            entry["suppressed"] += suppressed
+            if severity in entry["counts"]:
+                entry["counts"][severity] += total - suppressed
+            if category in entry["categories"]:
+                entry["categories"][category] += total - suppressed
     return result
 
 
@@ -487,6 +490,22 @@ def validate_exception(fingerprint, body):
         raise ApiError(422, "ticket must be at most 100 characters")
     return {"status": status, "reason": reason.strip(), "justification": justification,
             "expires": expires, "ticket": ticket}
+
+
+def check_exception_applies(db, project_id, fingerprint):
+    """Reject an exception no stored finding of the project can take: every finding carrying `fingerprint`
+    is a credential finding without a credential identity. The check reads the scans stored when it runs,
+    so a fingerprint that no stored finding carries yet is accepted.
+
+    One finding settles the usual case. Only when it cannot take an exception are the eligible findings of the
+    fingerprint counted: an EXISTS on them lets PostgreSQL expect an early match for a frequent fingerprint and
+    read the whole table when there is none."""
+    match = (Finding.project_id == project_id, Finding.fingerprint == fingerprint)
+    first = db.execute(select(eligible_clause()).where(*match).limit(1)).first()
+    if first is None or first[0]:
+        return
+    if not db.scalar(select(func.count()).where(*match, eligible_clause())):
+        raise ApiError(422, "exceptions do not apply to credential findings without a credential identity")
 
 
 def project_exceptions(db, project_id, fingerprints=None):

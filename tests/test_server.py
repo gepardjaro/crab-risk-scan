@@ -8,6 +8,7 @@ import sys
 import tempfile
 import threading
 import unittest
+import uuid
 from datetime import timedelta
 from pathlib import Path
 from unittest import mock
@@ -1786,6 +1787,139 @@ class PathSourceTests(ServerCase):
             self.assertTrue(safety.contained(os.path.join(real, "demo"), [alias]))
             self.assertFalse(safety.contained(os.path.join(alias, "escape"), [alias]))
             self.assertFalse(safety.contained(os.path.normpath("/elsewhere/demo"), [alias]))
+
+
+class UnidentifiedCredentialTests(ServerCase):
+    """#104: no exception applies to a credential finding without a credential identity, so every summary counts it
+    as open, as the findings list and report downloads do. Project keys are unique per test, so the PostgreSQL
+    subclass can share one database."""
+
+    def setUp(self):
+        super().setUp()
+        self.key = self.unique_project("other")
+
+    def unique_project(self, prefix):
+        key = f"{prefix}-{uuid.uuid4().hex[:12]}"
+        self.project(key, prefix.title())
+        return key
+
+    @staticmethod
+    def keyless(branch="main"):
+        """The fixture with the credential identity of its Gitleaks finding removed, and that finding's fingerprint."""
+        report = fixture()
+        report["branch"] = branch
+        secret = next(f for f in report["findings"] if f["category"] == "secrets")
+        secret.pop("credential_identity")
+        return report, secret["fingerprint"]
+
+    def tallies(self, scan):
+        """Counts, categories, open total and suppressed total of a scan, taken from its findings list."""
+        listed = self.ok("GET", f"/scans/{scan}/findings?status=open&page_size=100")
+        counts, categories = service.zero_counts()
+        for item in listed["items"]:
+            counts[item["severity"]] += 1
+            categories[item["category"]] += 1
+        suppressed = self.ok("GET", f"/scans/{scan}/findings?status=suppressed")["total"]
+        return counts, categories, listed["total"], suppressed
+
+    @staticmethod
+    def summary(item):
+        return item["counts"], item["categories"], item["total"], item["suppressed"]
+
+    def test_summaries_count_unidentified_credentials_as_open(self):
+        report, secret = self.keyless()
+        bandit = next(f for f in report["findings"] if f["producer"] == "bandit")
+        embedded = {"status": "accepted", "reason": "Synthetic placeholder.", "reviewer": "dev"}
+        for fp, identity in (("d" * 64, {}), ("e" * 64, {"credential_identity": "hmac-sha256-v1"})):
+            # Bandit B105 is a credential rule outside `secrets`; the report embeds its own exception.
+            password = dict(bandit, rule="B105", cwe=["CWE-259"], fingerprint=fp, suppressed=True,
+                            exception=embedded, **identity)
+            password.pop("help_uri", None)
+            report["findings"].append(password)
+        # Recorded before any scan of the project carried the fingerprint, so the API accepted it.
+        self.ok("PUT", f"/projects/{self.key}/exceptions/{secret}", json={"status": "accepted", "reason": "Rotated"})
+        self.ok("PATCH", f"/projects/{self.key}", json={"default_branch": "main"})
+        main = self.upload(self.key, report=report)
+        listed = {item["fingerprint"]: item for item in self.ok("GET", f"/scans/{main['id']}/findings")["items"]}
+        self.assertEqual([(listed[fp]["suppressed"], listed[fp]["exception"]) for fp in (secret, "d" * 64)],
+                         [(False, None)] * 2)
+        downloaded = self.call("GET", f"/scans/{main['id']}/report?format=json").json()
+        flags = {f["fingerprint"]: f["suppressed"] for f in downloaded["findings"]}
+        self.assertEqual([flags[fp] for fp in (secret, "d" * 64, "e" * 64)], [False, False, True])
+        # A later scan of another branch, without one critical finding, is the latest scan but not the posture scan.
+        cve = next(f["fingerprint"] for f in report["findings"] if f["rule"] == "CVE-2099-0001")
+        feature = self.upload(self.key, report=dict(report, branch="feature",
+                                                    findings=[f for f in report["findings"] if f["fingerprint"] != cve]))
+        expected = {scan["id"]: self.tallies(scan["id"]) for scan in (main, feature)}
+        self.assertEqual([expected[scan["id"]][0]["critical"] for scan in (main, feature)], [3, 2])
+        for scan in (main, feature):
+            self.assertEqual(self.summary(scan), expected[scan["id"]])
+            self.assertEqual(self.summary(self.ok("GET", f"/scans/{scan['id']}")), expected[scan["id"]])
+        dashboard = self.ok("GET", f"/projects/{self.key}/dashboard")
+        for view in (self.ok("GET", f"/projects/{self.key}"), dashboard):
+            self.assertEqual((view["latest_scan"]["id"], view["posture_scan"]["id"]), (feature["id"], main["id"]))
+            self.assertEqual((self.summary(view["latest_scan"]), self.summary(view["posture_scan"])),
+                             (expected[feature["id"]], expected[main["id"]]))
+        # Dashboard counts and the trend follow the posture scan.
+        counts, categories = expected[main["id"]][:2]
+        self.assertEqual((dashboard["counts"], dashboard["categories"], dashboard["trend"][-1]["counts"]),
+                         (counts, categories, counts))
+        self.assertEqual({scan["id"]: self.summary(scan) for scan in dashboard["recent_scans"]}, expected)
+        compared = self.ok("GET", f"/scans/{feature['id']}/compare?base={main['id']}")
+        self.assertEqual((self.summary(compared["base"]), self.summary(compared["head"])),
+                         (expected[main["id"]], expected[feature["id"]]))
+
+    def test_exception_put_rejects_unidentified_credentials(self):
+        # The keyed fixture in another project does not let the exception apply here.
+        self.upload(self.unique_project("demo"))
+        report, secret = self.keyless()
+        path, body = f"/projects/{self.key}/exceptions/{secret}", {"status": "accepted", "reason": "Rotated"}
+        self.ok("PUT", path, json=body)
+        self.upload(self.key, report=report)
+        # Every finding of the project with the fingerprint lacks an identity.
+        # The stored exception can no longer be changed, but stays listed, exported and deletable.
+        response = self.call("PUT", path, json=dict(body, expires="2999-01-01"))
+        self.assertEqual(response.status_code, 422, response.text)
+        self.assertEqual(response.json()["detail"],
+                         "exceptions do not apply to credential findings without a credential identity")
+        listed = self.ok("GET", f"/projects/{self.key}/exceptions")["items"]
+        self.assertEqual([(e["fingerprint"], e["expires"]) for e in listed], [(secret, None)])
+        exported = self.ok("GET", f"/projects/{self.key}/exceptions/export")["exceptions"]
+        self.assertEqual([e["fingerprint"] for e in exported], [secret])
+        self.assertEqual(self.call("DELETE", path).status_code, 204)
+        self.assertEqual(self.call("PUT", path, json=body).status_code, 422)
+        self.assertEqual(self.ok("GET", f"/projects/{self.key}/exceptions")["total"], 0)
+        # One keyed occurrence in any scan of the project, here on another branch, lets the exception apply.
+        keyed = fixture()
+        keyed["branch"] = "feature"
+        self.upload(self.key, report=keyed)
+        self.assertEqual(self.ok("PUT", path, json=body)["fingerprint"], secret)
+
+    def test_history_review_is_the_project_exception_on_tracking_entries(self):
+        # Normal scans derive keyed and keyless fingerprints differently; reusing an uploaded fingerprint stores both
+        # identities under one, keyed on `main` and keyless on `feature`.
+        keyed = self.upload(self.key)["id"]
+        report, secret = self.keyless(branch="feature")
+        keyless = self.upload(self.key, report=report)["id"]
+        self.ok("PUT", f"/projects/{self.key}/remediation-policy", json={"windows": {"critical": 30}})
+        self.ok("PUT", f"/projects/{self.key}/exceptions/{secret}", json={"status": "accepted", "reason": "Rotated"})
+        history = self.ok("GET", f"/projects/{self.key}/findings/{secret}")
+        review = history["review"]
+        self.assertEqual((review["status"], review["reason"]), ("accepted", "Rotated"))
+        # Both entries show the project exception, but only the stable one is suppressed and counts as reviewed.
+        self.assertEqual(sorted((e["stream"]["branch"], e["identity"], e["review"]) for e in history["streams"]),
+                         [("feature", "tracking", review), ("main", "stable", review)])
+        items = [self.ok("GET", f"/scans/{scan}/findings?category=secrets")["items"] for scan in (keyed, keyless)]
+        self.assertEqual([[(i["fingerprint"], i["status"], i["exception"] is not None) for i in rows] for rows in items],
+                         [[(secret, "suppressed", True)], [(secret, "open", False)]])
+        deadlines = {row["stream"]["branch"]: row["remediation"]["state"]
+                     for row in self.ok("GET", f"/projects/{self.key}/remediation")["items"] if row["fingerprint"] == secret}
+        self.assertEqual(deadlines, {"main": "reviewed", "feature": "insufficient_history"})
+
+
+@unittest.skipUnless(os.environ.get("CRAB_TEST_POSTGRES"), "requires a disposable PostgreSQL database")
+class PostgresUnidentifiedCredentialTests(UnidentifiedCredentialTests):
+    settings_overrides = {"database_url": os.environ.get("CRAB_TEST_POSTGRES")}
 
 
 @unittest.skipUnless(os.environ.get("CRAB_TEST_POSTGRES"), "requires a disposable PostgreSQL database")
