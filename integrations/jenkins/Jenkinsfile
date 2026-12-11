@@ -62,8 +62,31 @@ pipeline {
                     args += ['--cache-dir', cacheDir]
                     if (env.CRAB_SERVER_URL) { args += ['--server', env.CRAB_SERVER_URL, '--project', env.CRAB_PROJECT] }
                     def command = 'crab-risk-scan ' + args.collect { shellQuote(it) }.join(' ')
-                    // A stale results folder in a persistent workspace would be scanned as plain files.
-                    dir(env.CRAB_RESULTS) { deleteDir() }
+                    // A stale results folder in a persistent workspace would be scanned as plain files. Check
+                    // CRAB_RESULTS before removing it: the checkout must not redirect the removal through a
+                    // linked parent folder. The shell reads the value from the environment.
+                    sh '''
+                        set -e
+                        case "/$CRAB_RESULTS/" in
+                          *//*|*/../*|*/./*|*/.[gG][iI][tT]/*) echo "CRAB_RESULTS must be a relative artifact directory."; exit 2 ;;
+                        esac
+                        linked_parent=
+                        ancestor=$(dirname -- "$CRAB_RESULTS")
+                        while [ "$ancestor" != "." ]; do
+                          if [ -L "$ancestor" ]; then linked_parent=$ancestor; fi
+                          ancestor=$(dirname -- "$ancestor")
+                        done
+                        if [ -n "$linked_parent" ]; then
+                          # Move the link out of the workspace, so archiving the results folder cannot read through it.
+                          stage=$(mktemp -d "${TMPDIR:-/tmp}/crab-jenkins.XXXXXXXX")
+                          mv -- "$linked_parent" "$stage/previous-parent"
+                          rm -rf -- "$stage"
+                          echo "Refusing a symlink in the artifact parent path."
+                          exit 2
+                        fi
+                        # No parent is a link. A link at CRAB_RESULTS itself is removed, not followed.
+                        rm -rf -- "$CRAB_RESULTS"
+                    '''
                     def status = 0
                     def bindings = []
                     if (env.CRAB_SERVER_URL) {
