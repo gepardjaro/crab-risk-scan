@@ -327,7 +327,7 @@ jobs:
 
 The container gets the workspace read-only. Only the results folder, the cache directory and the `GITHUB_OUTPUT` and `GITHUB_STEP_SUMMARY` files are writable, and it runs with `--cap-drop ALL` and `no-new-privileges`. Policy, exception and baseline paths must be inside the workspace. Code scanning resolves SARIF locations against the repository root, so scan the repository root when you rely on code scanning alerts. Annotations handle subdirectories.
 
-To publish nothing through GitHub except the job summary and the step outputs, see [GitHub Actions without SARIF or artifacts](data-handling.md#github-actions-without-sarif-or-artifacts).
+To create no SARIF upload and no workflow artifact, so that only the job summary, the step outputs and the job log remain, see [GitHub Actions without SARIF or artifacts](data-handling.md#github-actions-without-sarif-or-artifacts).
 
 ## GitLab CI
 

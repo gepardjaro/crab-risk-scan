@@ -2,7 +2,7 @@
 
 This page lists what each CRAB operation sends over the network, where it goes, which credential it uses, which report fields reveal metadata and what stays on disk. A default scan opens no connection of its own: engines run with their offline flags, and everything a CI job publishes goes through the CI system ([standalone and connected modes](ci.md#standalone-and-connected-modes)). Each row is short and links to the page that owns the details. The [network policy](network.md) restricts or refuses the connections that CRAB itself opens.
 
-> **Verified revision.** The commands on this page were checked on 11 December 2026 against commit [`ab84458962de6b4b8348a3b35a30b7c626281975`](https://github.com/jarhu/crab-risk-scan/commit/ab84458962de6b4b8348a3b35a30b7c626281975) (CRAB 0.3.2 plus unreleased changes), installed from source on Linux with no engines. The [isolated scan](#isolated-scan) ran under `unshare -rn` (no network) with an offline policy and `--engines none`, and `--online` was refused. The [approved upload](#approved-server-upload) ran against a stub server on `127.0.0.1` with a restricted policy, and again with an offline policy. The `docker run` form, a live GitHub workflow and real engines were not run: the [GitHub Actions example](#github-actions-without-sarif-or-artifacts) was checked only against the text of `action.yml` at that commit and at `v0.3.2`.
+> **Verified revision.** The commands on this page were checked on 11 December 2026 against commit [`ab84458962de6b4b8348a3b35a30b7c626281975`](https://github.com/jarhu/crab-risk-scan/commit/ab84458962de6b4b8348a3b35a30b7c626281975) (CRAB 0.3.2 plus unreleased changes), installed from source on Linux with no engines. The [isolated scan](#isolated-scan) ran under `unshare -rn` (no network) with an offline policy and `--engines none`, and `--online` was refused. The [approved upload](#approved-server-upload) ran against a stub server on `127.0.0.1` with a restricted policy, and again with an offline policy. The `docker run` form ran with a test image that holds CRAB from source and no engines, not with the scanner image. A live GitHub workflow and real engines were not run: the [GitHub Actions example](#github-actions-without-sarif-or-artifacts) was checked only against the text of `action.yml` at that commit and at `v0.3.2`.
 
 ## What leaves the scan environment
 
@@ -10,14 +10,14 @@ This page lists what each CRAB operation sends over the network, where it goes, 
 |---|---|---|---|---|---|
 | Local scan and reports | `scan`, `report`, `gate`, `remediation`, `sbom`, `analysis preview`, and `ci` without `--server` | On | None. CRAB opens no connection, and engines run with offline flags and without proxy variables. | None | None |
 | Connected CI upload | `ci --server URL --project KEY` | Off | `POST URL/api/v1/projects/KEY/scans` | Report, the checkout or single-image SBOM when generated, `source: runner`; on CI also the platform and run URL. Three `X-Crab-*` headers. See [the upload rules](ci.md#standalone-and-connected-modes). | `--token` or `CRAB_TOKEN`, a `scan:upload` token. Never printed or recorded. |
-| Engine installation | `engines install` | Off | GitHub release downloads and Checkov's upstream wheel ([origins](network.md#policy-file)). Bandit and Checkov are installed by pip, which chooses its own destinations; under a policy it uses `https://pypi.org/simple`. | Download requests. No scan data. | None for CRAB's downloads. pip: its own configuration and environment without a policy; no pip configuration file and no `PIP_*` variable under a policy. |
+| Engine installation | `engines install` | Off | GitHub release downloads and Checkov's upstream wheel ([origins](network.md#policy-file)). Bandit and Checkov are installed by pip, which chooses its own destinations. Under a policy, pip runs only when the policy sets `engine_network` to `allow`, and then uses `https://pypi.org/simple` ([enforcement](network.md#enforcement)). | Download requests. No scan data. | None for CRAB's downloads. pip: its own configuration and environment without a policy; no pip configuration file and no `PIP_*` variable under a policy. |
 | Installing CRAB and building images | `pip install`, `docker build` | Off | See [network access by step](guides/system-owners.md#network-access-by-step) and [install CRAB](guides/code-owners.md#1-install-crab) | Package and image downloads | Your pip and Docker configuration |
-| Database update | `db update` | Off | OSV: `https://osv-vulnerabilities.storage.googleapis.com/ECOSYSTEM/all.zip`. Trivy: the registries Trivy chooses; CRAB does not override them ([details](guides/code-owners.md#before-you-start)). | Download requests. With a target folder, only the ecosystems found in it are requested, so the URLs show which package ecosystems the project uses. | None |
+| Database update | `db update` | Off | OSV: `https://osv-vulnerabilities.storage.googleapis.com/ECOSYSTEM/all.zip`. Trivy: the registries Trivy chooses; CRAB does not override them ([details](guides/code-owners.md#before-you-start)). Under a policy, the Trivy update runs only when the policy sets `engine_network` to `allow`. | Download requests. With a target folder, only the ecosystems found in it are requested, so the URLs show which package ecosystems the project uses. | None |
 | Online scanning | `scan --online`, `ci --online` | Off | Chosen by each engine; CRAB cannot see them | Chosen by each engine | CRAB passes none. Engines get a private `HOME` and the proxy and TLS variables. |
 | Workers | `worker --server URL` | Off | `URL/api/v1`: claim, heartbeat, complete and fail calls | Worker name (the host name by default) and capabilities; on completion the report, the SBOM and the end of the job log (at most 65,536 characters); on failure the error (at most 2,000 characters) and the log's end | `--token` or `CRAB_WORKER_TOKEN`, a `worker` token |
-| Worker Git sources | `worker --allow-git` and a job with a Git source | Off | Only the hosts in `--git-host` | Git fetch of the job's URL and ref | None. Git runs with credential helpers emptied and a minimal environment. |
+| Worker Git sources | `worker --allow-git` and a job with a Git source | Off | Any host whose addresses are not loopback, link-local, unspecified, multicast or reserved; private addresses pass. With `--git-host` or `CRAB_GIT_HOSTS`, only the hosts listed. Under a policy, the URL must also be allowed for `git`. | Git fetch of the job's URL and ref | None. Git runs with credential helpers emptied and a minimal environment. |
 | Report Analysis | `analysis run`, `analysis chatgpt sign-in\|status\|sign-out` | Off; `run` needs the preview's digest as consent | The configured provider ([purposes](network.md)) | The [fields sent](analysis.md#fields-sent-and-not-sent) and redacted excerpts, one finding per request | The provider key from the variable named in the configuration, or the [ChatGPT token store](analysis-providers.md#chatgpt-plan-sign-in-with-chatgpt) |
-| Server | `serve` | — | None. The server code opens no outbound connection; it receives uploads, worker calls and browser requests. | — | — |
+| Server | `serve` | — | Its PostgreSQL server, when `--database` or `CRAB_DATABASE_URL` names one; the default SQLite file is local. The server code opens no other outbound connection; it receives uploads, worker calls and browser requests. | — | — |
 
 Notes:
 
@@ -33,10 +33,11 @@ Notes:
 |---|---|---|---|
 | Image pull, by the first `docker run` | The runner's | Pulls `image:image-tag` from its registry (default `ghcr.io/jarhu/crab-risk-scan`) | The runner's Docker credentials |
 | Database update container, with `update-db: 'true'` | The runner's; it runs before `--network none` is added | As `db update` above | None. It gets the cache, the read-only workspace and the `GITHUB_*` variables, but not `CRAB_TOKEN` or `CRAB_CREDENTIAL_KEY`. |
-| Scan container | `--network none` without `server-url`; the runner's network with it | Nothing, or the connected upload above | `CRAB_TOKEN` from `token`, only with `server-url`. `CRAB_CREDENTIAL_KEY` from `credential-key` is passed by name and never sent. |
+| Scan container | `--network none` without `server-url`; the runner's network with it | Nothing, or the connected upload above | `CRAB_TOKEN` from `token`, only with `server-url`. `CRAB_CREDENTIAL_KEY` from `credential-key` is passed by name and never sent. The `credential-key` input is on `main` after `v0.3.2` and is in no release yet. |
 | SARIF upload, with `upload-sarif: 'true'` (default) | GitHub | `report.sarif` to code scanning | The workflow token, which needs `security-events: write` |
 | Artifact upload, with a non-empty `artifact-name` (default `crab-results`) | GitHub | The whole results folder, including `crab-run.json` and any SBOM | The Actions runtime token |
 | Job summary, annotations and outputs | GitHub, as part of the run | `report.md` in the job summary, up to `annotations` annotations, the outputs | — |
+| Job log | GitHub, as part of the run | The scan's console summary: target, revision, branch, policy result, coverage, owners and services, image digests, the results folder path and the upload result. Also the result of the policy step. | — |
 
 The other templates isolate the scan as follows. The CI publication channels and the switches that turn them off are listed in the [network policy guide](network.md#ci-templates).
 
@@ -56,12 +57,12 @@ Reports contain CRAB-curated messages and structured fields only ([security note
 | Finding `path`, `line`, `rule`, `message` | File layout and where problems are | Every report format (CSV has a title instead of the message), SARIF, annotations, Code Quality file |
 | Finding `package` (with `purl`), `manifest`, `fixed_version` | Dependencies, their versions and manifests | Package names, versions and fixed versions also in the other report formats and SARIF |
 | Finding `exception`: `reviewer`, `reason`, `ticket`, `justification` | Who accepted a risk and why | Markdown report and job summary, HTML, DOCX, SARIF |
-| Finding `ownership`: `owners`, `services`; the report's `ownership` block | Team handles or e-mail addresses from CODEOWNERS or the service map, and service names | Markdown report and job summary, console |
+| Finding `ownership`: `owners`, `services`; the report's `ownership` block | Team handles or e-mail addresses from CODEOWNERS or the service map, and service names | Markdown report, job summary and console, so the job log |
 | Image fields: `image_reference`, `image_digest`, `repository_names` | Image names, registry hosts and digests | Digests also in the Markdown and HTML reports and SARIF |
 | `runtime_assessments` | Host or workload identities from Docker Bench evidence | As the finding location in the Markdown and HTML reports |
 | `dependency_graphs` | Manifest paths | — |
 | `reachability` | Called symbols and their locations | — |
-| `fingerprint` | Contains no source text. Source findings use an unkeyed SHA-256 that includes a hash of the flagged lines; credential findings use an HMAC-SHA256 of those lines keyed with `CRAB_CREDENTIAL_KEY`. | HTML and CSV reports, SARIF, Code Quality file |
+| `fingerprint` | Contains no source text. Source findings use an unkeyed SHA-256 that includes a hash of the flagged lines; credential findings use an HMAC-SHA256 of those lines keyed with `CRAB_CREDENTIAL_KEY`. | Every report format and the job summary (Markdown, HTML and DOCX tables show the first 12 characters), SARIF, Code Quality file |
 | `crab-run.json`: `platform`, `run_url`, `upload` | CI platform, run URL, server URL, project and upload result | Not in the report: results folder and artifact. The upload carries the platform and run URL. |
 | `X-Crab-Scan-Root` header | The scanned directory below the CI workspace | Not in the report: upload only |
 | SBOM source name and version, components | Folder name or image digest, revision, packages and file paths relative to the scanned folder | Not in the report: `sbom*.json` in the results folder and artifact; the checkout or single-image SBOM in the upload |
@@ -90,7 +91,7 @@ CRAB has no automatic expiry. Scans, findings, finding history and job logs stay
 
 ## Network policy: implemented controls and limits
 
-The network policy is implemented on `main` after `v0.3.2` and is in no release yet. Every commit since `v0.3.2` reports the version 0.3.2, so build CRAB from a commit you reviewed ([install CRAB](guides/code-owners.md#1-install-crab), [GitHub Actions from a commit](guides/code-owners.md#8-add-crab-to-github-actions)). Its controls ([enforcement](network.md#enforcement)):
+The network policy from [#94](https://github.com/jarhu/crab-risk-scan/issues/94) is implemented on `main` after `v0.3.2` and is in no release yet. Every commit since `v0.3.2` reports the version 0.3.2, so build CRAB from a commit you reviewed ([install CRAB](guides/code-owners.md#1-install-crab), [GitHub Actions from a commit](guides/code-owners.md#8-add-crab-to-github-actions)). Its controls ([enforcement](network.md#enforcement)):
 
 - **Purposes.** Each destination is allowed for named purposes only: `upload`, `server`, `git`, `engines`, `databases`, `analysis`.
 - **Modes.** `offline` refuses every transfer; `restricted` allows listed HTTPS origins.
@@ -98,7 +99,8 @@ The network policy is implemented on `main` after `v0.3.2` and is in no release 
 - **TLS.** Certificate and host name checks, TLS 1.2 or later.
 - **Redirects.** Never followed for requests with a token or a body.
 - **`--online`.** Refused with exit 2 unless `engine_network` is `allow`.
-- **CI isolation.** The GitHub Action, without `server-url`, runs the scan with `--network none`.
+
+The CI isolation does not depend on the policy and is in `v0.3.2`: the GitHub Action, without `server-url`, runs the scan with `--network none`.
 
 Not provided by CRAB:
 
@@ -129,9 +131,10 @@ echo $?
 
 `unshare -rn` runs the scan in a new network namespace with no network, where Linux allows unprivileged user namespaces. The exit status follows the policy: 0 passed, 1 failed, 2 incomplete. In the verified run, the demo fixture with `--engines none` exited 1 and wrote five report files. With `--online` added, CRAB exits 2 with `--online is refused by the network policy`.
 
-With the scanner image, `--network none` gives the same isolation ([scanner image](ci.md#scanner-image)). This form was not run for this page:
+With the scanner image, `--network none` gives the same isolation ([scanner image](ci.md#scanner-image)). Create the two host folders first: Docker creates missing ones as root, and the container, which runs under your uid, then cannot write the results. This form ran with a test image, not the scanner image:
 
 ```sh
+mkdir -p "$HOME/crab-results" "$HOME/crab-cache"
 docker run --rm --network none --cap-drop ALL --security-opt no-new-privileges --user "$(id -u):$(id -g)" -e HOME=/tmp \
   -v "$PWD:/work:ro" -v "$HOME/crab-results:/out" -v "$HOME/crab-cache:/cache" \
   crab-risk-scan ci . --output-dir /out --cache-dir /cache
@@ -195,12 +198,12 @@ These inputs decide what the job publishes and whether the scan has a network:
 | `server-url` | `""` | Not set: the scan container runs with `--network none` |
 | `update-db` | `false` | Not set: the cache must already hold the databases |
 
-The job summary and the action's outputs are still written. Restore a trusted database cache, or set `update-db: 'true'`: that step runs in its own container with network access before the isolated scan. Without the databases, an applicable dependency engine makes the scan incomplete. The default image may not be pullable ([use a published image](guides/code-owners.md#use-a-published-image-instead)); to build the image from a reviewed commit, follow [GitHub Actions from a commit](guides/code-owners.md#8-add-crab-to-github-actions).
+The job summary, the action's outputs and the job log are still written. Restore a trusted database cache, or set `update-db: 'true'`: that step runs in its own container with network access before the isolated scan. Without the databases, an applicable dependency engine makes the scan incomplete. The default image may not be pullable ([use a published image](guides/code-owners.md#use-a-published-image-instead)); to build the image from a reviewed commit, follow [GitHub Actions from a commit](guides/code-owners.md#8-add-crab-to-github-actions).
 
 ## Operator checklist
 
 - Isolate the scan at the network layer: `--network none`, a Kubernetes NetworkPolicy or host firewall rules.
-- Choose a network policy: offline for scans, restricted for uploads, workers and downloads.
+- Choose a network policy: offline for scans, restricted for uploads, workers and downloads. pip engines and the Trivy update also need `engine_network: allow`.
 - Restrict who can read CI artifacts, code scanning alerts and job logs.
 - Define retention and deletion for the server database, its backups, CI artifacts and logs.
 - Protect `CRAB_CREDENTIAL_KEY`, `CRAB_TOKEN`, worker tokens and provider keys in a secret store.
