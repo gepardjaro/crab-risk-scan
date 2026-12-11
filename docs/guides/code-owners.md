@@ -506,7 +506,7 @@ How the job ends:
 
 #### Use a published image instead
 
-Building takes time and needs network access to Docker Hub, Debian, PyPI and GitHub. When a release image is published, use it instead: remove the build step, verify the image as described in [verifying published images](../ci.md#verifying-published-images), and pass its digest, for example `image-tag: 0.3.2@sha256:DIGEST`, with the default `image`. On 9 December 2026 `ghcr.io/jarhu/crab-risk-scan:0.3.2`, the action's default, could not be pulled (`not found`); check before you switch.
+Building takes time and needs network access to Docker Hub, Debian, PyPI and GitHub. When a release image is published, use it instead: remove the build step, verify the image as described in [verifying a release](../ci.md#verifying-a-release), and pass its digest, for example `image-tag: 0.3.2@sha256:DIGEST`, with the default `image`. On 9 December 2026 `ghcr.io/jarhu/crab-risk-scan:0.3.2`, the action's default, could not be pulled (`not found`); check before you switch.
 
 ### 9. Review a finding in a pull request
 
