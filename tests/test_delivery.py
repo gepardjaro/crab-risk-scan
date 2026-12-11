@@ -692,6 +692,46 @@ class ReleaseWorkflowTests(unittest.TestCase):
         self.assertNotIn("packages:", public)
 
 
+    def test_wheel_and_sdist_are_attested_before_upload_without_build_steps(self):
+        text = read(ROOT / ".github" / "workflows" / "release.yml")
+        attest = job_section(text, "attest-dist")
+        self.assertIn("needs: [build, controls]", attest)
+        self.assertIn("id-token: write", attest)
+        self.assertNotIn("contents: write", attest)
+        # Only the downloaded build output is signed: no checkout, script or package install holds the OIDC token.
+        self.assertNotIn("run:", attest)
+        self.assertEqual([re.sub(r"@.*", "", action) for action in re.findall(r"uses: (\S+)", attest)],
+                         ["actions/download-artifact", "actions/attest-build-provenance"])
+        needs = re.search(r"^    needs: \[(.+)\]$", job_section(text, "pypi"), re.MULTILINE)
+        self.assertIn("attest-dist", needs[1].split(", "))
+
+    def test_release_evidence_is_published_only_after_verification(self):
+        text = read(ROOT / ".github" / "workflows" / "release.yml")
+        evidence = job_section(text, "evidence")
+        self.assertIn("if: github.event_name == 'push' && github.ref_type == 'tag'", evidence)
+        self.assertIn("\n    environment:\n      name: release\n", evidence)
+        needs = re.search(r"^    needs: \[(.+)\]$", evidence, re.MULTILINE)
+        self.assertTrue({"build", "stage", "attest-dist", "verify-published"} <= set(needs[1].split(", ")))
+        self.assertNotIn("--clobber", evidence)
+        self.assertNotIn("gh release upload", evidence)
+        for option in ("--cert-identity", "--source-ref", "--source-digest", "--signer-digest", "--deny-self-hosted-runners"):
+            self.assertIn(option, evidence)
+        # Draft first, complete uploads checked, then publish, then an anonymous read-back.
+        order = ["-F draft=true", "--complete", "-F draft=false", "release_evidence.py verify"]
+        positions = [evidence.index(marker) for marker in order]
+        self.assertEqual(positions, sorted(positions))
+        self.assertIn("name: release-evidence-${{ github.run_attempt }}", evidence)
+
+    def test_documented_verification_pins_the_source_identity(self):
+        text = read(ROOT / "docs" / "ci.md")
+        section = text[text.index("### Verifying a release"):text.index("### Release settings")]
+        for option in ("--cert-identity", "--source-ref", "--source-digest", "--signer-digest", "--deny-self-hosted-runners"):
+            self.assertIn(option, section)
+        self.assertNotIn("--owner", section)
+        self.assertNotIn("--ignore-missing", section)
+        self.assertNotRegex(section, r"oci://ghcr\.io/\S+:\d")
+
+
 class RequirementTests(unittest.TestCase):
     def test_every_pinned_requirement_has_hashes(self):
         for path in REQUIREMENTS:

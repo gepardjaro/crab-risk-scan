@@ -181,16 +181,51 @@ rm -rf /tmp/uv-venv
 
 All are pinned to the multi-arch index digest. To update one, read the digest from the registry, for example `docker buildx imagetools inspect node:24-slim`, and replace tag and digest together. The server image’s Node build stage uses this digest pin; the WebUI jobs outside Docker in `test.yml` and `release.yml` use `node-version: lts/*`, not the same pinned runtime. `tests/test_delivery.py` checks the image pins.
 
-### Verifying published images
+### Verifying a release
 
-Pin the image by digest and verify its provenance before use:
+From the first release published after 11 December 2026, the GitHub Release `v<VERSION>` carries the qualified wheel and sdist, `SHA256SUMS` for both, and `crab-risk-scan-<VERSION>-release.json`. The manifest names the repository, tag, source commit, release workflow and run, the SHA-256 of both distributions, and the multi-architecture index digest of the scanner and server images with their `linux/amd64` and `linux/arm64` platform digests. The release workflow attests the wheel, sdist, `SHA256SUMS`, manifest and both image indexes with [GitHub artifact attestations](https://docs.github.com/actions/security-for-github-actions/using-artifact-attestations) (SLSA provenance signed through Sigstore), checks the uploaded assets before it publishes the release, and then verifies every asset downloaded without credentials. Releases 0.3.0 to 0.3.2 have no such assets, and their image release tags were never promoted.
 
-```sh
-gh attestation verify oci://ghcr.io/jarhu/crab-risk-scan:0.3.2 --repo jarhu/crab-risk-scan
-docker buildx imagetools inspect ghcr.io/jarhu/crab-risk-scan:0.3.2 --format '{{json .Manifest.Digest}}'
+Take the identity from the tag, never from a downloaded file. The commands use GitHub CLI options available in version 2.89. `sort | tail` selects the commit of an annotated tag (the `^{}` line) or the single line of a lightweight tag.
+
+```bash
+VERSION=X.Y.Z
+REPO=jarhu/crab-risk-scan
+COMMIT="$(git ls-remote "https://github.com/$REPO" "refs/tags/v$VERSION" "refs/tags/v$VERSION^{}" | sort -k2 | tail -n 1 | cut -f1)"
+identity=(--repo "$REPO" --cert-identity "https://github.com/$REPO/.github/workflows/release.yml@refs/tags/v$VERSION"
+          --source-ref "refs/tags/v$VERSION" --source-digest "$COMMIT" --signer-digest "$COMMIT" --deny-self-hosted-runners)
+mkdir "crab-$VERSION" && cd "crab-$VERSION"
+gh release download "v$VERSION" --repo "$REPO" --pattern SHA256SUMS --pattern "crab-risk-scan-$VERSION-release.json"
+gh attestation verify SHA256SUMS "${identity[@]}"
+gh attestation verify "crab-risk-scan-$VERSION-release.json" "${identity[@]}"
 ```
 
-Use the verified digest as `ghcr.io/jarhu/crab-risk-scan:0.3.2@sha256:...` in `image-tag` (GitHub, as `0.3.2@sha256:...`), `image` (Azure), `CRAB_IMAGE` (GitLab, Jenkins) or the pre-commit `entry`.
+Each command must exit 0. `gh attestation verify` rejects a file whose bytes differ from the attested ones, and an attestation from another repository, workflow, tag or commit. Do not drop an identity option to make a check pass.
+
+**PyPI.** Download the wheel without dependencies, check that it is the only file, then verify and install that file:
+
+```bash
+python3 -m pip download "crab-risk-scan==$VERSION" --no-deps --only-binary=:all: --dest pypi
+ls pypi
+gh attestation verify "pypi/crab_risk_scan-$VERSION-py3-none-any.whl" "${identity[@]}"
+(cd pypi && grep "  crab_risk_scan-$VERSION-py3-none-any.whl\$" ../SHA256SUMS | sha256sum --check --strict)
+python3 -m pip install --no-index --no-deps "pypi/crab_risk_scan-$VERSION-py3-none-any.whl"
+```
+
+`ls` must list only `crab_risk_scan-<VERSION>-py3-none-any.whl`. On macOS use `shasum -a 256 --check` instead of `sha256sum --check --strict`. Verify the sdist, `crab_risk_scan-<VERSION>.tar.gz`, from PyPI or the GitHub Release the same way. The core needs no dependencies. The provenance does not cover the dependencies of the `server` and `docx` extras: install those from your own reviewed, hash-locked requirements. PyPI also stores its own [PEP 740](https://peps.python.org/pep-0740/) attestation for each file, made by the `pypi` environment of the same workflow: `pypi-attestations verify pypi --repository https://github.com/jarhu/crab-risk-scan "pypi:crab_risk_scan-$VERSION-py3-none-any.whl"` checks it, but not the commit.
+
+**Containers.** Read the index digest from the verified manifest, verify it, compare it with the release tag and use only the digest:
+
+```bash
+for role in scanner server; do
+  ref="$(python3 -c 'import json, sys; i = json.load(open(sys.argv[1]))["images"][sys.argv[2]]; print(i["repository"] + "@" + i["digest"])' "crab-risk-scan-$VERSION-release.json" "$role")"
+  gh attestation verify "oci://$ref" "${identity[@]}"
+  test "$(docker buildx imagetools inspect "${ref%@*}:$VERSION" --format '{{json .Manifest.Digest}}')" = "\"${ref#*@}\"" && echo "$ref"
+done
+```
+
+Use the printed reference, for example `ghcr.io/jarhu/crab-risk-scan@sha256:...`, as `image-tag` `VERSION@sha256:...` (GitHub Actions), `image` (Azure), `CRAB_IMAGE` (GitLab, Jenkins) or in the pre-commit `entry`. Pulling by tag can return a different image later. The BuildKit provenance and SBOM stored beside each image are unsigned build metadata, not verification.
+
+For a host without network access, save the bundles and trust root on a connected machine with `gh attestation download FILE_OR_oci://REF --repo "$REPO"` and `gh attestation trusted-root > trusted_root.jsonl`, then add `--bundle <downloaded>.jsonl --custom-trusted-root trusted_root.jsonl` to the same `gh attestation verify` commands. A trust root expires: refresh it before each import.
 
 ### Release settings
 
@@ -199,14 +234,27 @@ For the first offline release’s qualification history, see the [0.3.0 decision
 | Setting | Value |
 |---|---|
 | Environment `pypi` | Required reviewers. Deployment tag rule `v*`. |
-| Environment `release` | Required reviewers. Deployment tag rule `v*`. Gates staging both images by digest and their promotion to release tags. |
+| Environment `release` | Required reviewers. Deployment tag rule `v*`. Gates staging both images by digest, their promotion to release tags and the `evidence` job, which publishes the GitHub Release. |
 | Tag ruleset | Restrict creation, update and deletion of `v*` tags to maintainers |
+| Immutable releases | Recommended. Once the `evidence` job publishes the release, GitHub refuses to change its assets or move its tag. |
 | PyPI | Trusted publisher for this repository, workflow `release.yml`, environment `pypi` |
 
 1. Rehearse without publishing. Run **Release** via `workflow_dispatch` on the proposed commit's branch, or push a `release/**` branch. It runs the upstream suite, builds the wheel **from the sdist** after compiling the WebUI, installs the wheel without an index, and builds and smokes the scanner and server on native Linux amd64 and arm64. The release scanner includes PowerShell and prefetched databases. `pip check` must pass in the installed application and pip-engine environments; a valid download hash does not prove that dependencies are compatible.
 2. Before tagging, run `python tests/deployment/release_controls.py jarhu/crab-risk-scan` with a GitHub CLI login. It checks for actual required reviewers, a single `v*` **tag** deployment policy on each environment, and enforced creation, update and deletion rules covering `refs/tags/v*` (or all tags) without exclusions. A maintainer must separately review who can bypass those rules and confirm the exact owner, project, workflow and environment in the PyPI trusted-publisher settings. A public PyPI lookup cannot verify a pending publisher. Do not tag if any check is missing.
-3. Record the reviewed full SHA, passing run/attempt URLs, evidence files, and any explicitly accepted residual finding with its owner and rationale. On the approved commit on `main`, create `v<VERSION>` where `VERSION` exactly matches `crab_risk_scan.__version__`. Use a new version, not an already published tag. In the tag run the suite and the distribution build start at once. After the build and the tag checks, `stage` requests the `release` environment and pushes each multi-architecture index once, by digest and without tags; the native amd64 and arm64 deployment jobs then qualify those staged indexes. `pypi` and the promotion job `images` wait for the build, the suite, that qualification, the `public` check and their environment approvals. Approve only that SHA and run. Do not use a fork tag, a PyPI API token or a manual registry upload as a substitute.
-4. After `stage` creates `ghcr.io/jarhu/crab-risk-scan` and `ghcr.io/jarhu/crab-risk-scan-server`, make both packages public. The `public` job resolves both staged indexes without credentials; if it fails, change the visibility and re-run the failed jobs. After publication the tag run fetches the wheel and sdist from PyPI, waiting up to about nine minutes for the PyPI JSON API to list both files after the upload, compares their SHA-256s with the built files and installs the downloaded wheel in a fresh offline environment. On both architectures it pulls the scanner and server using the **index digests returned by the pushes** and repeats the network-isolated scan and the SQLite/PostgreSQL deployment checks without rebuilding. Each platform image carries the databases fetched during its own build: record `database-sha256.json` for both architectures. Download `built-dist-evidence`, `offline-deployment-*`, both `image-ref-*` files and `published-evidence-*` and archive them with the release decision, because Actions artifacts expire. A partial upload or failed post-publication check is **not** a qualified release: retain the evidence and do not move the tag or replace published bytes. Before retrying, the workflow verifies the hashes of all existing PyPI files. Container tag promotion waits for verification of the complete public distribution. Re-run the failed jobs of the same run, never a new build: `pypi` uploads only the files PyPI does not have yet, and `verify-published` requires every published file and image to match the built artifacts.
+3. Record the reviewed full SHA, passing run/attempt URLs, evidence files, and any explicitly accepted residual finding with its owner and rationale. On the approved commit on `main`, push the tag `v<VERSION>` (`git tag v<VERSION> <SHA>` and `git push origin v<VERSION>`), where `VERSION` exactly matches `crab_risk_scan.__version__`. Do not create the GitHub Release by hand: the `evidence` job creates it as a draft and publishes it only after verification, and a release published earlier can no longer receive assets once immutable releases are on. Use a new version, not an already published tag. In the tag run the suite and the distribution build start at once. `attest-dist` attests the built wheel and sdist before `pypi` may run. After the build and the tag checks, `stage` requests the `release` environment and pushes each multi-architecture index once, by digest and without tags; the native amd64 and arm64 deployment jobs then qualify those staged indexes. `pypi` and the promotion job `images` wait for the build, the suite, that qualification, the `public` check and their environment approvals. Approve only that SHA and run. Do not use a fork tag, a PyPI API token or a manual registry upload as a substitute.
+4. After `stage` creates `ghcr.io/jarhu/crab-risk-scan` and `ghcr.io/jarhu/crab-risk-scan-server`, make both packages public. The `public` job resolves both staged indexes without credentials; if it fails, change the visibility and re-run the failed jobs. After publication the tag run fetches the wheel and sdist from PyPI, waiting up to about nine minutes for the PyPI JSON API to list both files after the upload, compares their SHA-256s with the built files and installs the downloaded wheel in a fresh offline environment. On both architectures it pulls the scanner and server using the **index digests returned by the pushes** and repeats the network-isolated scan and the SQLite/PostgreSQL deployment checks without rebuilding. Each platform image carries the databases fetched during its own build: record `database-sha256.json` for both architectures. The `evidence` job then requests the `release` environment again: approve it for the same run. It checks that the tag still names the run's commit and assembles `SHA256SUMS` and the release manifest from the qualified files and the newest passing `published-evidence-*` of each architecture. It verifies the attestations of the wheel, sdist and both image indexes against the tag, commit and workflow, and requires the same `gh attestation verify` options to reject a changed wheel, another commit and another tag. It checks that each image release tag resolves to the qualified index without credentials and attests `SHA256SUMS` and the manifest. It uploads only missing assets to the draft release, publishes it and verifies the public assets downloaded without credentials. These assets are what users check in [verifying a release](#verifying-a-release). Download `built-dist-evidence`, `offline-deployment-*`, `published-evidence-*` and `release-evidence-*` and archive them with the release decision: the qualification records are not release assets, and Actions artifacts expire. A partial upload or failed post-publication check is **not** a qualified release: retain the evidence and do not move the tag or replace published bytes. Before retrying, the workflow verifies the hashes of all existing PyPI files. Container tag promotion waits for verification of the complete public distribution. Re-run the failed jobs of the same run, never a new build: `pypi` uploads only the files PyPI does not have yet, and `verify-published` requires every published file and image to match the built artifacts.
+
+Recovery never deletes or replaces a published file, image tag or release asset. A release is verified only when the `evidence` job has passed. GitHub allows re-runs of a workflow run for 30 days, and recovery also needs the run's artifacts, which the repository's retention period removes. After either limit, or when a re-run cannot help, leave the release unverified, say so in its notes and publish a new version.
+
+| State after a failure | Published so far | Recovery |
+|---|---|---|
+| `attest-dist`, `public` or an earlier job failed | Nothing; staged images are untagged | Re-run the failed jobs. |
+| `pypi` failed during or after upload | Some or all PyPI files | Re-run the failed jobs. The preflight verifies the hashes of existing files and the upload adds only missing ones. |
+| `images` or `verify-published` failed | PyPI files, perhaps some image tags | Re-run the failed jobs. Promotion re-tags only the qualified index digests. |
+| `evidence` failed before uploading | PyPI files and image tags; no verified release | Re-run the failed jobs. A re-run attests identical bytes again, which adds an attestation but changes no subject. |
+| An asset upload was interrupted | An incomplete asset in the draft release | Re-run the failed jobs. Only an incomplete asset of a draft is deleted and uploaded again. |
+| A release asset differs from the qualified file, the release has an unexpected asset, or the tag names another commit | Unknown | Stop. Do not delete or replace anything. Investigate who changed it, yank the affected PyPI version if needed and publish a new version. |
+| The release workflow or `release_evidence.py` at the tag is defective | As above | A re-run uses the tagged files, so it cannot help. Fix `main` and publish a new version. |
 
 ## Repository security checks
 
