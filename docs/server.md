@@ -193,6 +193,32 @@ The server tracks each finding's state across the scans of a stream: one project
 
 Reports produced with `--service-map` or `--codeowners` carry per-finding ownership. The server stores it with each finding for the `service`, `owner` and `ownership` filters. Report downloads recount the ownership summary under the current exceptions. Ownership never grants access: a user named in CODEOWNERS still needs a project role.
 
+## SQLite data directory
+
+The SQLite database holds users, password hashes, session and API token digests, stored reports, SBOMs, findings and job log tails. `serve` and `admin` prepare its location before they open it, whether it comes from `--data-dir`, `CRAB_DATA_DIR`, the platform default or a `sqlite:///` URL in `--database` or `CRAB_DATABASE_URL`.
+
+| | POSIX | Windows |
+|---|---|---|
+| Missing directories | Created with mode 0700, whatever the umask | Created with mode 0700: Python 3.13 (also 3.12.4 and 3.11.10) restricts access to the owner; older versions inherit the parent's ACL |
+| Existing directories | Unchanged | Unchanged, inherited ACL |
+| Missing `crab.db` | Created empty with mode 0600 (`O_CREAT \| O_EXCL \| O_NOFOLLOW`) before SQLite opens it | Created by SQLite; inherits the directory's ACL |
+| `crab.db-wal`, `crab.db-shm`, `crab.db-journal` | SQLite gives them the database file's permissions, so 0600 for a database CRAB created | Inherited ACL |
+| Existing `crab.db` and companions | Unchanged; each must be a regular file, not a link. A startup warning names those that group or other accounts can access. | Unchanged; each must not be a link, junction or other reparse point |
+
+Directory links follow the [output file rules](reporting.md#output-files-and-directories): the working directory is untrusted unless it is the filesystem root or your home directory, so a relative data directory such as `--data-dir .crab-dev` must not pass through a symbolic link, junction or reparse point inside it. Other links are followed, except a POSIX symbolic link owned by another user than root or you. On Linux the parents of the data directory need only search permission (mode 0711 is enough); on other POSIX systems each parent must also be readable by the account that runs CRAB.
+
+A companion file without `crab.db` is refused, because SQLite would replay a stale journal into the new database: remove `crab.db-wal`, `crab.db-shm` and `crab.db-journal` together with `crab.db`. A refused location stops the server with `Server start failed: cannot prepare the SQLite database: ...` and an `admin` command with `admin: cannot prepare the SQLite database: ...`, both with exit status 2. SQLite opens the database by name after this check, so keep the data directory's parents writable only by the account that runs CRAB.
+
+| Path form | Handling |
+|---|---|
+| POSIX `//dir/crab.db` | Checked as `/dir/crab.db` |
+| Windows `\\?\C:\dir\crab.db` | Checked as `C:\dir\crab.db` |
+| Windows UNC `\\server\share\dir\crab.db`, `\\?\UNC\server\share\...` | Missing directories created as above and the files checked, but links in the path are followed: the share is your own choice, and a checkout cannot name one. SQLite's locking is unreliable on many network file systems, so prefer a local disk or PostgreSQL. |
+| Windows device paths `\\.\...` and other `\\?\...` forms | Refused |
+| URLs whose `uri` query flag is true (`uri=true`, `1`, `yes`, `on`, `t` or `y`) and `:memory:` | Passed to SQLite unchanged |
+
+On Windows the database is only as private as the data directory's ACL. The default, `%LOCALAPPDATA%\crab-risk-scan`, lies in the user profile. For an existing directory or another location, choose one whose ACL admits only the account that runs CRAB. PostgreSQL storage is outside these rules.
+
 ## Backup and restore
 
 | Database | Backup | Restore |
@@ -216,5 +242,6 @@ In Compose, the SQLite file is `/var/lib/crab/crab.db` in the `crab-data` volume
 | HTML reports | Downloaded with a sandbox Content Security Policy |
 | Transport | The server speaks plain HTTP. Terminate TLS at a reverse proxy and set `FORWARDED_ALLOW_IPS` to its address. |
 | SQLite | Write transactions serialize. Use PostgreSQL for many concurrent users or several API instances. |
+| SQLite files | See [SQLite data directory](#sqlite-data-directory). |
 
 [API reference](api.md) · [WebUI](webui.md) · [CI runner](ci.md) · [Reporting](reporting.md) · [Architecture](architecture.md)

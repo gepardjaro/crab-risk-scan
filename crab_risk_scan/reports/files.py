@@ -196,8 +196,9 @@ class _Parent:
             self.fd = None
 
 
-def _posix_parent(directory, roots, create):
-    flags = os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_CLOEXEC", 0)
+def _posix_parent(directory, roots, create, label):
+    # O_PATH (Linux) needs only search permission, so a parent mode such as 0711 does not stop the walk.
+    flags = os.O_RDONLY | getattr(os, "O_PATH", 0) | os.O_DIRECTORY | getattr(os, "O_CLOEXEC", 0)
     fd = os.open(directory.anchor, flags)
     path = Path(directory.anchor)
     inside = roots.match(path, os.fstat(fd))
@@ -214,8 +215,7 @@ def _posix_parent(directory, roots, create):
                 st = os.stat(name, dir_fd=fd, follow_symlinks=False)
             if stat.S_ISLNK(st.st_mode):
                 if inside:
-                    raise UnsafeOutputError(f"{_shown(path)}: is a symbolic link inside the scanned or working directory",
-                                            "link")
+                    raise UnsafeOutputError(f"{_shown(path)}: is a symbolic link inside {label}", "link")
                 if st.st_uid not in (0, os.geteuid()):
                     raise UnsafeOutputError(f"{_shown(path)}: is a symbolic link owned by another user", "link")
                 child = os.open(name, flags, dir_fd=fd)
@@ -240,7 +240,7 @@ def _posix_parent(directory, roots, create):
         raise
 
 
-def _path_parent(directory, roots, create):
+def _path_parent(directory, roots, create, label):
     path = Path(directory.anchor)
     inside = roots.match(path, os.stat(path))
     for name in directory.parts[1:]:
@@ -255,8 +255,7 @@ def _path_parent(directory, roots, create):
             st = os.lstat(path)
         if _reparse(st):
             if inside:
-                raise UnsafeOutputError(f"{_shown(path)}: is a link, junction or reparse point inside the scanned or "
-                                        "working directory", "link")
+                raise UnsafeOutputError(f"{_shown(path)}: is a link, junction or reparse point inside {label}", "link")
             st = os.stat(path)
             inside = _path_below(path, roots)
         if not stat.S_ISDIR(st.st_mode):
@@ -266,18 +265,23 @@ def _path_parent(directory, roots, create):
 
 
 @contextlib.contextmanager
-def checked_parent(target, *, untrusted=(), create=True):
-    """Yield the checked parent directory of a normalized output path."""
+def checked_parent(target, *, untrusted=(), create=True, label="the scanned or working directory"):
+    """Yield the checked parent directory of a normalized output path.
+
+    `label` names the untrusted directories in diagnostics; with no `untrusted` paths only the working
+    directory is untrusted.
+    """
     roots = _Roots(untrusted)
     walk = _posix_parent if os.name != "nt" else _path_parent
-    parent = walk(target.parent, roots, create)
+    parent = walk(target.parent, roots, create, label)
     try:
         yield parent
     finally:
         parent.close()
 
 
-def _destination(parent, name, target):
+def existing_file(parent, name, target):
+    """The lstat result of `name` in a checked parent, None if absent; refuses links and non-regular files."""
     existing = parent.lstat(name)
     if existing is not None and (_reparse(existing) or not stat.S_ISREG(existing.st_mode)):
         raise UnsafeOutputError(f"{_shown(target)}: exists and is not a regular file", "not_regular_file")
@@ -300,7 +304,7 @@ def atomic_write(path, data, *, untrusted=(), preserve=(), mode=0o600, create=Tr
     """
     target = normalize(path)
     with checked_parent(target, untrusted=untrusted, create=create) as parent:
-        existing = _destination(parent, target.name, target)
+        existing = existing_file(parent, target.name, target)
         if existing is not None and any(os.path.samestat(existing, st) for st in _inputs(preserve)):
             raise UnsafeOutputError("output must not replace an input file", "input")
         temp = f".crab-{secrets.token_hex(8)}.tmp"

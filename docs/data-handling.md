@@ -82,7 +82,7 @@ Never included: source fragments, secret values and tokens. CRAB does not read t
 | Temporary engine workspaces | Engine working folders and reports during a run | Private folders in the system temporary folder, removed after the run | Keep the temporary folder local |
 | Analysis preview and output | Redacted source excerpts (preview); model answers (output) | New file, 0600 on POSIX | Keep both private |
 | ChatGPT token store | Tokens of the signed-in account | Owner-only folder, or DPAPI on Windows ([locations](analysis-providers.md#chatgpt-plan-sign-in-with-chatgpt)) | Sign out when no longer needed |
-| Server database and volumes | See [what runs where](guides/system-owners.md#what-runs-where) | — | Define retention and deletion |
+| Server database and volumes | See [what runs where](guides/system-owners.md#what-runs-where) | New SQLite folders 0700 and database files 0600 on POSIX; link checks ([SQLite data directory](server.md#sqlite-data-directory)) | Define retention and deletion |
 | Server: `findings`, `finding_history`, `exceptions`, `workers`, `login_failures` tables | Finding fields above, their history, exception reviewers and reasons, worker names, user names and client addresses of failed sign-ins | — | Included in backups |
 | Server access log | Uvicorn writes client addresses and request paths to stdout, where the Docker log driver keeps them | — | Configure the log driver's rotation |
 | CI artifacts, code scanning alerts, job summaries and caches | Everything the CI publication channels carry | — | They follow the CI platform's visibility and retention settings |
