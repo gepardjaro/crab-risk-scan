@@ -144,10 +144,12 @@ The worker uses only the standard library. Each job runs this command in a priva
 ```text
 python -m crab_risk_scan scan <dir> --output <tmp>/report.json [--sbom --output <tmp>/sbom.cdx.json]
        [--engines E] [--fail-on L] [--revision SHA] [--branch REF] [--repository URL] [--engine-manifest FILE]
-       [--network-policy FILE ...]
+       [--network-policy FILE ...] [--engine-policy FILE ...]
 ```
 
 The worker checks `--engines` names against the engine registry before running the scan, and passes the normalized list (`osv` becomes `osv-scanner`). A job with an unknown name or with `trivy-image` fails with `invalid engines option: ...` and runs no scan.
+
+With `--engine-policy FILE` (repeatable), the worker resolves each [engine discovery policy](integrations.md#engine-discovery-policy) to an absolute path at startup, loads it with the system policy and `CRAB_ENGINE_POLICY`, refuses to start (exit 2) when a policy is invalid or contradicts the engine manifest, and passes the files to every scan. Each scan also loads the system policy and the inherited `CRAB_ENGINE_POLICY` (which must be absolute) and checks every policy file again against the job's source. An engine the policy blocks fails its import, so the stored scan is incomplete (exit 2). The scan inherits the worker's environment, which is part of the operator's trusted base.
 
 With `--engine-manifest` (default `CRAB_ENGINE_MANIFEST`), the worker refuses to start when the [engine manifest](integrations.md#engine-integrity-manifest) cannot be used and passes its absolute path to every scan. Each scan checks the manifest again against the job's source. A refused engine fails its import, so the stored scan is incomplete (exit 2).
 

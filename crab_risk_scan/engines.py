@@ -28,7 +28,7 @@ import zipfile
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath, PureWindowsPath
 
-from . import __version__, checkov_wheel, integrity, netpolicy
+from . import __version__, checkov_wheel, enginepolicy, integrity, netpolicy
 from .evidence import token
 from .rules import is_dockerfile
 
@@ -179,9 +179,13 @@ def engine_dirs():
     return dirs
 
 
-def discover(tool, explicit=None, target=None):
-    """Return (path, None) or (None, reason). Executables inside the target are always rejected."""
+def discover(tool, explicit=None, target=None, policy=enginepolicy.NO_POLICY):
+    """Return (path, None) or (None, reason). Executables inside the target are always rejected.
+
+    Under a managed or strict policy, see `_discover_managed`: PATH and CRAB_ENGINE_DIR are never used."""
     target = Path(target).resolve() if target is not None else None
+    if policy.restricts:
+        return _discover_managed(tool, explicit, target, policy)
     if explicit is not None:
         return (Path(explicit), None) if _usable(explicit, target) else (None, "invalid_engine_path")
     name = executable_name(tool)
@@ -190,6 +194,119 @@ def discover(tool, explicit=None, target=None):
         if _usable(candidate, target):
             return candidate, None
     return None, "not_installed"
+
+
+def _layouts(tool):
+    """Where a managed installation root holds `tool`: bin/<executable>; pwsh also at the root of its archive."""
+    name = executable_name(tool)
+    return (f"bin/{name}", name) if tool == "psscriptanalyzer" else (f"bin/{name}",)
+
+
+def _candidate_reason(tool, path, target, policy):
+    """Approve one candidate before it is chosen. A pip engine's virtual environment next to its launcher's
+    bin folder (CRAB's layout) must be approved as well when it exists."""
+    reason = policy.approve(os.fspath(path))
+    if reason is None and load_lock()["engines"].get(tool, {}).get("install") == "pip":
+        venv = Path(path).parent.parent / "venvs" / tool
+        if os.path.lexists(venv):
+            reason = enginepolicy.UNAPPROVED if _inside(venv, target) else policy.approve(str(venv), "directory")
+    return reason
+
+
+def _discover_managed(tool, explicit, target, policy):
+    """An explicit path is used only if approved, never replaced by a search. Otherwise the per-tool layouts
+    under the approved roots are searched in policy order and every candidate is approved before it is
+    chosen, so a candidate that fails cannot hide a later approved one. When none is approved, the reason
+    is the first refusal, engine_location_unapproved when only PATH or CRAB_ENGINE_DIR hold the tool (that
+    candidate is never run), or not_installed."""
+    if explicit is not None:
+        if not _usable(explicit, target):
+            return None, "invalid_engine_path"
+        reason = _candidate_reason(tool, explicit, target, policy)
+        return (None, reason) if reason else (Path(explicit), None)
+    refused = None
+    for candidate in policy.candidates(_layouts(tool)):
+        if not _usable(candidate, target):
+            continue
+        reason = _candidate_reason(tool, candidate, target, policy)
+        if reason is None:
+            return candidate, None
+        refused = refused or reason
+    if refused:
+        return None, refused
+    return None, enginepolicy.UNAPPROVED if discover(tool, None, target)[0] else "not_installed"
+
+
+def _managed_module(target, policy):
+    """(PSScriptAnalyzer manifest, None) from <root>/modules/PSScriptAnalyzer/<pinned>/ under the approved roots,
+    or (None, reason). The user's and the system's module folders are never searched."""
+    version = load_lock()["engines"]["psscriptanalyzer"]["version"]
+    refused = None
+    for candidate in policy.candidates((f"modules/PSScriptAnalyzer/{version}/PSScriptAnalyzer.psd1",)):
+        if not candidate.is_file() or _inside(candidate, target) or \
+                target is not None and target.is_relative_to(candidate.parent):
+            continue
+        reason = policy.approve(str(candidate), "module")
+        if reason is None:
+            return candidate, None
+        refused = refused or reason
+    return None, refused or "not_installed"
+
+
+def _approved(tool, executable, module, target, policy):
+    if reason := _candidate_reason(tool, executable, target, policy) or (
+            module is not None and policy.approve(str(module), "module")):
+        raise enginepolicy.Blocked(tool, reason)
+
+
+def managed_engine(tool, explicit, target, policy):
+    """Resolve `tool` under a managed policy without an engine manifest.
+
+    Returns (executable, module manifest, guard, None) for an approved installation, where the guard approves
+    it again before every launch, or (None, None, None, reason). Nothing that is refused is ever run."""
+    target = Path(target).resolve() if target is not None else None
+    executable, reason = discover(tool, explicit, target, policy)
+    module = None
+    if executable is not None and tool == "psscriptanalyzer":
+        module, reason = _managed_module(target, policy)
+    if reason is not None:
+        return None, None, None, reason
+    guard = policy.guard(functools.partial(_approved, tool, executable, module, target, policy))
+    return executable, module, guard, None
+
+
+def _verify_approved(manifest, tool, target, policy):
+    trusted = verify_engine(manifest, tool, target)
+    if reason := policy.manifest_reason(manifest, tool):
+        raise enginepolicy.Blocked(tool, reason)
+    pinned = load_lock()["engines"][tool]["version"]
+    if manifest.engines[tool]["version"] != pinned:
+        raise integrity.IntegrityError("manifest_invalid", f"engine manifest: the {tool} record names another "
+                                                           "version than the pinned engine")
+    if reason := policy.version_reason(tool, pinned):
+        raise enginepolicy.Blocked(tool, reason)
+    return trusted
+
+
+def trusted_engine(manifest, tool, target, policy=enginepolicy.NO_POLICY):
+    """(integrity.Trusted, guard) for an engine recorded in an engine manifest. Raises integrity.IntegrityError.
+
+    Under a managed or strict policy the installation must also be approved, the record's version must be
+    the pinned one, and a `versions` policy must approve it, all before any probe and again before each launch."""
+    if not policy.restricts:
+        return verify_engine(manifest, tool, target), functools.partial(verify_engine, manifest, tool, target)
+    check = functools.partial(_verify_approved, manifest, tool, target, policy)
+    return check(), policy.guard(check)
+
+
+def version_block(policy, tool, version, manifest=None):
+    """The reason a probed version blocks an engine under a managed or strict policy, or None: with a manifest
+    it must be the pinned version, otherwise every `versions` policy must approve it."""
+    if not policy.restricts:
+        return None
+    if manifest is not None:
+        return None if version == load_lock()["engines"][tool]["version"] else enginepolicy.MISMATCH
+    return policy.version_reason(tool, version)
 
 
 def pssa_manifest(target):
@@ -349,12 +466,17 @@ class Outcome:
     timed_out: bool = False
 
 
-def isolated_env(work, *, target=None, online=False, extra=None):
+def isolated_env(work, *, target=None, online=False, extra=None, search_path=None):
+    """The allow-listed environment of an engine child. `search_path` replaces the inherited PATH."""
     env = {}
     allowed = PASS_ENV | (NETWORK_ENV if online else set())
     for key, value in os.environ.items():
         if key.upper() in allowed:
             env[key] = value
+    if search_path is not None:
+        for key in [k for k in env if k.upper() == "PATH"]:
+            del env[key]
+        env["PATH"] = search_path
     for key in [k for k in env if k.upper() == "PATH"]:
         target_root = Path(target).resolve() if target is not None else None
         env[key] = os.pathsep.join(p for p in env[key].split(os.pathsep)
@@ -410,13 +532,15 @@ def run_isolated(command, work, *, timeout, target=None, env=None, stdout=None, 
                  write_limit=WRITE_LIMIT, guard=None):
     """Run one engine command. Diagnostics are discarded because they can quote target source.
 
-    In strict mode, `guard` verifies the installation before any child is started.
+    In strict mode, `guard` verifies the installation before any child is started. Under a managed or
+    strict engine policy it is an enginepolicy.Guard, which also sets the engine's PATH.
 
     On POSIX the engine runs under engine_guard.py, which holds a socket whose other end only
     this process holds. Closing it, on a stop or because this process died by any route,
     makes the guard kill the engine's process group. The engine survives the scan only if the
     guard itself is killed, or if the engine moves processes out of its group."""
-    engine_env = isolated_env(work, target=target, online=online, extra=env)
+    search_path = guard.search_path if isinstance(guard, enginepolicy.Guard) else None
+    engine_env = isolated_env(work, target=target, online=online, extra=env, search_path=search_path)
     options = {"cwd": work.cwd, "env": engine_env, "stdin": subprocess.DEVNULL, "stderr": subprocess.DEVNULL}
     link = end = None
     with contextlib.ExitStack() as stack:
@@ -1104,7 +1228,10 @@ def _prepare(engine, options, target, files, cache_dir, module_manifest=None):
     """Resolve one engine. Returns (meta, Launch) or (meta with status and reason, None).
 
     With an engine manifest the engine runs only from its verified installation, each launch is verified
-    again, and an applicable recorded engine that fails verification or its probe fails, even in `auto`."""
+    again, and an applicable recorded engine that fails verification or its probe fails, even in `auto`.
+    Under a managed or strict engine policy only approved installations are probed and run (see
+    `managed_engine` and `trusted_engine`); one that the policy refuses for its link, protection or
+    version fails even in `auto`, and a probed version the policy refuses never reaches a scan."""
     meta = {"origin": "engine", "version": None, "rule_pack": engine.rule_pack}
     applicable = engine.applicable(files, options)
     if engine.name == "checkov":
@@ -1113,11 +1240,14 @@ def _prepare(engine, options, target, files, cache_dir, module_manifest=None):
     if not applicable:
         return dict(meta, status="skipped", reason="not_applicable"), None
     manifest, guard, reason = options.engine_manifest, None, None
+    policy = options.engine_policy or enginepolicy.NO_POLICY
     try:
         if manifest is not None:
-            trusted = verify_engine(manifest, engine.tool, target)
+            trusted, guard = trusted_engine(manifest, engine.tool, target, policy)
             executable, module_manifest = trusted.executable, trusted.module_manifest
-            guard = functools.partial(verify_engine, manifest, engine.tool, target)
+        elif policy.restricts:
+            executable, module_manifest, guard, reason = managed_engine(
+                engine.tool, options.engine_paths.get(engine.tool), target, policy)
         else:
             executable, reason = discover(engine.tool, options.engine_paths.get(engine.tool), target)
         version = tool_version(engine.tool, executable, target=target, module_manifest=module_manifest,
@@ -1131,9 +1261,11 @@ def _prepare(engine, options, target, files, cache_dir, module_manifest=None):
         if manifest is not None:
             return dict(meta, status="failed", reason="version_unknown"), None
         # `auto` records missing engines as skipped; `all` and explicit names treat them as failures.
-        status = "skipped" if options.engines == "auto" else "failed"
+        status = "skipped" if options.engines == "auto" and reason not in enginepolicy.FAILURES else "failed"
         return dict(meta, status=status, reason=reason or "not_installed"), None
     meta["version"] = version
+    if blocked := version_block(policy, engine.tool, version, manifest):
+        return dict(meta, status="failed", reason=blocked), None
     if _inside(cache_dir, target):
         return dict(meta, status="failed", reason="cache_inside_target"), None
     if engine.tool == "trivy":
@@ -1169,9 +1301,10 @@ def run_engines(options, work_root, *, archive=None, omit_image=False, into=None
     for name in names:
         engine = REGISTRY[name]
         truncated = files.truncated and name != "trivy-image"
-        # Strict mode takes the module from the manifest; discovery would search other module folders.
+        # Strict mode takes the module from the manifest, and a managed policy from the approved roots;
+        # discovery would search other module folders.
         manifest = pssa_manifest(target) if engine.tool == "psscriptanalyzer" and options.engine_manifest is None \
-            else None
+            and not (options.engine_policy or enginepolicy.NO_POLICY).restricts else None
         meta, launch = _prepare(engine, options, target, files, cache_dir, manifest)
         if launch is not None and unsafe:
             meta, launch = dict(meta, status="failed", reason="work_dir_inside_target"), None
@@ -1209,10 +1342,11 @@ def run_engines(options, work_root, *, archive=None, omit_image=False, into=None
 # Listing
 
 
-def describe(engine_paths=None, manifest=None):
+def describe(engine_paths=None, manifest=None, policy=enginepolicy.NO_POLICY):
     """One record per tool: pinned version, resolved path and detected version.
 
-    With a manifest every recorded engine is verified before its version probe."""
+    With a manifest every recorded engine is verified before its version probe. Under a managed or strict
+    policy only approved installations are probed, and the status names why the policy refuses a tool."""
     lock = load_lock()["engines"]
     rows = []
     for tool in TOOLS:
@@ -1220,9 +1354,10 @@ def describe(engine_paths=None, manifest=None):
         path = module = guard = version = None
         try:
             if manifest is not None:
-                trusted = verify_engine(manifest, tool)
+                trusted, guard = trusted_engine(manifest, tool, None, policy)
                 path, module = trusted.executable, trusted.module_manifest
-                guard = functools.partial(verify_engine, manifest, tool)
+            elif policy.restricts:
+                path, module, guard, reason = managed_engine(tool, (engine_paths or {}).get(tool), None, policy)
             else:
                 path, reason = discover(tool, (engine_paths or {}).get(tool))
                 module = pssa_manifest(Path.cwd()) if tool == "psscriptanalyzer" and path else None
@@ -1236,7 +1371,8 @@ def describe(engine_paths=None, manifest=None):
         elif version is None:
             status = "not_installed" if tool == "psscriptanalyzer" and manifest is None else "version_unknown"
         else:
-            status = "ok" if version == entry.get("version") else "version_mismatch"
+            status = version_block(policy, tool, version, manifest) or (
+                "ok" if version == entry.get("version") else "version_mismatch")
         rows.append({"name": tool, "pinned": entry.get("version"), "path": str(path) if path else None,
                      "version": version, "status": status,
                      "engines": [name for name in ENGINES if REGISTRY[name].tool == tool]
@@ -1670,12 +1806,15 @@ def _write_manifest(dest, output, platform_key, entries, records, previous, pwsh
 
 
 def update_databases(cache_dir=None, directory=None, *, engine_paths=None, timeout=1800,
-                     opener=None, policy=netpolicy.NO_POLICY, log=print, manifest=None):
+                     opener=None, policy=netpolicy.NO_POLICY, log=print, manifest=None,
+                     engine_policy=enginepolicy.NO_POLICY):
     """Download the Trivy and OSV databases into the cache (networked).
 
     OSV archives go through the network policy (purpose `databases`). Trivy contacts registries that
     CRAB cannot check, so under a policy it runs only with `engine_network: allow`. With an engine
-    manifest, Trivy runs only from its verified installation, checked before each launch."""
+    manifest, Trivy runs only from its verified installation, checked before each launch. Under a managed
+    or strict engine policy Trivy runs only from an approved installation, and a version restriction is
+    checked with a probe before the download starts."""
     opener = opener or policy.opener("databases")
     cache_dir = Path(cache_dir or default_cache_dir()).resolve()
     target = Path(directory).resolve() if directory else None
@@ -1685,10 +1824,18 @@ def update_databases(cache_dir=None, directory=None, *, engine_paths=None, timeo
     guard = None
     try:
         if manifest is not None:
-            trivy, reason = verify_engine(manifest, "trivy", target).executable, None
-            guard = functools.partial(verify_engine, manifest, "trivy", target)
+            trusted, guard = trusted_engine(manifest, "trivy", target, engine_policy)
+            trivy, reason = trusted.executable, None
+        elif engine_policy.restricts:
+            trivy, _, guard, reason = managed_engine("trivy", (engine_paths or {}).get("trivy"), target,
+                                                     engine_policy)
         else:
             trivy, reason = discover("trivy", (engine_paths or {}).get("trivy"), target)
+        if trivy is not None and engine_policy.restricts and (manifest is not None or engine_policy.versions) \
+                and not (policy.active and not policy.engine_network):
+            version = tool_version("trivy", trivy, target=target, guard=guard)
+            reason = "version_unknown" if version is None else version_block(engine_policy, "trivy", version, manifest)
+            trivy = None if reason else trivy
     except integrity.IntegrityError as exc:
         print(f"crab-risk-scan: {exc}", file=sys.stderr)
         trivy, reason = None, exc.reason

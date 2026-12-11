@@ -10,7 +10,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from crab_risk_scan import netpolicy, pipeline
+from crab_risk_scan import enginepolicy, netpolicy, pipeline
 from crab_risk_scan.pipeline import ScanOptions
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -38,9 +38,11 @@ class Folder(unittest.TestCase):
 class OptionTests(Folder):
     def test_defaults(self):
         with mock.patch.object(netpolicy, "system_policy_path", return_value=None), \
-                mock.patch.dict(os.environ, {netpolicy.ENVIRONMENT: ""}):
+                mock.patch.object(enginepolicy, "system_policy_path", return_value=None), \
+                mock.patch.dict(os.environ, {netpolicy.ENVIRONMENT: "", enginepolicy.ENVIRONMENT: ""}):
             options = pipeline.options_from_args(parse("repo"))
-        self.assertEqual(options, ScanOptions(Path("repo"), network_policy=netpolicy.NO_POLICY))
+        self.assertEqual(options, ScanOptions(Path("repo"), network_policy=netpolicy.NO_POLICY,
+                                              engine_policy=enginepolicy.NO_POLICY))
         self.assertTrue(options.offline)
         self.assertEqual(options.engine_timeout, 900)
 

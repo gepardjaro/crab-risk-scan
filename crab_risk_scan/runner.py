@@ -395,8 +395,8 @@ def _image_coverage_line(coverage):
     return "Image secrets: " + ", ".join(parts)
 
 
-def summary_lines(report, *, exit_code, output_dir=None, upload=None):
-    """Plain-text run summary for any CI console."""
+def summary_lines(report, *, exit_code, output_dir=None, upload=None, engine_policy=None):
+    """Plain-text run summary for any CI console. An active `engine_policy` adds its mode."""
     policy = report.get("policy", {})
     counts = severity_counts(report)
     lines = [f"CRAB {plain(report.get('tool', {}).get('version', __version__))} scan of "
@@ -418,6 +418,8 @@ def summary_lines(report, *, exit_code, output_dir=None, upload=None):
                   for item in imports if item.get("status") not in ("complete", "imported")]
     lines.append(f"Coverage: {done} of {len(imports)} inputs complete"
                  + (f"; {', '.join(incomplete)}" if incomplete else ""))
+    if engine_policy is not None and engine_policy.active:
+        lines.append(f"Engine policy: {engine_policy.mode}")
     for name, scope in [*report.get("container_coverage", {}).items(), *report.get("parser_coverage", {}).items()]:
         reasons = ", ".join(plain(r) for r in scope["reasons"])
         lines.append(f"Native {plain(name)}: {plain(scope['status'])}; {scope['targets']} targets, "
@@ -674,7 +676,8 @@ def _reason(exc):
 
 def finish(result, *, directory, output_dir, platform, extra_formats=(), extra_outputs=(), template=None,
            server=None, project=None, token=None, annotations=50, no_fail=False, require_upload=False,
-           environ=None, stdout=None, stderr=None, started_at=None, network_policy=netpolicy.NO_POLICY):
+           environ=None, stdout=None, stderr=None, started_at=None, network_policy=netpolicy.NO_POLICY,
+           engine_policy=None):
     """Publish a finished scan: artifacts, upload, run record and platform integration. Returns the exit status."""
     environ = os.environ if environ is None else environ
     stdout = sys.stdout if stdout is None else stdout
@@ -778,7 +781,8 @@ def finish(result, *, directory, output_dir, platform, extra_formats=(), extra_o
             print(f"Top {len(lines)} unsuppressed findings:", file=stdout)
             for line in lines:
                 print(line, file=stdout)
-    for line in summary_lines(report, exit_code=exit_code, output_dir=output_dir, upload=upload_result):
+    for line in summary_lines(report, exit_code=exit_code, output_dir=output_dir, upload=upload_result,
+                              engine_policy=engine_policy):
         print(line, file=stdout)
     stdout.flush()
     return exit_code
@@ -896,6 +900,7 @@ def add_cli(subparsers):
 def run_ci(args):
     """`crab-risk-scan ci` handler."""
     from . import pipeline, reachability
+    from .enginepolicy import PolicyError
     from .integrity import IntegrityError
 
     for stream in (sys.stdout, sys.stderr):
@@ -930,9 +935,11 @@ def run_ci(args):
         # The whole checkout is untrusted in CI, not only the scanned subdirectory.
         parser.error(reachability.MESSAGE)
     try:
-        options = pipeline.options_from_args(args)
-    except IntegrityError as exc:
-        # Strict mode was requested but cannot be honoured: record why, like any scan without a report.
+        # The whole checkout is untrusted in CI: an engine policy file inside the workspace is refused.
+        options = pipeline.options_from_args(args, workspace=platform.workspace)
+    except (IntegrityError, PolicyError) as exc:
+        # Strict mode or an engine policy was requested but cannot be honoured: record why, like any scan
+        # without a report (engine_policy_invalid for a policy).
         print(f"error: {plain(str(exc))}", file=sys.stderr)
         _write_failed_run(args.output_dir, platform, started_at, exc.reason,
                           untrusted=(args.directory, platform.workspace))
@@ -942,8 +949,12 @@ def run_ci(args):
     try:
         result = pipeline.execute(options)
     except (OSError, ValueError) as exc:
-        reason = str(exc) if type(exc) is ValueError else type(exc).__name__
-        print(f"error: scan failed: {plain(reason)}", file=sys.stderr)
+        if isinstance(exc, (IntegrityError, PolicyError)):
+            # Fixed text; the run record keeps the stable reason.
+            message, reason = str(exc), exc.reason
+        else:
+            message = reason = str(exc) if type(exc) is ValueError else type(exc).__name__
+        print(f"error: scan failed: {plain(message)}", file=sys.stderr)
         raw_error = getattr(exc, "raw_error", None)
         if raw_error:
             print(f"error: keeping raw reports failed: {plain(raw_error)}", file=sys.stderr)
@@ -955,7 +966,7 @@ def run_ci(args):
                   extra_formats=[args.format] if args.format else [], extra_outputs=args.output,
                   template=args.template, server=args.server, project=args.project, token=token,
                   annotations=args.annotations, no_fail=args.no_fail, require_upload=args.require_upload,
-                  started_at=started_at, network_policy=options.network_policy)
+                  started_at=started_at, network_policy=options.network_policy, engine_policy=options.engine_policy)
 
 
 def _write_failed_run(output_dir, platform, started_at, reason, *, untrusted=(), raw_error=None, raw_folder=None):

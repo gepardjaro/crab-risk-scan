@@ -84,7 +84,9 @@ GitHub outputs: `exit-code`, `passed`, `actionable`, `suppressed`, `findings`, `
 | 1 | Policy failed |
 | 2 | Incomplete: the report has errors, artifacts could not be written, the scan could not run, a usage error, or an upload failure with `--require-upload` |
 
-Exit 2 takes precedence. `--no-fail` never hides an incomplete scan.
+Exit 2 takes precedence. `--no-fail` never hides an incomplete scan, including an engine that an [engine discovery policy](integrations.md#engine-discovery-policy) blocks. An invalid engine policy, or one inside the CI workspace, writes `crab-run.json` with `scan_error: engine_policy_invalid`.
+
+Engine discovery policies belong where the repository cannot change them. `--engine-policy` and `CRAB_ENGINE_POLICY` in a workflow can only narrow the operator's policy, and a workflow that the repository controls can choose another image or leave out a mounted file. Bake `/etc/crab-risk-scan/engine-policy.json` into an operator-controlled scanner image or self-hosted runner, or run the scan from a required workflow; see [where enforcement lives](integrations.md#engine-discovery-policy). The templates have no engine policy input.
 
 ## Trusted baselines
 
@@ -133,7 +135,7 @@ Create a project token with the `scan:upload` scope in the WebUI project setting
 |---|---|
 | Base | `python:3.13-slim`, pinned by digest. Dockerfile frontend `docker/dockerfile:1.7`, pinned by digest. |
 | Python dependencies | Hash-locked in `deployments/docker/requirements-scanner.txt`, installed with `pip install --require-hashes --no-deps`. CRAB itself is installed with `--no-deps --no-build-isolation`. |
-| Engines | `crab-risk-scan engines install --dest /opt/crab/engines`, checksum-verified. `CRAB_ENGINE_DIR=/opt/crab/engines/bin`. |
+| Engines | `crab-risk-scan engines install --dest /opt/crab/engines`, checksum-verified. `CRAB_ENGINE_DIR=/opt/crab/engines/bin`. No engine discovery policy; [derived images](integrations.md#engine-discovery-policy) can bake one. |
 | Databases | `CRAB_CACHE_DIR=/opt/crab/cache`, owned by uid 10001, mode 0755. Other uids can read but not write it. |
 | User | `crab`, uid and gid 10001. Runs under any uid; other uids need their own cache directory. |
 | Build context | Only `pyproject.toml`, `LICENSE`, `README.md`, `crab_risk_scan/` and the requirement file are copied. `.dockerignore` also excludes `.env` files, `scan/` and `.crab-cache`. |

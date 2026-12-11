@@ -1,0 +1,50 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/jarhu/crab-risk-scan/schemas/engine-policy-v1.schema.json",
+  "title": "CRAB engine discovery policy v1",
+  "description": "Where external engines may come from, which versions may run and which Mojo grammar libraries CRAB may load. CRAB additionally requires roots and the manifest to be normalized local paths, and roots to be canonical (not links, junctions or aliases).",
+  "type": "object",
+  "required": ["version", "discovery"],
+  "additionalProperties": false,
+  "properties": {
+    "version": {"const": 1},
+    "discovery": {"enum": ["auto", "managed", "strict"]},
+    "roots": {
+      "type": "array",
+      "maxItems": 64,
+      "items": {"type": "string", "minLength": 1}
+    },
+    "versions": {
+      "type": "object",
+      "propertyNames": {
+        "enum": ["opengrep", "bandit", "gitleaks", "checkov", "shellcheck", "psscriptanalyzer", "trivy", "osv-scanner",
+                 "syft"]
+      },
+      "additionalProperties": {
+        "type": "array",
+        "maxItems": 32,
+        "items": {"type": "string", "pattern": "^[0-9A-Za-z][0-9A-Za-z.+_-]{0,63}$"}
+      }
+    },
+    "manifest": {"type": "string", "minLength": 1},
+    "mojo_grammar": {
+      "type": "array",
+      "maxItems": 64,
+      "items": {"type": "string", "pattern": "^[0-9a-f]{64}$"}
+    }
+  },
+  "allOf": [
+    {
+      "if": {"properties": {"discovery": {"const": "auto"}}},
+      "then": {"maxProperties": 2}
+    },
+    {
+      "if": {"properties": {"discovery": {"enum": ["managed", "strict"]}}},
+      "then": {"required": ["roots"]}
+    },
+    {
+      "if": {"required": ["manifest"]},
+      "then": {"properties": {"discovery": {"const": "strict"}}}
+    }
+  ]
+}

@@ -11,8 +11,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from . import (engines, integrity, netpolicy, ownership, rawreports, reachability, rendered_compose, reports,
-               runtime_bench, sbom, triage)
+from . import (enginepolicy, engines, integrity, netpolicy, ownership, rawreports, reachability, rendered_compose,
+               reports, runtime_bench, sbom, triage)
 from .compose import (DEFAULT_ADMIN_PORTS, ComposeSettings, inspect_compose, is_compose, parse_admin_ports,
                       parse_hardening)
 from .evidence import INVALID, LEVELS, flow_path, network_path, token
@@ -91,6 +91,8 @@ class ScanOptions:
     compose_rendered: Path | None = None
     compose_metadata: dict | None = None
     engine_manifest: integrity.Manifest | None = None
+    # The effective engine policy; None loads the system policy and CRAB_ENGINE_POLICY when the scan starts.
+    engine_policy: enginepolicy.EnginePolicy | None = None
     ownership: "ownership.Settings | None" = None  # quoted: the field name shadows the module in the class body
     keep_raw: Path | None = None
     runtime_bench: tuple | None = None
@@ -532,6 +534,9 @@ def add_scan_arguments(parser):
     run.add_argument("--engine-manifest", type=Path, metavar="FILE",
                      help="strict mode: verify each engine against this manifest before every launch and never "
                           "fall back to another executable (default: CRAB_ENGINE_MANIFEST)")
+    run.add_argument("--engine-policy", type=Path, action="append", default=[], metavar="FILE",
+                     help="engine discovery policy (repeatable); it adds to the system policy and CRAB_ENGINE_POLICY "
+                          "and can never widen them")
     run.add_argument("--engine-timeout", type=positive_int, default=900, metavar="SECONDS",
                      help="per-engine timeout (default 900)")
     run.add_argument("--mojo-grammar", type=Path, metavar="PATH",
@@ -614,9 +619,12 @@ def dependency_graphs(pairs):
     return graphs
 
 
-def options_from_args(args):
-    """Convert parsed scan arguments. Raises ValueError for inconsistent options."""
+def options_from_args(args, *, workspace=None):
+    """Convert parsed scan arguments. Raises ValueError for inconsistent options, enginepolicy.PolicyError for an
+    unusable engine policy (also when a policy file lies in the CI `workspace`) and integrity.IntegrityError for an
+    unusable engine manifest."""
     directory = args.directory
+    engine_policy = enginepolicy.load(args.engine_policy, target=directory, workspace=workspace)
     if args.image_archive and len(args.image_archive) > 16:
         raise ValueError("at most 16 image archives are supported")
     archives = args.image_archive or []
@@ -650,6 +658,8 @@ def options_from_args(args):
     if grammar and (not grammar.is_absolute() or not grammar.is_file()
                     or grammar.resolve().is_relative_to(directory.resolve())):
         raise ValueError("--mojo-grammar requires a trusted library outside the scanned directory")
+    if grammar:
+        engine_policy.approve_grammar(grammar)
     paths = dict(args.engine_path)
     if len(paths) != len(args.engine_path):
         raise ValueError("--engine-path lists an engine more than once")
@@ -686,22 +696,50 @@ def options_from_args(args):
         runtime_bench=runtime_bench.settings(getattr(args, "docker_bench", []),
             getattr(args, "docker_bench_target", None), getattr(args, "docker_bench_expect", None),
             getattr(args, "docker_bench_max_age", 30), directory),
-        engine_manifest=load_engine_manifest(args.engine_manifest, directory, conflicts=bool(paths)),
-        dependency_graphs=graphs, derive_dependency_paths=bool(getattr(args, "derive_dependency_paths", False)),
-        advisory_symbols=symbols)
+        engine_manifest=load_engine_manifest(args.engine_manifest, directory, conflicts=bool(paths),
+                                             policy=engine_policy),
+        engine_policy=engine_policy, dependency_graphs=graphs,
+        derive_dependency_paths=bool(getattr(args, "derive_dependency_paths", False)), advisory_symbols=symbols)
 
 
-def load_engine_manifest(path, directory=None, *, conflicts=False):
+def load_engine_manifest(path, directory=None, *, conflicts=False, policy=enginepolicy.NO_POLICY):
     """The strict-mode manifest from the flag or CRAB_ENGINE_MANIFEST, or None. Raises integrity.IntegrityError
-    (a ValueError) for an invalid manifest and ValueError when explicit engine paths are also given."""
-    path = path or os.environ.get(integrity.ENVIRONMENT) or None
+    (a ValueError) for an invalid manifest and ValueError when explicit engine paths are also given.
+
+    Under a managed or strict engine policy the policy's manifest wins and the others may only repeat it, strict
+    mode needs a manifest from some source, and the manifest's installation must be approved
+    (enginepolicy.PolicyError otherwise)."""
+    path = policy.manifest_path(path or os.environ.get(integrity.ENVIRONMENT) or None)
     if path is None:
         return None
     if conflicts:
         raise ValueError("explicit engine paths cannot be combined with an engine manifest, which names every "
                          "executable")
     target = Path(directory).resolve() if directory is not None else None
-    return integrity.load(path, platform=engines.current_platform(), target=target)
+    manifest = integrity.load(path, platform=engines.current_platform(), target=target)
+    policy.check_manifest(manifest)
+    return manifest
+
+
+def _with_engine_policy(options):
+    """Options with the effective engine policy and the manifest it selects, so a scan built without
+    options_from_args follows the operator's policy too. Raises enginepolicy.PolicyError, integrity.IntegrityError
+    or ValueError before anything runs."""
+    policy = options.engine_policy
+    if policy is None:
+        policy = enginepolicy.load(target=options.directory)
+    manifest = options.engine_manifest
+    if policy.restricts:
+        path = policy.manifest_path(manifest.path if manifest is not None else None)
+        if manifest is None and path is not None:
+            manifest = load_engine_manifest(path, options.directory, conflicts=bool(options.engine_paths),
+                                            policy=policy)
+        elif manifest is not None:
+            if options.engine_paths:
+                raise ValueError("explicit engine paths cannot be combined with an engine manifest, which names "
+                                 "every executable")
+            policy.check_manifest(manifest)
+    return replace(options, engine_policy=policy, engine_manifest=manifest)
 
 
 def _failed_archive(options, local, ordinal, error):
@@ -811,8 +849,10 @@ def _archive_image(options, work, local, inputs, ordinal, image, output, probe, 
         (producer, report, meta), = engines.run_engines(selection, work, archive=image.archive)
         if before and meta.get("status") == "complete" and before == image_comparison.database_identity(cache, options.directory):
             row["advisory_db"] = before
-        # Under auto, an engine that is not installed, or not recorded in a strict manifest, is skipped.
-        if options.engines == "auto" and meta.get("reason") in ("not_installed", "not_in_manifest"):
+        # Under auto, an engine that is not installed, not recorded in a strict manifest, or found only outside
+        # the roots of an engine policy, is skipped.
+        if options.engines == "auto" and meta.get("reason") in ("not_installed", "not_in_manifest",
+                                                                 enginepolicy.UNAPPROVED):
             meta["status"] = "skipped"
         inputs.append((producer, report, dict(meta, archive=image)))
         row["package_input"] = len(inputs)
@@ -855,10 +895,11 @@ def _image_inventory(options, local, ordinal, image, row, state):
             if not state.probed:
                 state.probed = True
                 state.version = sbom.syft_version(options.directory, options.engine_paths.get("syft"),
-                                                  options.engine_manifest)
+                                                  options.engine_manifest, options.engine_policy)
             documents = sbom.generate(options.directory, options.engine_paths.get("syft"),
                                       options.image_sbom_formats, timeout=options.engine_timeout,
-                                      revision=options.revision, archive=image, manifest=options.engine_manifest)
+                                      revision=options.revision, archive=image, manifest=options.engine_manifest,
+                                      policy=options.engine_policy)
         except SbomError as exc:
             reason = exc.reason
             if exc.setup:
@@ -950,7 +991,9 @@ def execute(options):
     """Run built-in checks, engines and imports for one snapshot and evaluate the policy.
 
     Raises netpolicy.PolicyError or PolicyDenied (both ValueError) before any engine starts when
-    the network policy is invalid or refuses an online scan. Raises plain ValueError with a fixed message,
+    the network policy is invalid or refuses an online scan, and enginepolicy.PolicyError or
+    integrity.IntegrityError (both ValueError, with fixed messages) when the engine policy is invalid, contradicts
+    the engine settings or refuses the Mojo grammar. Raises plain ValueError with a fixed message,
     before any engine starts, for --image-secrets, --image-lifecycle or --image-platform without a local
     archive, for inconsistent image platform requests and for an invalid or untrusted lifecycle or image
     reference policy file, and for image_sbom_formats without image_sbom and an archive or combined with
@@ -960,6 +1003,7 @@ def execute(options):
     class name of an OSError."""
     if options.image_secrets and not options.image_archive:
         raise ValueError("--image-secrets requires at least one local image archive")
+    options = _with_engine_policy(options)
     image_state = None
     if options.image_sbom_formats:
         if not options.image_sbom or not options.image_archive:
@@ -987,9 +1031,10 @@ def execute(options):
         (options.network_policy or netpolicy.load()).require_engine_network("--online")
     root = options.directory
     images = Inventory()
-    local = scan(root, grammar=options.mojo_grammar, strict=options.engines == "all",
-                 compose=options.compose, images=images, discover_images=options.discover_images,
-                 dockerfile_build=options.dockerfile_build)
+    with options.engine_policy.private_grammar(options.mojo_grammar) as grammar:
+        local = scan(root, grammar=grammar, strict=options.engines == "all",
+                     compose=options.compose, images=images, discover_images=options.discover_images,
+                     dockerfile_build=options.dockerfile_build)
     if options.compose_rendered is not None:
         metadata = options.compose_metadata or rendered_compose.settings(options.compose_rendered, None, [], None)
         rendered_compose.analyze(options.compose_rendered, root, metadata, options.compose, local)
@@ -1032,7 +1077,7 @@ def _run(options, root, work, local, images, inputs, inventory, sboms, image_sta
                 sboms.update(generate(root, options.engine_paths.get("syft"), options.sbom_formats,
                                       timeout=options.engine_timeout, revision=options.revision,
                                       archive=archive if options.image_sbom else None,
-                                      manifest=options.engine_manifest))
+                                      manifest=options.engine_manifest, policy=options.engine_policy))
                 if options.image_sbom:
                     local["sbom_digest"] = archive.digest
                     local["image_archives"][0]["sbom"] = "complete"

@@ -579,7 +579,8 @@ class WorkerUnitTests(unittest.TestCase):
     @staticmethod
     def server_args(server, **extra):
         values = dict(server=server, token="crab_synthetic_TOKEN", allow_insecure_server=False, name=None, once=True,
-                      poll_interval=1, allow_git=False, scan_root=[], git_host=[], timeout=10, network_policy=[], engine_manifest=None)
+                      poll_interval=1, allow_git=False, scan_root=[], git_host=[], timeout=10, network_policy=[], engine_manifest=None,
+                      engine_policy=[])
         values.update(extra)
         return argparse.Namespace(**values)
 
@@ -750,7 +751,7 @@ def isolated_run(test, args, stderr=None):
 def run_args(server, **extra):
     values = dict(server=server, token="crab_synthetic_TOKEN", allow_insecure_server=False, name="unit", once=True,
                   poll_interval=0.01, allow_git=False, scan_root=[], git_host=[], timeout=10, network_policy=[],
-                  engine_manifest=None)
+                  engine_manifest=None, engine_policy=[])
     values.update(extra)
     return argparse.Namespace(**values)
 
