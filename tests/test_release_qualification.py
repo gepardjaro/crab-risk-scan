@@ -6,6 +6,7 @@ from pathlib import Path
 import tempfile
 import unittest
 from unittest.mock import patch
+from urllib.error import HTTPError
 
 from deployment import distribution, release_controls
 
@@ -60,3 +61,50 @@ class PublicDistributionTests(unittest.TestCase):
                 else:
                     with self.assertRaisesRegex(ValueError, "SHA-256 differs"):
                         distribution.published("1", hashes, Path(tmp), {}, allow_partial=True)
+
+    def test_published_check_waits_for_pypi_to_list_every_file(self):
+        data = {"wheel": b"qualified wheel", "sdist": b"qualified sdist"}
+        hashes = {name: hashlib.sha256(value).hexdigest() for name, value in data.items()}
+
+        def release(*names):
+            entries = [{"filename": name, "url": "https://files.pythonhosted.org/" + name, "yanked": False,
+                        "digests": {"sha256": hashes[name]}} for name in names]
+            return io.BytesIO(json.dumps({"info": {"version": "1", "name": distribution.PROJECT},
+                                          "urls": entries}).encode())
+
+        missing = HTTPError("https://pypi.org/pypi/crab-risk-scan/1/json", 404, "Not Found", {}, None)
+        responses = [missing, release("wheel"), release("wheel", "sdist"),
+                     io.BytesIO(data["wheel"]), io.BytesIO(data["sdist"])]
+        with tempfile.TemporaryDirectory() as tmp, patch.object(distribution, "urlopen", side_effect=responses), \
+                patch.object(distribution.time, "sleep") as sleep:
+            urls = {}
+            distribution.published("1", hashes, Path(tmp), urls, delays=(1, 2, 3))
+            self.assertEqual(sorted(urls), ["sdist", "wheel"])
+        self.assertEqual([call.args for call in sleep.call_args_list], [(1,), (2,)])
+
+    def test_published_check_fails_once_the_wait_is_over(self):
+        hashes = {"wheel": "0" * 64, "sdist": "1" * 64}
+        for answer, reason in ((None, "PyPI has no release"), ("wheel", "PyPI release is incomplete")):
+            def respond(*args, **kwargs):
+                if answer is None:
+                    raise HTTPError("https://pypi.org/pypi/crab-risk-scan/1/json", 404, "Not Found", {}, None)
+                entry = {"filename": answer, "url": "https://files.pythonhosted.org/" + answer, "yanked": False,
+                         "digests": {"sha256": hashes[answer]}}
+                return io.BytesIO(json.dumps({"info": {"version": "1", "name": distribution.PROJECT},
+                                              "urls": [entry]}).encode())
+            with self.subTest(reason=reason), tempfile.TemporaryDirectory() as tmp, \
+                    patch.object(distribution, "urlopen", side_effect=respond) as fetch, \
+                    patch.object(distribution.time, "sleep") as sleep, self.assertRaisesRegex(ValueError, reason):
+                distribution.published("1", hashes, Path(tmp), {}, delays=(1, 1))
+            self.assertEqual((fetch.call_count, sleep.call_count), (3, 2))
+
+    def test_differing_hash_fails_without_waiting(self):
+        hashes = {"wheel": "0" * 64, "sdist": "1" * 64}
+        entry = {"filename": "wheel", "url": "https://files.pythonhosted.org/wheel", "yanked": False,
+                 "digests": {"sha256": "2" * 64}}
+        release = {"info": {"version": "1", "name": distribution.PROJECT}, "urls": [entry]}
+        with tempfile.TemporaryDirectory() as tmp, \
+                patch.object(distribution, "urlopen", return_value=io.BytesIO(json.dumps(release).encode())), \
+                patch.object(distribution.time, "sleep") as sleep, self.assertRaisesRegex(ValueError, "SHA-256 differs"):
+            distribution.published("1", hashes, Path(tmp), {}, allow_partial=True, delays=(1,))
+        sleep.assert_not_called()
