@@ -500,7 +500,7 @@ The server keeps each project's scans, findings, exceptions and history. Maintai
 
 - A maintainer records an exception in the WebUI finding drawer or with `PUT /projects/{key}/exceptions/{fingerprint}`, which needs a signed-in session, not an API token. The server sets `reviewer` to the signed-in user ([exceptions](../api.md#exceptions)).
 - Give a justification only with `not_affected`. At the verified revision the API also accepts one for `accepted` and `false_positive`, but the exported file then makes `crab-risk-scan gate` exit 2 with `invalid_exceptions`.
-- No exception applies to a credential finding without a credential identity. Check `exception_eligible` on the finding item ([scans](../api.md#scans)); the WebUI shows "Exceptions do not apply" instead of the triage form ([finding history](../webui.md#finding-history)), and the API answers 422 when no stored finding of the project with that fingerprint has an identity ([exceptions](../api.md#exceptions)).
+- No exception applies to a credential finding without a credential identity. Check `exception_eligible` on the finding item ([scans](../api.md#scans)); the WebUI shows "Exceptions do not apply" instead of the triage form ([finding history](../webui.md#finding-history)), and the API answers 422 when stored findings of the project carry the fingerprint and none has an identity ([exceptions](../api.md#exceptions)).
 - All workers of a deployment share one `CRAB_CREDENTIAL_KEY` for every project, and CI runners that upload to the server need the same key ([workers](../server.md#workers), [step 8](#8-review-credential-exceptions)).
 - `GET /projects/{key}/exceptions/export` downloads an exceptions v2 file for CI, as in step 7.
 

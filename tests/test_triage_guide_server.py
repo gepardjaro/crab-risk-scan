@@ -115,22 +115,23 @@ class TriageGuideServerTests(ServerCase):
             self.assertTrue(response.content.startswith(b"PK"))
 
     def test_keyless_credential_not_exception_eligible(self):
-        scan = self.upload(report=self.keyless)["id"]
         fingerprint = self.keyless["findings"][0]["fingerprint"]
-        # The only stored finding with this fingerprint has no credential identity, so the API rejects the exception.
-        response = self.call("PUT", f"/projects/demo/exceptions/{fingerprint}",
-                             json={"status": "accepted", "reason": "Synthetic example: placeholder value.",
-                                   "expires": "2099-12-31"})
-        self.assertEqual(response.status_code, 422, response.text)
-        self.assertEqual(response.json()["detail"],
-                         "exceptions do not apply to credential findings without a credential identity")
-        self.assertEqual(self.ok("GET", "/projects/demo/exceptions")["items"], [])
+        path = f"/projects/demo/exceptions/{fingerprint}"
+        body = {"status": "accepted", "reason": "Synthetic example: placeholder value.", "expires": "2099-12-31"}
+        # Recorded before any scan carries the fingerprint, the exception is stored but never applies to the finding.
+        self.ok("PUT", path, json=body)
+        scan = self.upload(report=self.keyless)["id"]
         rows = self.ok("GET", f"/scans/{scan}/findings?category=secrets")["items"]
         self.assertEqual([(r["fingerprint"], r["exception_eligible"], r["suppressed"]) for r in rows],
                          [(fingerprint, False, False)])
         summary = self.ok("GET", f"/scans/{scan}")
         self.assertEqual((summary["suppressed"], summary["total"]), (0, 1))
         self.assertEqual((summary["policy"]["actionable"], summary["policy"]["suppressed"]), (1, 0))
+        # The only stored finding with this fingerprint has no credential identity, so the API now rejects changes.
+        response = self.call("PUT", path, json=body)
+        self.assertEqual(response.status_code, 422, response.text)
+        self.assertEqual(response.json()["detail"],
+                         "exceptions do not apply to credential findings without a credential identity")
 
 
 if __name__ == "__main__":
