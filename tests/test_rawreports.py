@@ -112,6 +112,73 @@ class ValidationTests(Folder):
             rawreports.validate(self.base / "alias" / "raw", self.target)
         self.assertEqual(rawreports.validate(self.raw, self.target), self.raw)
 
+    def link(self, source, link):
+        try:
+            os.symlink(source, link, target_is_directory=True)
+        except (OSError, NotImplementedError) as exc:
+            if os.name != "nt":
+                self.skipTest(f"cannot create symbolic links here: {exc}")
+            import _winapi
+
+            _winapi.CreateJunction(str(source), str(link))
+
+    def test_a_link_planted_in_the_working_or_scanned_directory_is_refused(self):
+        # A checkout ships `debug -> elsewhere`: the raw copy must not follow it, as report outputs do not.
+        elsewhere = self.base / "elsewhere"
+        elsewhere.mkdir()
+        self.link(elsewhere, self.target / "debug")
+        self.addCleanup(os.chdir, os.getcwd())
+        os.chdir(self.target)
+        for path in (Path("debug") / "raw", self.target / "debug" / "raw"):
+            with self.subTest(path=str(path)), self.assertRaisesRegex(ValueError, "link or junction"):
+                self.parse(".", "--keep-raw", path, "--cache-dir", self.cache)
+        # The scanned directory is untrusted even when the working directory is elsewhere.
+        os.chdir(self.base)
+        with self.assertRaisesRegex(ValueError, "link or junction"):
+            rawreports.validate(self.target / "debug" / "raw", self.target)
+        self.assertEqual(list(elsewhere.iterdir()), [])
+
+    def test_a_link_outside_the_untrusted_directories_is_followed(self):
+        # The operator's own environment, such as macOS /var -> /private/var.
+        elsewhere = self.base / "elsewhere"
+        elsewhere.mkdir()
+        self.link(elsewhere, self.base / "operator")
+        self.addCleanup(os.chdir, os.getcwd())
+        os.chdir(ROOT)
+        self.assertEqual(rawreports.validate(self.base / "operator" / "raw", self.target),
+                         self.base / "operator" / "raw")
+
+    def test_the_ci_workspace_is_untrusted_and_must_not_hold_the_folder(self):
+        workspace = self.base
+        with self.assertRaisesRegex(ValueError, "the CI workspace"):
+            rawreports.validate(self.base / "raw", self.target, workspace=workspace)
+        # A workspace that is the filesystem root or the home directory is the operator's, as for the cwd.
+        with mock.patch.object(os.path, "expanduser", return_value=str(self.base)):
+            self.assertEqual(rawreports.validate(self.base / "raw", self.target, workspace=self.base), self.base / "raw")
+            # keep() must use the same roots, or a path validate() accepted would fail after the scan.
+            self.assertEqual(rawreports.roots(self.target, self.base), (self.target,))
+            operator, home_folder = self.base / "operator", self.base / "elsewhere-home"
+            home_folder.mkdir()
+            self.link(home_folder, operator)
+            self.addCleanup(os.chdir, os.getcwd())
+            os.chdir(ROOT)
+            folder = rawreports.validate(operator / "raw", self.target, workspace=self.base)
+            self.assertIsNone(rawreports.keep(folder, [], "rev", untrusted=rawreports.roots(self.target, self.base)))
+            self.assertTrue((home_folder / "raw").is_dir())
+        elsewhere = self.base.parent / (self.base.name + "-elsewhere")
+        elsewhere.mkdir()
+        self.addCleanup(elsewhere.rmdir)
+        nested = self.base / "ws"
+        nested.mkdir()
+        self.link(elsewhere, nested / "debug")
+        with self.assertRaisesRegex(ValueError, "link or junction"):
+            rawreports.validate(nested / "debug" / "raw", self.target, workspace=nested)
+
+    def test_a_parent_that_cannot_be_checked_is_a_usage_error(self):
+        with mock.patch.object(rawreports, "checked_parent", side_effect=PermissionError(13, "denied")), \
+                self.assertRaisesRegex(ValueError, "cannot be checked"):
+            rawreports.validate(self.raw, self.target)
+
     def test_names_not_created_yet_are_compared_by_folded_spelling(self):
         # --output-dir is usually created after the raw folder: a spelling the volume may treat as the
         # same name (case, NFC/NFD) is refused before either exists.
@@ -345,8 +412,8 @@ class LimitTests(Folder):
     def test_write_errors_become_a_token(self):
         real_open, real_close, created = os.open, os.close, set()
 
-        def tracking_open(path, flags, *args):
-            fd = real_open(path, flags, *args)
+        def tracking_open(path, flags, *args, **kwargs):
+            fd = real_open(path, flags, *args, **kwargs)
             if flags & os.O_CREAT and Path(path).name != rawreports.MANIFEST:
                 created.add(fd)
             return fd
@@ -363,6 +430,55 @@ class LimitTests(Folder):
         # Partial copies are removed; the manifest cannot list a complete input without its file.
         self.assertEqual([p.name for p in self.raw.iterdir()], ["run-manifest.json"])
         self.assertEqual(json.loads((self.raw / "run-manifest.json").read_text())["reports"], [])
+
+    def test_a_failed_manifest_write_leaves_no_manifest(self):
+        real_open, real_close, manifest = os.open, os.close, set()
+
+        def tracking_open(path, flags, *args, **kwargs):
+            fd = real_open(path, flags, *args, **kwargs)
+            if flags & os.O_CREAT and Path(path).name == rawreports.MANIFEST:
+                manifest.add(fd)
+            return fd
+
+        def deferred_error(fd):
+            real_close(fd)
+            if fd in manifest:
+                manifest.discard(fd)
+                raise OSError(122, "Disk quota exceeded")
+
+        with mock.patch.object(rawreports.os, "open", tracking_open), \
+                mock.patch.object(rawreports.os, "close", deferred_error):
+            self.assertEqual(rawreports.keep(self.raw, self.inputs(3), "rev"), "write_failed")
+        self.assertEqual([p.name for p in self.raw.iterdir()], ["01-bandit.json"])
+
+    @unittest.skipUnless(POSIX, "directory descriptors are POSIX")
+    def test_a_parent_replaced_by_a_link_after_validation_is_refused(self):
+        parent, elsewhere = self.base / "debug", self.base / "elsewhere"
+        parent.mkdir()
+        elsewhere.mkdir()
+        folder = rawreports.validate(parent / "raw", self.target, workspace=self.base / "ws")
+        parent.rmdir()
+        parent.symlink_to(elsewhere)
+        self.assertEqual(rawreports.keep(folder, self.inputs(3), "rev", untrusted=(self.target, self.base)), "symlink")
+        self.assertEqual(list(elsewhere.iterdir()), [])
+
+    @unittest.skipUnless(POSIX, "directory descriptors are POSIX")
+    def test_files_land_in_the_folder_that_was_created(self):
+        # Renaming the new folder mid-copy and planting a link in its place cannot redirect the copies.
+        moved, elsewhere = self.base / "moved", self.base / "elsewhere"
+        elsewhere.mkdir()
+        real_copy = rawreports._copy
+
+        def swap_then_copy(source, folder, stem, budget):
+            if not moved.exists():
+                self.raw.rename(moved)
+                self.raw.symlink_to(elsewhere)
+            return real_copy(source, folder, stem, budget)
+
+        with mock.patch.object(rawreports, "_copy", swap_then_copy):
+            self.assertIsNone(rawreports.keep(self.raw, self.inputs(3), "rev"))
+        self.assertEqual(sorted(p.name for p in moved.iterdir()), ["01-bandit.json", "run-manifest.json"])
+        self.assertEqual(list(elsewhere.iterdir()), [])
 
     def test_existing_folder_is_never_reused(self):
         self.raw.mkdir()
@@ -422,6 +538,46 @@ class CommandTests(Folder):
         with mock.patch.object(rawreports, "keep", planted):
             result = pipeline.execute(self.options(keep_raw=race))
         self.assertEqual(result.raw_error, "exists")
+
+    def test_ci_refuses_a_folder_inside_the_workspace_and_a_link_planted_there(self):
+        # A monorepo job scans a subdirectory; the rest of the checkout is untrusted too.
+        elsewhere = self.base / "elsewhere"
+        elsewhere.mkdir()
+        (self.base / "debug").symlink_to(elsewhere)
+        env = {key: value for key, value in os.environ.items()
+               if not key.startswith(("GITHUB_", "GITLAB_", "CI_", "BUILD_", "SYSTEM_", "TF_BUILD", "JENKINS_"))
+               and key not in ("WORKSPACE", "CI")}
+        env.update(GITHUB_ACTIONS="true", GITHUB_WORKSPACE=str(self.base))
+        bandit = fake_engine(self.base / "bin" / "bandit", BANDIT_OK)
+        for keep, message in ((self.base / "raw", "must not overlap the CI workspace"),
+                              (self.base / "debug" / "raw", "must not overlap the CI workspace")):
+            with self.subTest(keep=keep.name):
+                result = subprocess.run([sys.executable, "-m", "crab_risk_scan", "ci", str(self.target),
+                                         "--engines", "bandit", "--engine-path", f"bandit={bandit}",
+                                         "--cache-dir", str(self.cache), "--output-dir", str(self.base / "out"),
+                                         "--keep-raw", str(keep)], capture_output=True, text=True, cwd=ROOT, env=env)
+                self.assertEqual(result.returncode, 2, result.stderr)
+                self.assertIn(message, result.stderr)
+        self.assertFalse((self.base / "raw").exists())
+        self.assertEqual(list(elsewhere.iterdir()), [])
+
+    def test_a_refusal_after_the_scan_keeps_the_outputs(self):
+        # The parent becomes a link between validation and the copy: the scan result stands, the copy fails.
+        parent, elsewhere = self.base / "debug", self.base / "elsewhere"
+        parent.mkdir()
+        elsewhere.mkdir()
+        original = rawreports.keep
+
+        def swapped(folder, *args, **kwargs):
+            parent.rmdir()
+            parent.symlink_to(elsewhere)
+            return original(folder, *args, **kwargs)
+
+        with mock.patch.object(rawreports, "keep", swapped):
+            result = pipeline.execute(self.options(keep_raw=parent / "raw", keep_raw_roots=(self.target, self.base)))
+        self.assertEqual(result.raw_error, "symlink")
+        self.assertIsNotNone(result.report)
+        self.assertEqual(list(elsewhere.iterdir()), [])
 
 
 

@@ -326,7 +326,7 @@ def _sqlite_location(database, windows=None):
     elif text.startswith("\\\\?\\") and re.match(r"[A-Za-z]:\\", text[4:]):
         text = text[4:]
     if text.startswith(("\\\\?\\", "\\\\.\\")):
-        raise UnsafeOutputError(f"{database}: is a device path")
+        raise UnsafeOutputError(f"{database}: is a device path", "path")
     return text, not text.startswith("\\\\")
 
 
@@ -344,7 +344,7 @@ class _PlainParent:
             return None
         if (stat.S_ISLNK(st.st_mode) or getattr(st, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
                 or not stat.S_ISREG(st.st_mode)):
-            raise UnsafeOutputError(f"{self.path / name}: exists and is not a regular file")
+            raise UnsafeOutputError(f"{self.path / name}: exists and is not a regular file", "not_regular_file")
         return st
 
 
