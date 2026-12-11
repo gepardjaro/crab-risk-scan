@@ -93,6 +93,8 @@ class ScanOptions:
     engine_manifest: integrity.Manifest | None = None
     ownership: "ownership.Settings | None" = None  # quoted: the field name shadows the module in the class body
     keep_raw: Path | None = None
+    # Untrusted directories for the --keep-raw path checks (rawreports.roots); empty means the scanned directory.
+    keep_raw_roots: tuple = ()
     runtime_bench: tuple | None = None
     image_reference_policy: Path | None = None
     image_lifecycle: Path | None = None
@@ -609,8 +611,11 @@ def dependency_graphs(pairs):
     return graphs
 
 
-def options_from_args(args):
-    """Convert parsed scan arguments. Raises ValueError for inconsistent options."""
+def options_from_args(args, *, workspace=None):
+    """Convert parsed scan arguments. Raises ValueError for inconsistent options.
+
+    `workspace` is the CI checkout root (`ci` only): --keep-raw must stay outside it and links inside it are
+    refused, as for the report outputs."""
     directory = args.directory
     if args.image_archive and len(args.image_archive) > 16:
         raise ValueError("at most 16 image archives are supported")
@@ -656,7 +661,8 @@ def options_from_args(args):
     keep_raw = getattr(args, "keep_raw", None)
     if keep_raw is not None:
         keep_raw = rawreports.validate(keep_raw, directory, output_dir=getattr(args, "output_dir", None),
-                                       cache_dir=args.cache_dir or engines.default_cache_dir(), engines=selection)
+                                       cache_dir=args.cache_dir or engines.default_cache_dir(), engines=selection,
+                                       workspace=workspace)
     policy = netpolicy.load(args.network_policy)
     if not args.offline:
         policy.require_engine_network("--online")
@@ -678,6 +684,7 @@ def options_from_args(args):
         compose_metadata=rendered_compose.settings(args.compose_rendered, args.compose_deployment,
                                                    args.compose_profile, args.compose_provenance),
         ownership=ownership_settings(args), keep_raw=keep_raw,
+        keep_raw_roots=rawreports.roots(directory, workspace) if keep_raw is not None else (),
         runtime_bench=runtime_bench.settings(getattr(args, "docker_bench", []),
             getattr(args, "docker_bench_target", None), getattr(args, "docker_bench_expect", None),
             getattr(args, "docker_bench_max_age", 30), directory),
@@ -1011,8 +1018,9 @@ def execute(options):
 def _keep(options, inputs, revision):
     """rawreports.keep, which must never replace the scan's result or exception."""
     try:
-        return rawreports.keep(options.keep_raw, inputs, revision)
-    except OSError:
+        return rawreports.keep(options.keep_raw, inputs, revision,
+                               untrusted=options.keep_raw_roots or rawreports.roots(options.directory))
+    except (OSError, ValueError):
         return "write_failed"
 
 
