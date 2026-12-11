@@ -155,6 +155,16 @@ class ValidationTests(Folder):
         # A workspace that is the filesystem root or the home directory is the operator's, as for the cwd.
         with mock.patch.object(os.path, "expanduser", return_value=str(self.base)):
             self.assertEqual(rawreports.validate(self.base / "raw", self.target, workspace=self.base), self.base / "raw")
+            # keep() must use the same roots, or a path validate() accepted would fail after the scan.
+            self.assertEqual(rawreports.roots(self.target, self.base), (self.target,))
+            operator, home_folder = self.base / "operator", self.base / "elsewhere-home"
+            home_folder.mkdir()
+            self.link(home_folder, operator)
+            self.addCleanup(os.chdir, os.getcwd())
+            os.chdir(ROOT)
+            folder = rawreports.validate(operator / "raw", self.target, workspace=self.base)
+            self.assertIsNone(rawreports.keep(folder, [], "rev", untrusted=rawreports.roots(self.target, self.base)))
+            self.assertTrue((home_folder / "raw").is_dir())
         elsewhere = self.base.parent / (self.base.name + "-elsewhere")
         elsewhere.mkdir()
         self.addCleanup(elsewhere.rmdir)
