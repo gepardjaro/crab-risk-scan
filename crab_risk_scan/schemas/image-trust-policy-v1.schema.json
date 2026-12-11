@@ -1,0 +1,45 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/jarhu/crab-risk-scan/schemas/image-trust-policy-v1.schema.json",
+  "title": "CRAB image trust policy v1",
+  "description": "Trusted operator policy for --image-trust-policy. Paths are absolute and outside the scanned checkout and the CI workspace. Matching is exact.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["version"],
+  "anyOf": [{"required": ["signature"]}, {"required": ["provenance"]}],
+  "properties": {
+    "version": {"const": 1},
+    "trusted_root": {"$ref": "#/$defs/path", "description": "Sigstore trusted_root.json for keyless bundles."},
+    "signature": {
+      "type": "object", "additionalProperties": false, "required": ["required", "signers"],
+      "properties": {
+        "required": {"type": "boolean"},
+        "accept_index": {"type": "boolean", "description": "Also accept a signature over the content-addressed index that listed the image (default false)."},
+        "signers": {"$ref": "#/$defs/signers"}
+      }
+    },
+    "provenance": {
+      "type": "object", "additionalProperties": false, "required": ["required", "signers"],
+      "properties": {
+        "required": {"type": "boolean"},
+        "signers": {"$ref": "#/$defs/signers"},
+        "builder_ids": {"$ref": "#/$defs/strings", "description": "Omitted: any builder."},
+        "build_types": {"$ref": "#/$defs/strings", "description": "Omitted: any build type."}
+      }
+    }
+  },
+  "$defs": {
+    "path": {"type": "string", "minLength": 1, "maxLength": 4096},
+    "text": {"type": "string", "minLength": 1, "maxLength": 1024, "pattern": "^[^\\u0000-\\u001f\\u007f-\\u009f]+$"},
+    "strings": {"type": "array", "minItems": 1, "maxItems": 64, "uniqueItems": true, "items": {"$ref": "#/$defs/text"}},
+    "signers": {
+      "type": "array", "minItems": 1, "maxItems": 16, "uniqueItems": true,
+      "items": {"oneOf": [
+        {"type": "object", "additionalProperties": false, "required": ["issuer", "identity"],
+         "properties": {"issuer": {"$ref": "#/$defs/text"}, "identity": {"$ref": "#/$defs/text"}}},
+        {"type": "object", "additionalProperties": false, "required": ["key"],
+         "properties": {"key": {"$ref": "#/$defs/path", "description": "PEM SubjectPublicKeyInfo, ECDSA P-256 or P-384."}}}
+      ]}
+    }
+  }
+}

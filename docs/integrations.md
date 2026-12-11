@@ -477,6 +477,57 @@ Pass `--image-lifecycle /trusted/lifecycle.json` with one or more local `--image
 
 Enable `--image-secrets` with a verified local `--image-archive`. CRAB examines regular file bytes as layers are verified, runtime configuration (including ENV), legacy container configuration and history. Overlay whiteouts and later replacements retain prior observations as deleted or overwritten, separately from final filesystem findings. The detector pack recognizes private key markers, GitHub token shapes, AWS access-key identifiers and credential assignments; these are high-severity review signals, not proof that a credential is valid. Binary encodings, encrypted/packed content and secrets outside those detectors may be missed. Files over 1 MiB, total file capture above 128 MiB per archive, more than 4096 observations, unavailable history/configuration, unsupported platforms and ambiguous layer paths yield partial/unknown coverage and exit 2. No symlink is followed; same-layer hard links retain detector provenance. No file is extracted or executed. Only fixed detector IDs, digest, layer/member coordinates, a path with nonallowlisted components redacted, and history indices are retained. The value and value hash are never persisted; source credential exceptions requiring keyed material are not eligible for these observations. The default image-secret gate is independent of the repository secret gate: set `gates.image_secrets` false to disable that gate (severity policy still applies), or true to additionally require complete image-secret coverage. A missing baseline observation is not automatically a verified fix. Without the flag existing archive secret coverage remains unsupported.
 
+### Offline image signature and provenance verification (#89)
+
+Opt-in: install the `image-trust` extra (`python -m pip install '.[image-trust]'`, sigstore-python 4.6.0; the scanner image includes it) and pass `--image-trust-policy /trusted/image-trust.json` with one or more local `--image-archive` inputs to `scan` or `ci`. Without the extra the option exits 2 with `--image-trust-policy requires the image-trust extra`. Nothing is fetched: no registry, Rekor, TUF or OCI referrers lookup. Evidence comes only from:
+
+| Input | Trust |
+|---|---|
+| `--image-trust-policy FILE` ([image-trust-policy-v1](../crab_risk_scan/schemas/image-trust-policy-v1.schema.json)) and the `trusted_root` and `key` files it names | Operator files: absolute paths outside the scanned directory and, for `ci`, outside the CI workspace. Strict JSON (duplicate keys and `NaN` refused), policy at most 64 KiB. Errors are fixed text, exit 2 |
+| `--image-trust-bundle FILE` (repeatable, at most 32, 1 MiB each) | Untrusted evidence: one Sigstore bundle per local regular file, media type `application/vnd.dev.sigstore.bundle+json;version=0.2` or `;version=0.3` or `application/vnd.dev.sigstore.bundle.v0.3+json` |
+| BuildKit provenance in the archive | Untrusted and unsigned: attestation manifests (`vnd.docker.reference.type=attestation-manifest`) that the index listing the image attaches to its manifest digest, and their `application/vnd.in-toto+json` layers with a SLSA `in-toto.io/predicate-type`; digest- and size-verified, at most 8 statements, 4 MiB each and 16 MiB per image. SBOM attestations are never read |
+
+```json
+{"version": 1,
+ "trusted_root": "/etc/crab/sigstore/trusted_root.json",
+ "signature": {"required": true, "accept_index": false,
+   "signers": [{"issuer": "https://token.actions.githubusercontent.com",
+                "identity": "https://github.com/acme/app/.github/workflows/release.yml@refs/heads/main"},
+               {"key": "/etc/crab/keys/release.pub"}]},
+ "provenance": {"required": true,
+   "signers": [{"issuer": "https://token.actions.githubusercontent.com",
+                "identity": "https://github.com/acme/app/.github/workflows/build.yml@refs/heads/main"}],
+   "builder_ids": ["https://github.com/actions/runner/github-hosted"],
+   "build_types": ["https://actions.github.io/buildtypes/workflow/v1"]}}
+```
+
+At least one of `signature` and `provenance`. Issuer, identity (certificate SAN), builder ID and build type match exactly. `key` names a PEM SubjectPublicKeyInfo, ECDSA P-256 or P-384 (at most 16 keys). Omitted `builder_ids`/`build_types` leave that part unconstrained, reported as `builder: unconstrained`. `required: false` records the check without enforcing it. `accept_index: true` also accepts a signature over the digest of the content-addressed image index that listed the image; provenance always needs the image's own manifest digest.
+
+Obtain bundles on a connected system, then stage them with the archive: `cosign sign --bundle` / `cosign attest --bundle` when signing, `cosign download attestation` or another OCI referrers client for published attestations, or GitHub artifact attestation bundles (one bundle per file; split JSON Lines downloads). Stage `trusted_root.json` from the Sigstore instance's TUF repository (for example `cosign trusted-root create` or the `trusted_root.json` target a TUF client verified) and refresh it whenever the instance rotates keys: CRAB never runs TUF. Signature predicates are `https://sigstore.dev/cosign/sign/v1` DSSE statements and message signatures; provenance predicates are SLSA `v1` and `v0.2` DSSE statements. Other predicate types are not evidence.
+
+Each bundle is verified once: certificate bundles by sigstore-python against `trusted_root.json` only (chain, embedded SCT, inclusion proof with signed checkpoint or signed entry timestamp, log body binding, signature), then the policy signers are matched on that certificate; key bundles by the configured keys. A bundle is evidence for an image when a claimed subject equals its manifest digest (`bound: manifest`) or, for signatures with `accept_index`, the index digest (`bound: index`). Others count in `container_coverage["image-trust"].unbound`.
+
+| Item status | Meaning |
+|---|---|
+| `verified` | Cryptographically valid, signer allowed, bound, and for provenance the builder allowed |
+| `invalid` | `signature_invalid`, `verification_failed` (tampered payload, certificate, log entry, proof, checkpoint or timestamp; CA outside the trusted root), `signer_not_allowed`, `builder_denied` |
+| `unsigned` | BuildKit statement from the archive; `subject` (`matched`/`mismatch`) and `builder` are still recorded |
+| `unverifiable` | `trusted_root_missing`, `trust_material_missing` (log, CT log or CA key absent from the trusted root), `bundle_version_unsupported`, `algorithm_unsupported`, `tlog_kind_unsupported`, `payload_type_unsupported`, `attestation_unreadable` |
+
+Per image and check: `verified` if any bound item is verified; else `undetermined` if any is unverifiable or the attestations exceeded the limits (`attestation_limit`); else `not_satisfied` with `invalid` reasons, `unsigned_only` or `missing`. Docker save archives have no manifest digest: every check is `undetermined` (`manifest_digest_unavailable`). The verdict (`image_archives[].trust.verdict`) is `not_satisfied` if a required check is, else `undetermined` if one is, else `satisfied`.
+
+| Required check outcome | Result | Remediation |
+|---|---|---|
+| Signature missing or unsigned only | `CRAB-IMGTRUST-001` (medium) | Sign the image digest with an allowed signer (`cosign sign --bundle`) and pass the bundle |
+| Signature invalid or signer not allowed | `CRAB-IMGTRUST-002` (high) | Treat the image as untrusted; re-sign with an allowed identity or key, or correct the policy signer |
+| Provenance missing or unsigned only | `CRAB-IMGTRUST-003` (medium) | Publish signed SLSA provenance for the digest (`cosign attest --bundle`, GitHub artifact attestations); unsigned BuildKit attestations never satisfy the check |
+| Provenance invalid, signer not allowed or builder denied | `CRAB-IMGTRUST-004` (high) | Rebuild on an allowed builder and build type, or correct the policy |
+| Undetermined | `errors[]` `image_trust_undetermined.REASON`, exit 2 | Stage the missing trust material, a supported bundle or an OCI export with manifest digests |
+
+Policy v1 `gates.image_trust: true` adds violation `image_trust` with the number of `not_satisfied` images, independent of `fail_on`, exceptions and disabled rules, and error `image_trust_coverage_missing` when an image lacks a determinate verdict. Reports never contain identities, builder strings, certificates, statements or bundle bytes: signers appear as `{"policy_index": N}` or `{"key_sha256": HEX}` and predicates as fixed tokens. `policy_sha256` hashes the policy file; trust findings are never unchanged or verified-fixed in comparisons.
+
+Limits: no revocation checks; key bundles' transparency-log entries are not verified (a key bundle proves the configured key signed, not that the signature was logged); BuildKit attestations are unsigned by default and only describe; index signatures are opt-in and never establish who built a child.
+
 ### Container acceptance tests
 
 The regular offline unit suite covers verified archive digests, missing and conflicting layer identifiers, squashed and copied layers, image comparison, effective Compose input isolation and Docker Bench validation. The Live engines CI job additionally runs `tests/test_live_layer_acceptance.py` against the pinned Trivy executable and prepared offline advisory database. Its archives contain synthetic package metadata, not executable packages; no image pull, Docker daemon or benchmark execution is required. The fixture checks an inherited vulnerable package, an upgraded but still vulnerable package, a whiteout removal, report output and an explicit unknown-origin policy gate. These checks verify producer metadata provenance, not reconstruction of a Dockerfile command or general filesystem package installation history.

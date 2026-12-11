@@ -132,6 +132,20 @@ With [per-image `--image-sbom`](integrations.md#per-image-sbom-inventories-87), 
 
 `remediation --images` groups image package advisories across images and shows each image's join status ([image packages](#image-packages)). `gate`, `report` and `remediation` refuse a saved report whose `image_inventories` rows are malformed, with `invalid image inventory` and exit 2. The technical Markdown, HTML, DOCX, CSV and SARIF reports do not list image inventories; the JSON report and the CI summary do.
 
+## Image trust
+
+With [`--image-trust-policy`](integrations.md#offline-image-signature-and-provenance-verification-89), each scanned `image_archives` row has `trust` and the report has `container_coverage["image-trust"]` (with an `unbound` count of bundles that are evidence for no scanned image). `schema_version` stays 3.
+
+| Field | Content |
+|---|---|
+| `trust.verdict` | `satisfied`, `not_satisfied` or `undetermined`, over the required checks |
+| `trust.policy_sha256` | SHA-256 of the policy file |
+| `trust.signature`, `trust.provenance` | `{required, outcome, reason}` for each configured check; `outcome` is `verified`, `not_satisfied` or `undetermined` |
+| `trust.evidence[]` | `source` (`bundle-N`, the N-th `--image-trust-bundle`, or `archive`), `kind`, `status`, `reason`, `predicate` (`cosign-sign-v1`, `message-signature`, `slsa-v1`, `slsa-v0.2`), `signer` (`{"policy_index": N}`, `{"key_sha256": HEX}` or null), `bound` (`manifest` or `index`) and, for provenance, `subject` and `builder` |
+| Finding `image_trust` | `{check, outcome: not_satisfied, reason}` on `CRAB-IMGTRUST-001` to `-004` |
+
+Identities, issuers, builder IDs, build types, certificates, statements and bundle bytes never reach any report format, SARIF or the CI console, which prints one `Image trust:` line per image. Policy v1 `gates.image_trust: true` counts `not_satisfied` images as violation `image_trust` whatever `fail_on`, exceptions or disabled rules do to the findings, and adds error `image_trust_coverage_missing` when an image has no determinate verdict. `gate` recomputes it from the saved report.
+
 ## Dependency remediation worklist
 
 Render a saved report offline, without running a scanner or resolving a package. Stage the `remediation` extra before going offline (`python -m pip install '.[remediation]'` from this checkout). The scanner image includes it.
