@@ -491,5 +491,39 @@ class FailedCiRunTests(Folder):
         self.assertIn("error: keeping raw reports failed: symlink", stderr.getvalue())
 
 
+class FailedScanRunTests(Folder):
+    def test_scan_reports_the_raw_error_of_a_failed_scan(self):
+        from crab_risk_scan.__main__ import main
+
+        def failure(error, raw_error):
+            error.raw_error = raw_error
+            return error
+
+        prefix = "crab-risk-scan scan: error: "
+        lifecycle = "invalid lifecycle data (use a trusted file outside the checkout)"
+        cases = [
+            (failure(OSError(5, CANARY), "symlink"), f"{prefix}OSError\n{prefix}cannot keep raw reports: symlink\n"),
+            # Mocked pairing: real lifecycle errors are raised before _run and never carry raw_error.
+            (failure(ValueError(lifecycle), "write_failed"),
+             f"{prefix}{lifecycle}\n{prefix}cannot keep raw reports: write_failed\n"),
+            (failure(OSError(5, CANARY), None), f"{prefix}OSError\n"),
+        ]
+        single, out = self.base / "single.json", self.base / "out"
+        for error, expected in cases:
+            with self.subTest(error=type(error).__name__, raw_error=error.raw_error):
+                stdout, stderr = io.StringIO(), io.StringIO()
+                with mock.patch.object(pipeline, "execute", side_effect=error), mock.patch("sys.stderr", stderr), \
+                        mock.patch("sys.stdout", stdout):
+                    status = main(["scan", str(self.target), "--engines", "bandit", "--cache-dir", str(self.cache),
+                                   "--keep-raw", str(self.raw), "--output", str(single), "--output-dir", str(out)])
+                self.assertEqual(status, 2)
+                self.assertEqual(stdout.getvalue(), "")
+                self.assertEqual(stderr.getvalue(), expected)
+                self.assertNotIn(CANARY, stderr.getvalue())
+                self.assertNotIn("Traceback", stderr.getvalue())
+                # The patched execute never creates the raw folder, so each case starts without one.
+                self.assertFalse(single.exists() or out.exists() or self.raw.exists())
+
+
 if __name__ == "__main__":
     unittest.main()

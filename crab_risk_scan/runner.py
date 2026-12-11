@@ -447,6 +447,30 @@ def summary_lines(report, *, exit_code, output_dir=None, upload=None):
             if base := image.get("base"):
                 lines.append(f"Base image {plain(base['expected_digest'])}: {plain(base['status'])}"
                              + (f" ({plain(base['reason'])})" if base.get("reason") else f"; {base['prefix_layers']} inherited layers"))
+    for row in report.get("image_inventories") or ():
+        label = f"Image inventory {plain(row.get('image_digest'))} ({plain(row.get('platform'))}): "
+        if row.get("status") == "complete":
+            # Counts only: component names come from the image and stay out of the console.
+            components = row.get("components") or []
+            observed = sum(bool(component.get("observations")) for component in components)
+            ambiguous = (row.get("correlation") or {}).get("ambiguous", 0)
+            lines.append(label + f"complete; syft {plain((row.get('tool') or {}).get('version') or 'unknown')}; "
+                         f"{len(components)} components, {observed} with findings, {ambiguous} ambiguous findings")
+        else:
+            lines.append(label + f"{plain(row.get('status'))} ({plain(row.get('reason'))})")
+    if platforms := summary.platform_rows(report):
+        scanned = sum(row["status"] == "scanned" for row in platforms)
+        skipped = sum(row["status"] == "skipped" for row in platforms)
+        lines.append(f"Image platforms: {scanned} scanned, {skipped} skipped, "
+                     f"{len(platforms) - scanned - skipped} incomplete")
+        for row in platforms:
+            label = f"Image platform {plain(row['platform'])} (input {plain(row['input'])}): "
+            if row["status"] == "scanned":
+                lines.append(label + f"scanned {plain(row['image_digest'])}"
+                             + (f" of index {plain(row['index_digest'])}" if row["index_digest"] else "")
+                             + f"; findings {row['findings']}")
+            else:
+                lines.append(label + f"{plain(row['status'])} ({plain(row['reason'])})")
     image_hits = [f for f in report.get("findings", []) if f.get("image_layer")]
     if image_hits:
         from .image_provenance import ORIGINS
@@ -614,11 +638,12 @@ def _warn(platform, message, stdout, stderr):
         print(azure_command("task.logissue", message, [("type", "warning")]), file=stdout)
 
 
-def artifact_paths(output_dir, *, sbom=False, extra_formats=(), extra_outputs=()):
+def artifact_paths(output_dir, *, sbom=False, extra_formats=(), extra_outputs=(), image_sboms=()):
     """The fixed artifact set, plus `--format` additions and `--output` files, without duplicates."""
     paths = [output_dir / name for name in ARTIFACTS]
     if sbom:
         paths.append(output_dir / SBOM_ARTIFACT)
+    paths += [output_dir / name for name in sorted(image_sboms)]
     paths += [output_dir / FORMAT_ARTIFACTS[fmt] for fmt in extra_formats if fmt in FORMAT_ARTIFACTS]
     paths += [Path(path) for path in extra_outputs]
     return list(dict.fromkeys(paths))
@@ -631,7 +656,8 @@ def write_artifacts(result, paths, *, template=None, generated_at=None, untruste
     written = []
     for path in paths:
         try:
-            written += reports.write_outputs(result.report, [path], sboms=result.sboms, template=template,
+            written += reports.write_outputs(result.report, [path], sboms=result.sboms,
+                                             image_sboms=getattr(result, "image_sboms", None), template=template,
                                              generated_at=generated_at, untrusted=untrusted)
         except reports.UnsafeOutputError as exc:
             return written, f"{path.name}: {_reason(exc)}"
@@ -674,7 +700,8 @@ def finish(result, *, directory, output_dir, platform, extra_formats=(), extra_o
         print(f"error: writing artifacts failed: {plain(reason)}", file=stderr)
         return 2
     paths = artifact_paths(output_dir, sbom="cyclonedx-json" in (result.sboms or {}),
-                           extra_formats=extra_formats, extra_outputs=extra_outputs)
+                           extra_formats=extra_formats, extra_outputs=extra_outputs,
+                           image_sboms=getattr(result, "image_sboms", None) or ())
     written, artifact_error = write_artifacts(result, paths, template=template, generated_at=generated_at,
                                               untrusted=untrusted)
     if artifact_error:
@@ -839,7 +866,8 @@ def add_cli(subparsers):
     pipeline.add_scan_arguments(parser)
     helps = {
         "--output-dir": f"artifact folder (default {DEFAULT_OUTPUT_DIR}): report.json, report.sarif, report.md, "
-                        "report.html, report.csv, gl-code-quality-report.json, sbom.cdx.json with --sbom "
+                        "report.html, report.csv, gl-code-quality-report.json, sbom.cdx.json with --sbom, "
+                        "sbom-image-<digest>.cdx.json and .spdx.json with per-image --image-sbom "
                         f"and {RUN_FILE}",
         "--format": "add report.vex.json (vex) or report.docx (docx) to the artifact folder; "
                     "the other formats are always written",

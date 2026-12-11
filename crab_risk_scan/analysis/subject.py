@@ -8,6 +8,7 @@ import json
 import os
 from pathlib import PurePosixPath
 
+from .. import dockerfile_build
 from ..evidence import SourceLines, credential, fingerprint, relative_path
 
 # Findings whose fingerprint is not derived from flagged source lines.
@@ -160,6 +161,9 @@ def source_check(hit, sources, findings, peers=None):
     if credential(hit) or hit.get("category") == "sca" or any(key in hit for key in NOT_SOURCE):
         # Credential fingerprints are keyed HMACs; the others identify packages or images.
         return "not_verifiable"
+    build = dockerfile_build.identity(hit["dockerfile_build"]) if "dockerfile_build" in hit else None
+    if "dockerfile_build" in hit and build is None:
+        return "not_verifiable"  # The hashed declaration name is not in the report.
     if excerpt_path(path) is None:
         return "missing"
     if sources.lines(path) is None:
@@ -169,7 +173,8 @@ def source_check(hit, sources, findings, peers=None):
     digest = sources.content_hash(path, start, hit.get("end_line") or start)
     peers = peers or Peers(findings, sources)
     anchor = (hit["producer"], hit["rule"], path)
-    identities = [None] + ([hit["resource"]] if isinstance(hit.get("resource"), str) else [])
+    identities = [None] + ([hit["resource"]] if isinstance(hit.get("resource"), str) else []) + (
+        [build] if build is not None else [])
     # The two hash inputs differ in the digest field, so one fingerprint cannot match both checks.
     if digest is not None and any(peers.match(anchor, digest, identity, hit["fingerprint"]) for identity in identities):
         return "fingerprint_verified"

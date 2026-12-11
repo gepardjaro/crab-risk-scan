@@ -14,6 +14,7 @@ from pathlib import Path
 REPORT_LIMIT = 64 * 1024 * 1024
 MISSING = "install the analysis extra: crab-risk-scan[analysis]"
 WRITES = {"preview": "source excerpts", "run": "model text that may quote source"}
+CONTROL = re.compile(r"[\x00-\x1f\x7f-\x9f]")
 
 
 def fail(command, message):
@@ -90,7 +91,10 @@ def summary(plan, output):
                        excerpts=[_excerpt_label(excerpt) for excerpt in item["evidence"]["excerpts"]])
         findings.append(row)
     from . import prompt
-    return {"provider": plan.provider, "revision_check": plan.subject["revision_check"],
+    shown = {"provider": plan.provider}
+    if plan.settings:
+        shown["provider_settings"] = plan.settings
+    return {**shown, "revision_check": plan.subject["revision_check"],
             "unknown_revision_accepted": plan.subject["unknown_revision_accepted"], "fields": list(prompt.FIELDS),
             "rule_reference_used": sum(1 for row in findings if row["rule_reference"]),
             "selection": plan.selection, "findings": findings,
@@ -185,15 +189,24 @@ def run_preview(args):
     prepared = _prepare(args, "preview")
     if isinstance(prepared, int):
         return prepared
-    result, _ = prepared
+    result, provider = prepared
     data = (json.dumps(result.payload(), indent=2, ensure_ascii=False) + "\n").encode("utf-8", "replace")
     if (status := _write("preview", args.output, args.source, data)) is not None:
         return status
     print(json.dumps(summary(result, str(args.output)), indent=2))
+    _provider_lines("preview", provider.notes())
     sent = len(result.submitted)
     print(f"crab-risk-scan analysis preview: {sent} finding{'s' * (sent != 1)} to submit, "
           f"{len(result.results)} not submitted; nothing was sent", file=sys.stderr)
     return 0
+
+
+def _provider_lines(command, lines):
+    """Print a provider's fixed notes or advice to stderr: one line each, without control characters."""
+    for line in lines or ():
+        if isinstance(line, str) and line.strip():
+            print(f"crab-risk-scan analysis {command}: provider: {CONTROL.sub(' ', line.strip())[:400]}",
+                  file=sys.stderr)
 
 
 def run_run(args):
@@ -224,6 +237,7 @@ def run_run(args):
         return fail("run", "--consent does not match the payload digest; run analysis preview again and review it")
     if (status := _available("run", args.output, args.source)) is not None:
         return status
+    _provider_lines("run", provider.notes())
     calls = []
     document = run.execute(result, provider, args.consent, timeout=args.timeout, sent=calls)
     from ..validation import analysis_validator
@@ -239,6 +253,9 @@ def run_run(args):
                            "status": row["status"], "verdict": row["verdict"], "reason": row.get("reason")}
                           for row in document["results"]],
                       "output": str(args.output)}, indent=2))
+    failed = [row["reason"] for row in document["results"] if row["status"] == "failed"]
+    _provider_lines("run", [provider.advice(reason.removeprefix("provider_"))
+                            for reason in dict.fromkeys(failed) if reason.startswith("provider_")])
     sent = len(calls)
     print(f"crab-risk-scan analysis run: {sent} finding{'s' * (sent != 1)} sent, {totals['failed']} failed, "
           f"{totals['not_submitted']} not submitted; model-assessed verdicts are advisory", file=sys.stderr)
@@ -373,3 +390,56 @@ def add_cli(subparsers):
     show.add_argument("--output", type=Path, metavar="FILE",
                       help="write the view atomically instead of printing it; it contains model text")
     show.set_defaults(handler=run_show)
+    _chatgpt(commands)
+
+
+def run_chatgpt(args):
+    """`analysis chatgpt ...`: the handlers live in the chatgpt package, imported only when such a command runs."""
+    from .chatgpt import commands
+    return commands.run(args)
+
+
+def sign_in_timeout(value):
+    try:
+        seconds = int(value)
+    except ValueError:
+        seconds = 0
+    if not 10 <= seconds <= 3600:
+        raise argparse.ArgumentTypeError("expected 10 to 3600 seconds")
+    return seconds
+
+
+def _chatgpt(commands):
+    """`analysis chatgpt sign-in|sign-out|status`: the accounts behind the `chatgpt` provider (#66)."""
+    chatgpt = commands.add_parser(
+        "chatgpt", help="Sign in with ChatGPT to use a ChatGPT plan with the chatgpt analysis provider",
+        description="Manage the ChatGPT accounts that the chatgpt analysis provider uses. Eligible ChatGPT plans "
+                    "pay for those requests instead of metered API billing.")
+    verbs = chatgpt.add_subparsers(dest="chatgpt_command", required=True, metavar="{sign-in,sign-out,status}")
+    sign_in = verbs.add_parser(
+        "sign-in", help="sign in with ChatGPT in the system browser",
+        description="Open the system browser to sign in with ChatGPT and allow CRAB to use your ChatGPT plan. The "
+                    "first sign-in registers CRAB for your account; later sign-ins renew the saved account.")
+    which = sign_in.add_mutually_exclusive_group()
+    which.add_argument("--add-account", action="store_true",
+                       help="register another ChatGPT account or workspace instead of renewing the active one")
+    which.add_argument("--account", metavar="ACCOUNT",
+                       help="sign in again to this saved account (an e-mail or label shown by `status`)")
+    sign_in.add_argument("--reconsent", action="store_true",
+                         help="ask for consent again, for example to enable ChatGPT plan usage after declining it")
+    sign_in.add_argument("--timeout", type=sign_in_timeout, default=300, metavar="SECONDS",
+                         help="how long to wait for the browser sign-in (default 300)")
+    sign_out = verbs.add_parser(
+        "sign-out", help="revoke the saved session and remove its tokens",
+        description="Revoke the renewable session with OpenAI and remove the tokens from this computer. The "
+                    "registration and this computer's host id are kept for a later sign-in.")
+    sign_out.add_argument("--account", metavar="ACCOUNT", help="sign out of this saved account (default: active)")
+    status = verbs.add_parser("status", help="show the saved ChatGPT accounts",
+                              description="Show the saved ChatGPT accounts, the active one, whether ChatGPT plan "
+                                          "usage is enabled and when the access token expires.")
+    status.add_argument("--models", action="store_true",
+                        help="also list the models available to the active account (contacts OpenAI)")
+    for verb in (sign_in, sign_out, status):
+        verb.add_argument("--network-policy", type=Path, action="append", default=[], metavar="FILE",
+                          help="network policy that restricts the connections to OpenAI (repeatable)")
+        verb.set_defaults(handler=run_chatgpt)

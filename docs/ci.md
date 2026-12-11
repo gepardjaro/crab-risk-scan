@@ -30,7 +30,7 @@ For [ownership](reporting.md#ownership), `--service-map` and `--codeowners auto`
 
 Install CRAB in a trusted environment and run the installed command from outside the target checkout's import path. The scanner image does this for you.
 
-Set `CRAB_CREDENTIAL_KEY` (64 hex characters) from the CI secret store, as you would `CRAB_TOKEN`. Without a valid key at scan time, credential findings (all `secrets` findings and Bandit B105, B106 and B107) get no credential identity: `--exceptions` and server exceptions never suppress them, and a `--new-since` baseline or a new-only gate treats them as new. The key is needed in standalone and connected mode. When credential findings lack an identity or the key is malformed, the report records it in a top-level [`credential_identity`](reporting.md#credential-identity) object and the console summary prints a `Credential identity:` line. Use the same key for every scan of a project, including the server's workers, because a different key changes every credential fingerprint: a baseline or server comparison can then list the earlier credential findings as fixed and the same credentials as new. See [coverage](coverage.md) and the [server workers](server.md#workers).
+Set `CRAB_CREDENTIAL_KEY` (64 hex characters) from the CI secret store, as you would `CRAB_TOKEN`. Without a valid key at scan time, credential findings (all `secrets` findings, Bandit B105, B106 and B107, and `crab/CRAB-BUILD-002`) get no credential identity: `--exceptions` and server exceptions never suppress them, and a `--new-since` baseline or a new-only gate treats them as new. The key is needed in standalone and connected mode. When credential findings lack an identity or the key is malformed, the report records it in a top-level [`credential_identity`](reporting.md#credential-identity) object and the console summary prints a `Credential identity:` line. Use the same key for every scan of a project, including the server's workers, because a different key changes every credential fingerprint: a baseline or server comparison can then list the earlier credential findings as fixed and the same credentials as new. See [coverage](coverage.md) and the [server workers](server.md#workers).
 
 ## Artifacts
 
@@ -42,7 +42,8 @@ Set `CRAB_CREDENTIAL_KEY` (64 hex characters) from the CI secret store, as you w
 | `report.html` | Standalone HTML report |
 | `report.csv` | One row per finding |
 | `gl-code-quality-report.json` | GitLab Code Quality report |
-| `sbom.cdx.json` | CycloneDX SBOM, with `--sbom` |
+| `sbom.cdx.json` | CycloneDX SBOM, with `--sbom` or a single-image `--image-sbom` |
+| `sbom-image-<digest>.cdx.json`, `sbom-image-<digest>.spdx.json` | One SBOM per scanned image, with [per-image `--image-sbom`](integrations.md#per-image-sbom-inventories-87); the console summary adds one `Image inventory` line per image |
 | `crab-run.json` | Run record: platform, run URL, start and finish times, `upload_id`, outputs, scan and final exit status, policy summary, severity counts and upload result |
 
 `crab-run.json` never contains the token. A scan that produced no report still writes `crab-run.json` with `scan_error`, unless CRAB refuses the results folder itself. The results folder and `--output` files must not pass through a link inside the checkout. A refused path fails the run with exit 2, even with `--no-fail`. See [output files and directories](reporting.md#output-files-and-directories). `raw_error` is `null`, or the reason `--keep-raw` could not keep the raw reports (exit 2); a `scan_error` record carries it too.
@@ -101,7 +102,7 @@ If a new-only gate or server triage relies on credential identity, inject the pr
 
 ### Comparing image versions offline
 
-Generate a trusted baseline with `scan --repository https://git.example/team/app --image-archive baseline.tar --engines trivy-image`. Then use the same repository and scan-root name, `ci --image-archive candidate.tar --engines trivy-image --new-since BASE_REPORT.json` (or `scan` with the same repository). No image is pulled. A single verified archive on each side must share the selected Linux platform and the same immutable identity or a single unambiguous normalized repository name from archive tags/matched references. Tags are operator-supplied lineage metadata, not signatures; protect the baseline and exports. Multi-image, unnamed changed-digest or different-platform comparisons remain unverified.
+Generate a trusted baseline with `scan --repository https://git.example/team/app --image-archive baseline.tar --engines trivy-image`. Then use the same repository and scan-root name, `ci --image-archive candidate.tar --engines trivy-image --new-since BASE_REPORT.json` (or `scan` with the same repository). No image is pulled. A single verified archive on each side must share the selected Linux platform and the same immutable identity or a single unambiguous normalized repository name from archive tags/matched references. Tags are operator-supplied lineage metadata, not signatures; protect the baseline and exports. Multi-image, unnamed changed-digest or different-platform comparisons remain unverified. For a multi-platform export, pass a single `--image-platform OS/ARCH[/VARIANT]` to both the baseline and the candidate scan, and run one comparison per platform: with `--image-platform all` or several platforms, the report has more than one image row and the comparison is unverified.
 
 Image configuration uses the same native rule and scanner version. Package comparison requires complete live offline archive Trivy imports, identical engine versions and identical SHA-256 of the advisory and optional Java database before and after the scan. A missing or changing database identity is unverified. Keep the offline cache protected and unchanged during scanning. Rebuilds preserve comparison identity for the same advisory and exact package ecosystem/name/version/PURL; an upgraded but still vulnerable version is new, not silently grandfathered. Existing digest-scoped fingerprints and exceptions do not change. Missing findings become fixed only with comparable evidence; disabled rules do not prove a fix. Reports record both image digests/platforms and separate comparison coverage. A new-only gate exits 2 (`image_baseline_unverified`) if either image scope is not comparable, even if the candidate is clean. Ordinary source-only comparisons are unchanged.
 
@@ -109,7 +110,7 @@ Image configuration uses the same native rule and scanner version. Package compa
 
 Standalone mode is the default. The scan opens no connection of its own and engines run with their offline flags. Everything the job publishes goes through the CI system: the SARIF upload, artifacts, the job summary and annotations. Each template lists these channels and the switches that disable them in the [network policy guide](network.md#ci-templates). A [network policy](network.md) restricts or refuses CRAB's own connections.
 
-Connected mode sends `POST /api/v1/projects/{key}/scans` to the server with the report, the SBOM when generated, `source: runner` and the platform and run URL. See the [API reference](api.md).
+Connected mode sends `POST /api/v1/projects/{key}/scans` to the server with the report, the checkout or single-image SBOM when generated (per-image SBOM files are not uploaded), `source: runner` and the platform and run URL. See the [API reference](api.md).
 
 | Rule | Behaviour |
 |---|---|
@@ -117,7 +118,7 @@ Connected mode sends `POST /api/v1/projects/{key}/scans` to the server with the 
 | Redirects | Not followed, so the token cannot be forwarded to another location |
 | Plain HTTP | Refused unless the host is `localhost`, a `*.localhost` name, `127.0.0.1` or `::1`, because the token would cross the network unencrypted. `worker` is stricter and treats `*.localhost` names as remote. Under a network policy, only numeric loopback addresses listed in the policy. |
 | Network policy | Checked before connecting. A refused upload has `reason: network_policy` and is handled like any failed upload. |
-| Size | The report and SBOM are limited to 32 MiB each, matching the server |
+| Size | The report and SBOM are limited to 32 MiB each, matching the server. Per-image inventories are part of the report, so a report with many large `image_inventories` can exceed the limit and fail the upload. |
 | Failure | A warning on stderr and in the platform's warning channel. `--require-upload` turns it into exit 2. |
 | Scan metadata | `X-Crab-Scanned-At` (the run's start time, `YYYY-MM-DDTHH:MM:SSZ`), `X-Crab-Upload-Id` (a random UUID per run, recorded as `upload_id` in `crab-run.json`) and `X-Crab-Scan-Root` (the scanned directory below the CI workspace, `""` or ending in `/`, percent-encoded as UTF-8 so spaces and non-ASCII names arrive intact). The JSON body is unchanged, so servers that do not know the headers ignore them. |
 | Record | `crab-run.json` `upload`: `status`, `http_status`, `scan_id`, `url`, `reason` and the server's `detail`, with the token replaced by `[redacted]` |

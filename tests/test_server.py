@@ -1,3 +1,4 @@
+import asyncio
 import copy
 import io
 import json
@@ -14,10 +15,12 @@ from unittest import mock
 ROOT = Path(__file__).resolve().parents[1]
 FIXTURE = ROOT / "tests" / "fixtures" / "report-v3.json"
 CANARY = "SYNTHETIC_CANARY_7f3a"
+BODY_UNICODE = "request body contains a lone surrogate escape, which is not valid Unicode"
 ADMIN_PASSWORD = "admin-password-1"
 PASSWORD = "member-password-1"
 
 try:
+    from fastapi.exceptions import RequestValidationError
     from fastapi.testclient import TestClient
     from sqlalchemy import select, update
 
@@ -35,6 +38,29 @@ def fixture():
 
 def fingerprint(rule):
     return next(f["fingerprint"] for f in fixture()["findings"] if f["rule"] == rule)
+
+
+BUILD_FINGERPRINT = "b" * 64
+
+
+def with_dockerfile_build(document, *, finding, ran):
+    """A report with a CRAB-BUILD-004 finding and/or a `dockerfile-build` scope (#88)."""
+    def scope(status="complete", findings=0, reasons=()):
+        return {"status": status, "targets": int(status != "skipped"), "findings": findings, "reasons": list(reasons)}
+    document["container_coverage"] = {"dockerfile": scope(), "compose": scope("skipped", reasons=["not_applicable"]),
+                                      "image-config": scope("skipped", reasons=["no_image_archive"])}
+    if ran:
+        document["container_coverage"]["dockerfile-build"] = scope(findings=int(finding))
+    if finding:
+        document["findings"].append({
+            "fingerprint": BUILD_FINGERPRINT, "producer": "crab", "producer_version": "0.3.0",
+            "rule_pack": "pinch-v1", "module": "Burrow", "category": "iac", "kind": "review",
+            "rule": "CRAB-BUILD-004", "severity": "low", "original_severity": "low",
+            "message": "Verify the remote input with ADD --checksum, a commit pin, or a checksum/signature check "
+                       "in the same RUN.", "path": "Dockerfile", "line": 7, "cwe": ["CWE-494"],
+            "suppressed": False, "new": False,
+            "dockerfile_build": {"signal": "remote_add", "instruction": "ADD", "stage": 0, "source": "https"}})
+    return document
 
 
 class ServerCase(unittest.TestCase):
@@ -70,6 +96,17 @@ class ServerCase(unittest.TestCase):
         token = self.admin if token is None else token
         headers = {"Authorization": f"Bearer {token}"} if token else {}
         return self.client.request(method, "/api/v1" + path, headers=headers, **kwargs)
+
+    def raw(self, method, path, body, token=None, auth=True):
+        """Send `body` as ASCII JSON, so lone surrogates travel as \\udXXX escapes; httpx's json= cannot."""
+        headers = {"content-type": "application/json"}
+        if auth:
+            headers["Authorization"] = f"Bearer {token or self.admin}"
+        return self.client.request(method, "/api/v1" + path, content=json.dumps(body).encode("ascii"),
+                                   headers=headers)
+
+    def raw_post(self, path, body, token=None):
+        return self.raw("POST", path, body, token)
 
     def ok(self, method, path, token=None, status=200, **kwargs):
         response = self.call(method, path, token, **kwargs)
@@ -463,6 +500,53 @@ class UploadTests(ServerCase):
         self.assertEqual(raw.status_code, 400)
         self.assertEqual(self.ok("GET", "/projects/demo/scans")["total"], 0)
 
+    def test_lone_surrogates_are_rejected_without_echo(self):
+        # JSON's \ud800 escape decodes to a lone surrogate that UTF-8 cannot encode.
+        report_detail = "report contains a lone surrogate escape, which is not valid Unicode"
+
+        def report_with(change):
+            report = fixture()
+            change(report)
+            return {"report": report}
+
+        cases = {
+            "high surrogate": (report_with(lambda r: r["findings"][0].update(message=CANARY + "\ud800")),
+                               report_detail),
+            "low surrogate": (report_with(lambda r: r["findings"][0].update(path=CANARY + "\udc80")), report_detail),
+            "nested key": (report_with(lambda r: r["findings"][0].update({CANARY + "\ud800": 1})), report_detail),
+            "sbom": ({"report": fixture(), "sbom": {
+                "bomFormat": "CycloneDX", "specVersion": "1.5",
+                "components": [{"type": "library", "name": CANARY + "\udfff"}]}},
+                "sbom contains a lone surrogate escape, which is not valid Unicode"),
+            "ci platform": ({"report": fixture(), "ci": {"platform": CANARY + "\ud800"}},
+                            "ci.platform must be valid Unicode"),
+            "ci run url": ({"report": fixture(), "ci": {"run_url": "https://example.com/run\ud800" + CANARY}},
+                           "ci.run_url must be valid Unicode"),
+            "body key": ({"report": fixture(), CANARY + "\ud800": 1},
+                         "request body field names must be valid Unicode"),
+        }
+        for name, (body, detail) in cases.items():
+            with self.subTest(name):
+                response = self.raw_post("/projects/demo/scans", body)
+                self.assertEqual((response.status_code, response.json()), (422, {"detail": detail}))
+                self.assertNotIn(CANARY, response.text)
+        self.assertEqual(self.ok("GET", "/projects/demo/scans")["total"], 0)
+
+    def test_escaped_surrogate_pair_is_accepted(self):
+        report = fixture()
+        report["findings"][0]["message"] = "x\U0001F600y"
+        response = self.raw_post("/projects/demo/scans", {"report": report})
+        self.assertIn("\\ud83d\\ude00", json.dumps(report))
+        self.assertEqual(response.status_code, 201, response.text)
+        findings = self.ok("GET", f"/scans/{response.json()['id']}/findings")["items"]
+        self.assertIn("x\U0001F600y", [finding["message"] for finding in findings])
+
+    def test_lone_surrogate_helpers(self):
+        with self.assertRaises(service.ApiError) as raised:
+            service.check_document_size("report", {"a": "\ud800"}, 10 ** 6)
+        self.assertEqual(raised.exception.status, 422)
+        self.assertEqual(service.bounded_log("a\udc80"), "a?")
+
     def test_report_larger_than_32_mib_is_rejected(self):
         self.assertEqual(self.settings.upload_limit, 32 * 1024 * 1024)
         report = fixture()
@@ -559,6 +643,15 @@ class FindingTests(ServerCase):
         self.project("other", "Other")
         foreign = self.upload("other")["id"]
         self.assertEqual(self.call("GET", f"/scans/{head_id}/compare?base={foreign}").status_code, 422)
+
+    def test_compare_requires_the_head_to_run_dockerfile_build_checks(self):
+        base_id = self.upload(report=with_dockerfile_build(fixture(), finding=True, ran=True))["id"]
+        unflagged = self.upload(report=with_dockerfile_build(fixture(), finding=False, ran=False))["id"]
+        result = self.ok("GET", f"/scans/{unflagged}/compare?base={base_id}")
+        self.assertEqual(([f["fingerprint"] for f in result["unverified"]], result["fixed"]), ([BUILD_FINGERPRINT], []))
+        flagged = self.upload(report=with_dockerfile_build(fixture(), finding=False, ran=True))["id"]
+        result = self.ok("GET", f"/scans/{flagged}/compare?base={base_id}")
+        self.assertEqual(([f["fingerprint"] for f in result["fixed"]], result["unverified"]), ([BUILD_FINGERPRINT], []))
 
     def test_compare_requires_the_same_target_and_repository(self):
         base_id = self.upload()["id"]
@@ -827,6 +920,153 @@ class JobTests(ServerCase):
         self.assertEqual(queue["total"], 2)
         self.assertEqual(self.ok("GET", "/projects/demo/jobs")["total"], 3)
         self.assertEqual(self.call("GET", "/jobs?status=bogus").status_code, 422)
+
+    def test_complete_rejects_lone_surrogates_and_fails_the_job(self):
+        report = fixture()
+        report["findings"][0]["message"] = CANARY + "\ud800"
+        sbom = {"bomFormat": "CycloneDX", "specVersion": "1.5",
+                "components": [{"type": "library", "name": CANARY + "\udfff"}]}
+        cases = {"report": ({"report": report}, "report"),
+                 "sbom": ({"report": fixture(), "sbom": sbom}, "sbom")}
+        for name, (body, document) in cases.items():
+            with self.subTest(name):
+                job = self.job()
+                self.assertEqual(self.claim()["job"]["id"], job["id"])
+                detail = f"{document} contains a lone surrogate escape, which is not valid Unicode"
+                response = self.raw_post(f"/jobs/{job['id']}/complete", {**body, "worker": "w1"}, self.worker)
+                self.assertEqual((response.status_code, response.json()), (422, {"detail": detail}))
+                self.assertNotIn(CANARY, response.text)
+                stored = self.ok("GET", f"/jobs/{job['id']}")
+                self.assertEqual((stored["status"], stored["error"]),
+                                 ("failed", f"worker returned an unusable report: {detail}"))
+                self.assertNotIn(CANARY, stored["error"])
+                self.assertNotIn(CANARY, stored.get("log") or "")
+        self.assertEqual(self.ok("GET", "/projects/demo/scans")["total"], 0)
+
+    def test_complete_replaces_lone_surrogates_in_the_log(self):
+        job = self.job()
+        self.claim()
+        response = self.raw_post(f"/jobs/{job['id']}/complete",
+                                 {"report": fixture(), "log": "done\ud800", "worker": "w1"}, self.worker)
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertIsInstance(response.json()["scan_id"], int)
+        stored = self.ok("GET", f"/jobs/{job['id']}")
+        self.assertEqual((stored["status"], stored["log"]), ("succeeded", "done?"))
+
+    def test_lone_surrogates_in_request_bodies_answer_422_without_echo(self):
+        # Bodies travel as ASCII JSON, so "\ud800" arrives as an escape that decodes to a lone surrogate.
+        running = self.job()
+        self.claim()
+        dave, _ = self.user("dave")
+        schedule = self.ok("POST", "/projects/demo/schedules", status=201, json={
+            "cron": "0 3 * * *", "source": {"type": "path", "path": str(self.repos / "demo")}})
+        nested = os.path.join(str(self.repos / "demo"), "sub")  # a string only; never created on disk
+        for bad in (CANARY + "\ud800", CANARY + "\udc80"):
+            git = {"type": "git", "url": "https://example.com/r" + bad}
+            cases = {
+                "fail log": ("POST", f"/jobs/{running['id']}/fail",
+                             {"error": "boom", "log": bad, "worker": "w1"}, self.worker),
+                "fail error": ("POST", f"/jobs/{running['id']}/fail", {"error": bad, "worker": "w1"}, self.worker),
+                "heartbeat worker": ("POST", f"/jobs/{running['id']}/heartbeat", {"worker": bad}, self.worker),
+                "claim worker": ("POST", "/workers/claim", {"worker": bad, "capabilities": {"git": True}},
+                                 self.worker2),
+                "project create name": ("POST", "/projects", {"key": "p2", "name": bad}, None),
+                "project create url": ("POST", "/projects", {"key": "p2", "name": "P2", "repository_url": bad},
+                                       None),
+                "project patch name": ("PATCH", "/projects/demo", {"name": bad}, None),
+                "project patch url": ("PATCH", "/projects/demo", {"repository_url": bad}, None),
+                "user create password": ("POST", "/users", {"username": "erin", "password": bad}, None),
+                "user patch password": ("PATCH", f"/users/{dave}", {"password": bad}, None),
+                "token project": ("POST", "/tokens", {"name": "t", "scopes": ["read"], "project": bad}, None),
+                "exception reason": ("PUT", f"/projects/demo/exceptions/{'a' * 64}",
+                                     {"status": "accepted", "reason": bad}, None),
+                "git job": ("POST", "/projects/demo/jobs", {"source": git}, None),
+                "path job": ("POST", "/projects/demo/jobs",
+                             {"source": {"type": "path", "path": nested + bad}}, None),
+                "git schedule": ("POST", "/projects/demo/schedules", {"cron": "0 3 * * *", "source": git}, None),
+                "schedule patch": ("PATCH", f"/schedules/{schedule['id']}", {"source": git}, None),
+                "field name": ("PATCH", "/projects/demo", {bad: "x"}, None),
+            }
+            for name, (method, path, body, token) in cases.items():
+                with self.subTest(name, bad=ascii(bad)):
+                    response = self.raw(method, path, body, token)
+                    self.assertEqual((response.status_code, response.json()), (422, {"detail": BODY_UNICODE}))
+                    self.assertNotIn(CANARY, response.text)
+            for name, body in {"login username": {"username": bad, "password": "x"},
+                               "login password": {"username": "admin", "password": bad}}.items():
+                with self.subTest(name, bad=ascii(bad)):
+                    response = self.raw("POST", "/auth/login", body, auth=False)
+                    self.assertEqual((response.status_code, response.json()), (422, {"detail": BODY_UNICODE}))
+                    self.assertNotIn(CANARY, response.text)
+        self.assertEqual(self.ok("GET", f"/jobs/{running['id']}")["status"], "running")
+        self.assertEqual(self.ok("GET", "/projects/demo/jobs")["total"], 1)
+        self.assertEqual(self.ok("GET", "/projects/demo/schedules")["items"][0]["source"]["type"], "path")
+        self.assertEqual(self.ok("GET", "/projects/demo")["name"], "Demo")
+        self.assertEqual(self.ok("GET", "/projects")["total"], 1)
+        self.assertIsNone(self.claim(self.worker2, name="w2", git=True))
+        git_job = self.job({"type": "git", "url": "https://example.com/r.git"})
+        self.assertEqual(self.claim(self.worker2, name="w2", git=True)["job"]["id"], git_job["id"])
+        self.ok("POST", f"/jobs/{running['id']}/fail", self.worker, json={"error": "boom", "worker": "w1"})
+
+    def test_validation_errors_do_not_echo_the_submitted_value(self):
+        def assert_quiet(response):
+            self.assertEqual(response.status_code, 422, response.text)
+            self.assertNotIn(CANARY, response.text)
+            detail = response.json()["detail"]
+            self.assertIsInstance(detail, list)
+            for entry in detail:
+                self.assertEqual(set(entry), {"type", "loc", "msg"})
+
+        def send_bytes(method, path, content, content_type):
+            return self.client.request(method, "/api/v1" + path, content=content, headers={
+                "Authorization": f"Bearer {self.admin}", "content-type": content_type})
+
+        cases = {
+            "long password": lambda: self.client.post("/api/v1/auth/login",
+                                                      json={"username": "admin", "password": CANARY * 1000}),
+            "wrong type": lambda: self.call("POST", "/projects", json={"key": "p2", "name": [CANARY]}),
+            # A JSON string where the route expects an object: its surrogate used to break the 422 itself.
+            "string body": lambda: self.raw("PUT", "/projects/demo/remediation-policy", CANARY + "\ud800"),
+            "posture id": lambda: self.call("PUT", "/projects/demo/posture", json={"scan_id": CANARY}),
+            # Not JSON, so the raw bytes become the input, and they are not UTF-8.
+            "raw bytes": lambda: send_bytes("POST", "/projects", b'{"key":"p2","name":"' + CANARY.encode() + b'\xff"}',
+                                            "text/plain"),
+            "nan": lambda: send_bytes("PUT", "/projects/demo/posture", b'{"scan_id":NaN}', "application/json"),
+        }
+        for name, send in cases.items():
+            with self.subTest(name):
+                assert_quiet(send())
+
+    def test_validation_error_handler_replaces_unencodable_locations(self):
+        handler = self.app.exception_handlers[RequestValidationError]
+        error = RequestValidationError([{"type": "extra_forbidden", "loc": ("body", "k\ud800"),
+                                         "msg": "Extra inputs are not permitted", "input": CANARY}])
+        response = asyncio.run(handler(None, error))
+        self.assertEqual(response.status_code, 422)
+        self.assertEqual(json.loads(response.body), {"detail": [
+            {"type": "extra_forbidden", "loc": ["body", "?"], "msg": "Extra inputs are not permitted"}]})
+
+    def test_sources_with_lone_surrogates_are_rejected(self):
+        demo = str(self.repos / "demo")
+        cases = {
+            "source.url must be valid Unicode": {"type": "git", "url": "https://example.com/r\ud800"},
+            "source.ref must be a branch, tag or commit name": {"type": "git", "url": "https://example.com/r.git",
+                                                                "ref": "main\udc80"},
+            "source.path must be valid Unicode": {"type": "path", "path": os.path.join(demo, "x\udc80")},
+        }
+        for detail, source in cases.items():
+            with self.subTest(detail):
+                with self.assertRaises(service.ApiError) as raised:
+                    service.validate_source(source, self.settings)
+                self.assertEqual((raised.exception.status, raised.exception.detail), (422, detail))
+        self.assertFalse(service.http_url("https://example.com/\ud800"))
+        with self.assertRaises(service.ApiError) as raised:
+            service.validate_scan_path(os.path.join(demo, "x\ud800"), self.settings.scan_roots)
+        self.assertEqual((raised.exception.status, raised.exception.detail), (422, "scan_path must be valid Unicode"))
+        self.assertTrue(service.unicode_data({"a": ["b", {"c": 1}], "d\U0001F600": None}))
+        for value in ("\ud800", ["ok", "\udfff"], {"k\ud800": 1}, {"k": {"n": ["\udc80"]}}):
+            with self.subTest(value=ascii(value)):
+                self.assertFalse(service.unicode_data(value))
 
     def test_results_for_a_cancelled_job_are_refused_as_cancelled(self):
         job = self.job()

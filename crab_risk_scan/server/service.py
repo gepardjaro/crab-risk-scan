@@ -83,8 +83,42 @@ def chunks(values):
 
 # Upload validation ----------------------------------------------------------------------------
 
+def unicode_text(value):
+    """True when UTF-8 can encode `value`; JSON escapes such as \\ud800 decode to lone surrogates it cannot."""
+    try:
+        value.encode("utf-8")
+    except UnicodeEncodeError:
+        return False
+    return True
+
+
+def unicode_data(value):
+    """True when every string and object key in the decoded JSON `value` passes `unicode_text`, so a
+    \\ud800 escape anywhere in a request body is caught. Iterative, so deep nesting cannot overflow."""
+    stack = [value]
+    while stack:
+        item = stack.pop()
+        if isinstance(item, str):
+            if not unicode_text(item):
+                return False
+        elif isinstance(item, dict):
+            for key, child in item.items():
+                if isinstance(key, str) and not unicode_text(key):
+                    return False
+                stack.append(child)
+        elif isinstance(item, list):
+            stack.extend(item)
+    return True
+
+
 def check_document_size(name, document, limit):
-    if document_size(document) > limit:
+    """Reject documents over `limit` bytes or holding lone surrogates. `name` is a server literal, so the
+    message never echoes input; the document is encoded once for both checks."""
+    try:
+        size = document_size(document)
+    except UnicodeEncodeError:
+        raise ApiError(422, f"{name} contains a lone surrogate escape, which is not valid Unicode") from None
+    if size > limit:
         raise ApiError(413, f"{name} exceeds the {limit // (1024 * 1024)} MiB limit")
 
 
@@ -116,13 +150,17 @@ def validate_ci(ci):
     platform, run_url = ci.get("platform"), ci.get("run_url")
     if platform is not None and (not isinstance(platform, str) or len(platform) > 64):
         raise ApiError(422, "ci.platform must be a string of at most 64 characters")
+    if isinstance(platform, str) and not unicode_text(platform):
+        raise ApiError(422, "ci.platform must be valid Unicode")
+    if isinstance(run_url, str) and not unicode_text(run_url):
+        raise ApiError(422, "ci.run_url must be valid Unicode")
     if run_url is not None and not http_url(run_url):
         raise ApiError(422, "ci.run_url must be an http or https URL")
     return {"platform": platform, "run_url": run_url}
 
 
 def http_url(value, schemes=("http", "https")):
-    if not isinstance(value, str) or len(value) > 2048:
+    if not isinstance(value, str) or len(value) > 2048 or not unicode_text(value):
         return False
     try:
         parts = urlsplit(value)
@@ -509,6 +547,8 @@ def export_exceptions(rows):
 def checked_path(path, label):
     if not isinstance(path, str) or not path or len(path) > 4096 or "\x00" in path:
         raise ApiError(422, f"{label} must be a non-empty string")
+    if not unicode_text(path):
+        raise ApiError(422, f"{label} must be valid Unicode")
     if unc_or_device(path):
         raise ApiError(422, f"{label} must not be a UNC or device path")
     if not os.path.isabs(path):
@@ -591,6 +631,8 @@ def validate_source(source, settings, *, scan_path=None, confined=False):
         if set(source) - {"type", "url", "ref"}:
             raise ApiError(422, "git sources accept only type, url and ref")
         url = source.get("url")
+        if isinstance(url, str) and not unicode_text(url):
+            raise ApiError(422, "source.url must be valid Unicode")
         if not http_url(url):
             raise ApiError(422, "source.url must be an http or https URL")
         parts = urlsplit(url)
@@ -713,7 +755,8 @@ def bounded_log(log):
         return None
     if not isinstance(log, str):
         raise ApiError(422, "log must be a string")
-    return log[-LOG_LIMIT:]
+    # Keep the tail; lone surrogates (from JSON escapes such as \ud800) become "?" so the log can be stored.
+    return log[-LOG_LIMIT:].encode("utf-8", "replace").decode("utf-8")
 
 
 def requeue_expired(db, now=None):

@@ -23,6 +23,8 @@
     "image_targets": {"type": "array", "maxItems": 4096, "items": {"$ref": "#/$defs/imageTarget"}},
     "runtime_assessments": {"type": "array", "maxItems": 16, "items": {"$ref": "#/$defs/runtimeAssessment"}},
     "image_archives": {"type": "array", "maxItems": 16, "items": {"$ref": "#/$defs/imageArchive"}},
+    "image_platforms": {"type": "array", "maxItems": 1280, "items": {"$ref": "#/$defs/imagePlatform"}},
+    "image_inventories": {"type": "array", "maxItems": 16, "items": {"$ref": "#/$defs/imageInventory"}},
     "container_coverage": {
       "type": "object", "additionalProperties": false,
       "required": ["dockerfile", "compose", "image-config"],
@@ -32,6 +34,7 @@
         "compose-rendered": {"$ref": "#/$defs/composeScope"},
         "runtime-bench": {"$ref": "#/$defs/containerScope"},
         "image-references": {"$ref": "#/$defs/containerScope"},
+        "dockerfile-build": {"$ref": "#/$defs/containerScope"},
         "image-config": {"$ref": "#/$defs/containerScope"}
       }
     },
@@ -285,6 +288,7 @@
         "input": {"$ref": "#/$defs/position"},
         "error": {"$ref": "#/$defs/identifier"},
         "image_digest": {"$ref": "#/$defs/imageDigest"},
+        "index_digest": {"$ref": "#/$defs/imageDigest"},
         "identity": {"enum": ["manifest", "config"]},
         "platform": {"type": "string", "maxLength": 100},
         "configuration": {"enum": ["complete", "image_user_unknown", "image_platform_unsupported"]},
@@ -299,6 +303,92 @@
         "secret_coverage": {"$ref": "#/$defs/imageSecretCoverage"},
         "sbom": {"enum": ["skipped", "complete", "failed"]}
       }
+    },
+    "imagePlatform": {
+      "type": "object", "additionalProperties": false, "required": ["input", "platform", "status"],
+      "properties": {
+        "input": {"$ref": "#/$defs/position"},
+        "platform": {"type": "string", "maxLength": 100},
+        "status": {"enum": ["scanned", "missing", "unknown", "unsupported", "unavailable", "ambiguous", "skipped", "failed"]},
+        "requested": {"type": "string", "maxLength": 100},
+        "image_digest": {"$ref": "#/$defs/imageDigest"},
+        "index_digest": {"$ref": "#/$defs/imageDigest"},
+        "reason": {"$ref": "#/$defs/identifier"}
+      },
+      "allOf": [{"if": {"properties": {"status": {"const": "scanned"}}},
+                 "then": {"required": ["image_digest"], "not": {"required": ["reason"]}},
+                 "else": {"required": ["reason"]}}]
+    },
+    "imageInventory": {
+      "type": "object", "additionalProperties": false,
+      "required": ["input", "image_digest", "config_digest", "identity", "platform", "status"],
+      "properties": {
+        "input": {"$ref": "#/$defs/position"},
+        "image_digest": {"$ref": "#/$defs/imageDigest"},
+        "config_digest": {"$ref": "#/$defs/imageDigest"},
+        "index_digest": {"$ref": "#/$defs/imageDigest"},
+        "identity": {"enum": ["manifest", "config"]},
+        "platform": {"type": "string", "maxLength": 100},
+        "status": {"enum": ["complete", "failed", "skipped"]},
+        "reason": {"$ref": "#/$defs/identifier"},
+        "tool": {
+          "type": "object", "additionalProperties": false, "required": ["name", "version"],
+          "properties": {"name": {"const": "syft"}, "version": {"$ref": "#/$defs/nullableIdentifier"}}
+        },
+        "exports": {
+          "type": "array", "minItems": 1, "maxItems": 2,
+          "items": {
+            "type": "object", "additionalProperties": false, "required": ["format", "name", "sha256"],
+            "properties": {
+              "format": {"enum": ["cyclonedx-json", "spdx-json"]},
+              "name": {"type": "string", "pattern": "^sbom-image-[0-9a-f]{64}\\.(cdx|spdx)\\.json(?!\\n)$"},
+              "sha256": {"$ref": "#/$defs/sha256"}
+            }
+          }
+        },
+        "format": {"const": "cyclonedx"},
+        "spec_version": {"type": "string", "maxLength": 32},
+        "components": {"type": "array", "items": {"$ref": "#/$defs/imageComponent"}},
+        "correlation": {
+          "type": "object", "additionalProperties": false, "required": ["matched", "ambiguous", "unmatched"],
+          "properties": {"matched": {"$ref": "#/$defs/count"}, "ambiguous": {"$ref": "#/$defs/count"},
+                         "unmatched": {"$ref": "#/$defs/count"}}
+        },
+        "ambiguous_findings": {"type": "array", "uniqueItems": true, "items": {"$ref": "#/$defs/fingerprint"}}
+      },
+      "allOf": [{"if": {"properties": {"status": {"const": "complete"}}},
+                 "then": {"required": ["tool", "exports", "format", "spec_version", "components", "correlation",
+                                       "ambiguous_findings"], "not": {"required": ["reason"]}},
+                 "else": {"required": ["reason"]}}]
+    },
+    "imageComponent": {
+      "type": "object", "additionalProperties": false,
+      "required": ["name", "version", "purl", "licenses", "direct", "observations", "ambiguous_observations"],
+      "properties": {
+        "name": {"type": "string", "maxLength": 1024},
+        "version": {"type": ["string", "null"], "maxLength": 256},
+        "purl": {"type": ["string", "null"], "maxLength": 1100},
+        "licenses": {"type": "array", "items": {"type": "string", "maxLength": 256}},
+        "direct": {"type": ["boolean", "null"]},
+        "observations": {"type": "array", "items": {"$ref": "#/$defs/fingerprint"}},
+        "ambiguous_observations": {"type": "array", "items": {"$ref": "#/$defs/fingerprint"}}
+      }
+    },
+    "dockerfileBuild": {
+      "type": "object", "additionalProperties": false, "required": ["signal", "instruction"],
+      "properties": {
+        "signal": {"enum": ["secret_declaration", "pipe_to_shell", "remote_add", "run_download"]},
+        "instruction": {"enum": ["ARG", "ENV", "ADD", "RUN"]},
+        "stage": {"type": "integer", "minimum": 0},
+        "name": {"type": "string", "pattern": "^[A-Za-z_][A-Za-z0-9_.-]{0,127}(?!\\n)$"},
+        "value": {"enum": ["none", "reference", "literal"]},
+        "detector": {"enum": ["private-key", "github-token", "aws-access-key"]},
+        "secret_mount": {"type": "boolean"},
+        "source": {"enum": ["http", "https", "ftp", "git", "variable"]},
+        "related": {"type": "array", "uniqueItems": true, "items": {"$ref": "#/$defs/fingerprint"}}
+      },
+      "allOf": [{"if": {"properties": {"signal": {"const": "secret_declaration"}}},
+                 "then": {"required": ["value"]}, "else": {"required": ["source"]}}]
     },
     "containerScope": {
       "type": "object", "additionalProperties": false,
@@ -445,6 +535,7 @@
           "properties": {"form": {"enum": ["unknown", "implicit-latest", "explicit-latest", "tag", "digest", "tag-digest"]},
                          "reason": {"enum": ["unresolved", "unpinned", "unapproved_registries", "unapproved_namespaces", "unapproved_images"]},
                          "related_checkov": {"type": "array", "uniqueItems": true, "items": {"$ref": "#/$defs/fingerprint"}}}},
+        "dockerfile_build": {"$ref": "#/$defs/dockerfileBuild"},
         "resource": {"type": "string", "maxLength": 512},
         "rendered_compose": {
           "type": "object", "additionalProperties": false, "required": ["deployment", "line"],
