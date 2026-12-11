@@ -54,14 +54,15 @@ def published(version, hashes, directory, urls, *, allow_partial=False, delays=(
                 "PyPI returned a different project or version")
         names = [item["filename"] for item in release["urls"]]
         require(len(names) == len(set(names)) and set(names) <= hashes.keys(), "unexpected PyPI files")
+        for item in release["urls"]:
+            require(not item["yanked"] and item["digests"]["sha256"] == hashes[item["filename"]],
+                    f"PyPI file yanked or SHA-256 differs from build: {item['filename']}")
         if allow_partial or set(names) == hashes.keys():
             break
         require(delay is not None, "PyPI release is incomplete")
         time.sleep(delay)
     for item in release["urls"]:
         name, url = item["filename"], item["url"]
-        require(not item["yanked"] and item["digests"]["sha256"] == hashes[name],
-                f"PyPI file yanked or SHA-256 differs from build: {name}")
         require(url.startswith("https://files.pythonhosted.org/"), f"not a public PyPI download: {url}")
         with urlopen(url, timeout=60) as response, (directory / name).open("xb") as stream:
             shutil.copyfileobj(response, stream)

@@ -108,3 +108,9 @@ class PublicDistributionTests(unittest.TestCase):
                 patch.object(distribution.time, "sleep") as sleep, self.assertRaisesRegex(ValueError, "SHA-256 differs"):
             distribution.published("1", hashes, Path(tmp), {}, allow_partial=True, delays=(1,))
         sleep.assert_not_called()
+        # Waiting for the remaining files must not hide a listed file whose hash already differs.
+        with tempfile.TemporaryDirectory() as tmp, \
+                patch.object(distribution, "urlopen", return_value=io.BytesIO(json.dumps(release).encode())), \
+                patch.object(distribution.time, "sleep") as sleep, self.assertRaisesRegex(ValueError, "SHA-256 differs"):
+            distribution.published("1", hashes, Path(tmp), {}, delays=(1, 1))
+        sleep.assert_not_called()
