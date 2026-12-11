@@ -502,6 +502,7 @@ def put_exception(key: str, fingerprint: str, body: ExceptionBody, db=Depends(ge
     user = require_session(principal)
     project = load_project(db, principal, key, "maintainer")
     values = service.validate_exception(fingerprint, body.model_dump())
+    service.check_exception_applies(db, project.id, fingerprint)
     row = db.scalar(select(ProjectException).where(ProjectException.project_id == project.id,
                                                    ProjectException.fingerprint == fingerprint))
     now = utcnow()

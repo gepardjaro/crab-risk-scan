@@ -117,6 +117,8 @@ For credentials, a missing or changed project key in a later scan can break comp
 
 Exception: `{fingerprint, status, justification, reason, reviewer, expires, ticket, created_at, updated_at}`. `status` is `accepted`, `false_positive` or `not_affected`. `not_affected` requires a CycloneDX VEX justification. `expires` is `YYYY-MM-DD`. The reviewer is the signed-in user.
 
+PUT answers 422 `exceptions do not apply to credential findings without a credential identity` when stored findings of the project carry the fingerprint and none of them has a credential identity (each such finding item has `exception_eligible: false`). One keyed occurrence in any scan of the project is enough, and a fingerprint that no stored finding carries is accepted. An exception stored earlier for such a fingerprint stays listed, exported and deletable. It suppresses only keyed occurrences: summary counts, dashboards and the findings list count the others as open.
+
 ## Jobs and workers
 
 | Method and path | Body or query | Response | Permission |

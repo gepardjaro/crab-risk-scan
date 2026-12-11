@@ -700,6 +700,73 @@ class FindingTests(ServerCase):
         result = self.ok("GET", f"/scans/{base_id}/compare?base={head}")
         self.assertEqual(sorted((f["fingerprint"], f["exception_eligible"]) for f in result["unverified"]), expected)
 
+    def test_summaries_count_unidentified_credentials_as_open(self):
+        # #104: summaries and dashboards agree with the findings list on credential findings without an identity.
+        self.project("other", "Other")
+        report = fixture()
+        secret = next(f for f in report["findings"] if f["category"] == "secrets")
+        secret.pop("credential_identity")
+        bandit = next(f for f in report["findings"] if f["producer"] == "bandit")
+        embedded = {"status": "accepted", "reason": "Synthetic placeholder.", "reviewer": "dev"}
+        for fp, identity in (("d" * 64, {}), ("e" * 64, {"credential_identity": "hmac-sha256-v1"})):
+            # Bandit B105 is a credential rule outside `secrets`; the report embeds its own exception.
+            password = dict(bandit, rule="B105", cwe=["CWE-259"], fingerprint=fp, suppressed=True,
+                            exception=embedded, **identity)
+            password.pop("help_uri", None)
+            report["findings"].append(password)
+        # Recorded before any scan of the project carried the fingerprint, so the API accepted it.
+        self.ok("PUT", f"/projects/other/exceptions/{secret['fingerprint']}",
+                json={"status": "accepted", "reason": "Rotated"})
+        uploaded = self.upload("other", report=report)
+        scan = uploaded["id"]
+        listed = self.ok("GET", f"/scans/{scan}/findings?status=open")
+        items = {item["fingerprint"]: item for item in listed["items"]}
+        self.assertEqual([(items[fp]["suppressed"], items[fp]["exception"]) for fp in (secret["fingerprint"], "d" * 64)],
+                         [(False, None)] * 2)
+        downloaded = self.call("GET", f"/scans/{scan}/report?format=json").json()
+        flags = {f["fingerprint"]: f["suppressed"] for f in downloaded["findings"]}
+        self.assertEqual([flags[fp] for fp in (secret["fingerprint"], "d" * 64, "e" * 64)], [False, False, True])
+        counts, categories = service.zero_counts()
+        for item in listed["items"]:
+            counts[item["severity"]] += 1
+            categories[item["category"]] += 1
+        self.assertEqual(counts["critical"], 3)
+        hidden = self.ok("GET", f"/scans/{scan}/findings?status=suppressed")["total"]
+        for summary in (uploaded, self.ok("GET", f"/scans/{scan}"), self.ok("GET", "/projects/other")["latest_scan"]):
+            self.assertEqual((summary["counts"], summary["categories"], summary["total"], summary["suppressed"]),
+                             (counts, categories, listed["total"], hidden))
+        dashboard = self.ok("GET", "/projects/other/dashboard")
+        self.assertEqual((dashboard["counts"], dashboard["categories"], dashboard["trend"][-1]["counts"]),
+                         (counts, categories, counts))
+
+    def test_exception_put_rejects_unidentified_credentials(self):
+        # #104: an exception that no stored finding of the project can take answers 422, not a no-op 200.
+        self.project("other", "Other")
+        keyless = fixture()
+        secret = next(f for f in keyless["findings"] if f["category"] == "secrets")
+        secret.pop("credential_identity")
+        path, body = f"/projects/other/exceptions/{secret['fingerprint']}", {"status": "accepted", "reason": "Rotated"}
+        self.ok("PUT", path, json=body)
+        self.upload("other", report=keyless)
+        # Every finding of the project with the fingerprint lacks an identity; the keyed one in `demo` does not count.
+        # The stored exception can no longer be changed, but stays listed, exported and deletable.
+        response = self.call("PUT", path, json=dict(body, expires="2999-01-01"))
+        self.assertEqual(response.status_code, 422, response.text)
+        self.assertEqual(response.json()["detail"],
+                         "exceptions do not apply to credential findings without a credential identity")
+        listed = self.ok("GET", "/projects/other/exceptions")["items"]
+        self.assertEqual([(e["fingerprint"], e["expires"]) for e in listed], [(secret["fingerprint"], None)])
+        exported = self.ok("GET", "/projects/other/exceptions/export")["exceptions"]
+        self.assertEqual([e["fingerprint"] for e in exported], [secret["fingerprint"]])
+        self.assertEqual(self.call("DELETE", path).status_code, 204)
+        self.assertEqual(self.call("PUT", path, json=body).status_code, 422)
+        self.assertEqual(self.ok("GET", "/projects/other/exceptions")["total"], 0)
+        # One keyed occurrence in any scan of the project, here on another branch, lets the exception apply.
+        keyed = fixture()
+        keyed["branch"] = "feature"
+        self.upload("other", report=keyed)
+        self.assertEqual(self.ok("PUT", path, json=body)["fingerprint"], secret["fingerprint"])
+
     def test_dependency_paths_pass_through_unchanged(self):
         self.assertFalse(any("dependency_paths" in f for f in self.findings("?page_size=100")["items"]))
         report = fixture()

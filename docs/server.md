@@ -175,7 +175,7 @@ Each run checks the stored source and options again. Job and schedule options ac
 
 ## Triage and reports
 
-Credential exceptions apply only to findings with [keyed source evidence](integrations.md#credential-identity). Saving an exception for a tracking-only credential does not suppress it, even if a summary count suggests otherwise ([#104](https://github.com/jarhu/crab-risk-scan/issues/104), [#161](https://github.com/jarhu/crab-risk-scan/issues/161)). If a project key is lost or rotated, review both occurrences: comparison and history can mislabel a still-present credential as fixed/resolved ([#195](https://github.com/jarhu/crab-risk-scan/issues/195)).
+Credential exceptions apply only to findings with [keyed source evidence](integrations.md#credential-identity). Saving an exception answers 422 when every stored finding of the project with that fingerprint is a tracking-only credential ([exceptions](api.md#exceptions)). If a project key is lost or rotated, review both occurrences: comparison and history can mislabel a still-present credential as fixed/resolved ([#195](https://github.com/jarhu/crab-risk-scan/issues/195)).
 
 Exceptions are stored per project and per fingerprint. A project exception overrides the exception embedded in an uploaded report for the same fingerprint. Embedded exceptions without a project counterpart still apply. Expired exceptions (on or after `expires`) never suppress. Summary counts, findings, dashboards and report downloads use the current exceptions. The stored `policy` section and scan status record the gate result at scan time. Re-gate in CI with the exported exceptions file:
 
