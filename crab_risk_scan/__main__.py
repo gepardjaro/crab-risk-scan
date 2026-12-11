@@ -3,7 +3,7 @@ import json
 import sys
 from pathlib import Path
 
-from . import engines, netpolicy, pipeline, runner
+from . import engines, netpolicy, pipeline, profiles, runner
 from .analysis import cli as analysis_cli
 from .evidence import INVALID, LEVELS, array, load_json, mapping, network_path, validate_saved_flow
 from .policy import exit_status, reevaluate
@@ -125,8 +125,11 @@ def run_gate(args):
     except INVALID as exc:
         return fail("gate", f"cannot read {args.report.name}: {exc}")
     report = reevaluate(report, policy=args.policy, exceptions=args.exceptions, fail_on=args.fail_on,
-                        new_since=args.new_since, epss=args.epss, kev=args.kev)
+                        new_since=args.new_since, epss=args.epss, kev=args.kev, profiles=args.profiles)
     print(json.dumps(report["policy"], indent=2))
+    # stdout stays the policy JSON; one line per evaluated profile goes to stderr.
+    for profile in report.get("profiles", ()):
+        print(f"crab-risk-scan gate: {profiles.summary_line(profile)}", file=sys.stderr)
     status = exit_status(report)
     if status == 2:
         sys.stdout.flush()
@@ -211,6 +214,8 @@ def add_policy_arguments(parser):
     parser.add_argument("--new-since", type=Path, metavar="BASE_REPORT.json", help="mark new and fixed findings")
     parser.add_argument("--epss", type=Path, metavar="FILE", help="offline EPSS CSV (optionally .gz)")
     parser.add_argument("--kev", type=Path, metavar="FILE", help="offline CISA KEV JSON")
+    parser.add_argument("--profile", dest="profiles", type=pipeline.profile_id, action="append", default=[],
+                        metavar="ID", help="evaluate an opt-in control profile (repeatable)")
 
 
 def build_parser():

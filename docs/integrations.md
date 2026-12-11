@@ -311,7 +311,7 @@ If a supplied trace is malformed, refers outside the checkout, or lacks a source
 
 | File | Schema | Purpose |
 |---|---|---|
-| `--policy` | [policy-v1](../crab_risk_scan/schemas/policy-v1.schema.json) | Severity threshold, gates (secrets, malicious, KEV, EPSS, licenses, counts), new-only mode, disabled rules, severity overrides, license allow and deny lists |
+| `--policy` | [policy-v1](../crab_risk_scan/schemas/policy-v1.schema.json) | Severity threshold, gates (secrets, malicious, KEV, EPSS, licenses, counts), new-only mode, disabled rules, severity overrides, license allow and deny lists, [policy profile thresholds](profiles.md#thresholds) |
 | `--exceptions` | [exceptions-v2](../crab_risk_scan/schemas/exceptions-v2.schema.json) | Per-fingerprint `accepted`, `false_positive` or `not_affected` status with reviewer, reason, optional expiry and ticket |
 | `--epss`, `--kev` | Offline EPSS CSV (optionally gzip) and CISA KEV JSON | Enrichment that drives the `epss` and `kev` gates |
 | `--new-since` | A previous schema-3 report of the same repository URL and target | Marks new, unchanged, fixed and unverified findings. A baseline without the scan's repository URL or target leaves every finding new ([trusted baselines](ci.md#trusted-baselines)) |
@@ -319,6 +319,8 @@ If a supplied trace is malformed, refers outside the checkout, or lacks a source
 Credential findings (all `secrets` findings, Bandit B105, B106 and B107, and `crab/CRAB-BUILD-002`) match `--exceptions` and `--new-since` entries only when the scan, and for `--new-since` also the baseline scan, had a valid `CRAB_CREDENTIAL_KEY` (64 hex characters), the same key, and could read the exact flagged lines. Otherwise they stay open and count as new. If the baseline had a key and the scan has none or a different one, the baseline's credential findings are listed as fixed when both scans ran the producing engine with comparable coverage, although the credentials are still present. `gate` uses the identities already in the saved report. See [coverage](coverage.md).
 
 `--fail-on LEVEL|none` overrides only the severity threshold, not the independent gates. By default every unsuppressed finding (including `kind: review`) fails. Set `include_review` to `false` to keep review findings visible but exclude them from gates. `crab-risk-scan gate REPORT.json [--policy ...]` re-evaluates a saved report. Exit status is 2 when the report has errors, 1 when the policy fails and 0 otherwise.
+
+The optional policy `profiles` object sets thresholds for opt-in [policy profiles](profiles.md): `{"cis-docker-1.6.0": {"revision": 1, "findings": {"severity": "medium", "max": 0}, "insufficient_evidence": {"max": 0}, "controls": ["4.1", "5.4"]}}`. Each entry pins the installed mapping revision; another revision, an unknown profile or an unknown control is `invalid_policy` (exit 2). The limits count controls, not findings, and add the violations `profile:<id>:findings` and `profile:<id>:insufficient_evidence` (exit 1). They ignore `fail_on`, `new_only` and `include_review`, and the main gates ignore them. Suppressed findings never count; a disabled mapped rule makes its control `insufficient_evidence`. `--profile ID` evaluates a profile without a threshold; `gate` prints one line per evaluated profile on stderr and keeps the policy JSON on stdout.
 
 ### Credential identity
 

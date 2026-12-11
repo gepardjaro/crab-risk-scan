@@ -8,10 +8,11 @@ exactly the inline script and stylesheet by SHA-256 hash and nothing else.
 
 Both variants embed the header, policy banner, posture, frameworks and
 recommendations. The technical variant adds the full dataset its page renders:
-every finding, coverage, comparison, exceptions, errors and inventory. The
-executive variant adds only what its summary shows: key metrics and reduced
-views of the top risks, with no finding locations, fingerprints, errors,
-coverage rows or inventory, and with meta, policy and posture trimmed to the
+every finding, coverage, comparison, exceptions, errors, inventory and policy
+profiles. The executive variant adds only what its summary shows: key metrics
+and reduced views of the top risks, with no finding locations, fingerprints,
+errors, coverage rows, inventory or profiles, and with meta, policy and posture
+trimmed to the
 keys its page reads.
 """
 import base64
@@ -412,6 +413,30 @@ SCRIPT = r"""
     add(s, table(["License", "Components"], inv.licenses.map(function (l) { return [l[0], String(l[1])]; })));
   }
 
+  function profiles() {
+    if (!data.profiles.length) { return; }
+    var s = section("Policy profiles");
+    data.profiles.forEach(function (p) {
+      add(s, el("h3", null, p.title));
+      var meta = add(s, el("p"));
+      add(meta, document.createTextNode("Profile " + p.id + ", mapping revision " + p.revision +
+        ", data SHA-256 " + p.sha256 + ". Source: "));
+      add(meta, link(p.source, p.url));
+      add(meta, document.createTextNode("."));
+      add(add(s, el("p")), el("strong", null, p.statement));
+      add(s, table(["Status", "Controls"], p.counts));
+      p.groups.forEach(function (g) {
+        add(s, el("h3", null, g.label));
+        add(s, table(["Control", "Topic", "Assessment", "Open findings", "Suppressed", "Evidence", "Evidence gaps",
+          "Remediation"], g.rows.map(function (r) {
+          return [r.id, r.topic, r.assessment, String(r.findings), String(r.suppressed), r.evidence, r.gaps,
+            r.remediation];
+        })));
+      });
+      para(s, p.notice, "muted");
+    });
+  }
+
   header();
   banner();
   if (data.variant === "executive") {
@@ -428,6 +453,7 @@ SCRIPT = r"""
     severityCards(sum);
     categoryBars(sum);
     coverage();
+    profiles();
     comparison();
     var pr = section("Prioritized findings");
     para(pr, "Order: known exploited and malicious first, then severity, EPSS and CVSS.", "muted");
@@ -563,6 +589,7 @@ def technical_payload(report, model):
         "priorityLimit": PRIORITY_LIMIT,
         "labels": {"severities": list(summary.SEVERITIES), "categories": list(summary.CATEGORIES),
                    "severity": summary.SEVERITY_LABELS, "category": summary.CATEGORY_LABELS},
+        "profiles": model["profiles"],
     }
 
 

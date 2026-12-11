@@ -1,0 +1,99 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/jarhu/crab-risk-scan/schemas/profile-v1.schema.json",
+  "title": "CRAB policy profile mapping, version 1",
+  "description": "Maps versioned control identifiers of an external benchmark to explicit CRAB, Checkov and Docker Bench rule IDs and to the evidence that can clear a control. Released id and revision pairs are immutable. Text other than identifiers and links is CRAB's own.",
+  "type": "object",
+  "required": ["id", "revision", "title", "source", "notice", "controls"],
+  "additionalProperties": false,
+  "properties": {
+    "id": {"type": "string", "pattern": "^[a-z0-9][a-z0-9.-]{0,63}(?!\\n)$"},
+    "revision": {"type": "integer", "minimum": 1},
+    "title": {"$ref": "#/$defs/text"},
+    "source": {
+      "type": "object", "additionalProperties": false,
+      "required": ["name", "url"],
+      "oneOf": [{"required": ["version"]}, {"required": ["commit"]}],
+      "properties": {
+        "name": {"$ref": "#/$defs/text"},
+        "version": {"type": "string", "pattern": "^[0-9]+(\\.[0-9]+){1,3}(?!\\n)$"},
+        "commit": {"type": "string", "pattern": "^[0-9a-f]{40}(?!\\n)$"},
+        "url": {"type": "string", "pattern": "^https://[^\\s\\x00-\\x1f]{1,2040}(?!\\n)$"}
+      }
+    },
+    "notice": {"type": "string", "minLength": 1, "maxLength": 1024},
+    "controls": {
+      "type": "array", "minItems": 1, "maxItems": 1024,
+      "items": {"$ref": "#/$defs/control"}
+    }
+  },
+  "$defs": {
+    "text": {"type": "string", "minLength": 1, "maxLength": 200},
+    "check": {"type": "string", "pattern": "^[1-8](\\.[0-9]{1,3}){1,4}(?!\\n)$"},
+    "control": {
+      "type": "object", "additionalProperties": false,
+      "required": ["id", "topic", "assessment", "rules", "evidence", "remediation"],
+      "properties": {
+        "id": {"type": "string", "pattern": "^([0-9]{1,2}(\\.[0-9]{1,3}){0,3}|RULE-[0-9]{1,2}[a-z]?)(?!\\n)$"},
+        "topic": {"type": "string", "maxLength": 40, "pattern": "^[A-Za-z0-9][A-Za-z0-9.+/-]*( [A-Za-z0-9.+/-]+){0,3}(?!\\n)$"},
+        "assessment": {"enum": ["automated", "partial", "manual", "unsupported"]},
+        "rules": {
+          "type": "array", "uniqueItems": true, "maxItems": 64,
+          "items": {"type": "string",
+                    "pattern": "^(crab/CRAB-[A-Z]+-[0-9A-Za-z-]{1,64}|checkov/CKV2?_DOCKER_[0-9]{1,4}|docker-bench-security/DBS-[1-8](\\.[0-9]{1,3}){1,4})(?!\\n)$"}
+        },
+        "evidence": {
+          "description": "Alternative evidence sets; one fully satisfied set can clear the control.",
+          "type": "array", "uniqueItems": true, "maxItems": 16,
+          "items": {"type": "array", "minItems": 1, "maxItems": 16, "uniqueItems": true,
+                    "items": {"$ref": "#/$defs/requirement"}}
+        },
+        "remediation": {"type": "string", "minLength": 1, "maxLength": 600}
+      },
+      "allOf": [
+        {
+          "if": {"properties": {"assessment": {"const": "automated"}}},
+          "then": {"properties": {"evidence": {
+            "minItems": 1,
+            "contains": {"not": {"contains": {"type": "object", "required": ["checkov"]}}}
+          }}},
+          "else": {"properties": {"evidence": {"maxItems": 0}}}
+        },
+        {
+          "if": {"properties": {"assessment": {"const": "partial"}}},
+          "then": {"properties": {"rules": {"minItems": 1}}}
+        },
+        {
+          "if": {"properties": {"assessment": {"enum": ["manual", "unsupported"]}}},
+          "then": {"properties": {"rules": {"maxItems": 0}}}
+        }
+      ]
+    },
+    "requirement": {
+      "oneOf": [
+        {
+          "type": "object", "additionalProperties": false, "required": ["scope"],
+          "properties": {
+            "scope": {"enum": ["dockerfile", "compose", "compose-rendered", "image-config", "runtime-bench",
+                               "image-references", "dockerfile-build"]},
+            "settings": {
+              "type": "object", "additionalProperties": false, "required": ["hardening"],
+              "properties": {
+                "hardening": {"type": "array", "minItems": 1, "uniqueItems": true,
+                              "items": {"enum": ["cpu-limit", "memory-limit", "no-new-privileges", "read-only"]}}
+              }
+            }
+          },
+          "if": {"required": ["settings"]},
+          "then": {"properties": {"scope": {"enum": ["compose", "compose-rendered"]}}}
+        },
+        {"type": "object", "additionalProperties": false, "required": ["runtime"],
+         "properties": {"runtime": {"$ref": "#/$defs/check"}}},
+        {"type": "object", "additionalProperties": false, "required": ["image"],
+         "properties": {"image": {"const": "all"}}},
+        {"type": "object", "additionalProperties": false, "required": ["checkov"],
+         "properties": {"checkov": {"const": "dockerfile"}}}
+      ]
+    }
+  }
+}

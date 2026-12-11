@@ -7,7 +7,7 @@ from datetime import date
 from pathlib import Path
 
 from . import __version__, enrich, image_comparison, ownership as owners
-from . import dockerfile_build, image_secrets, rendered_compose, runtime_bench
+from . import dockerfile_build, image_secrets, profiles as control_profiles, rendered_compose, runtime_bench
 from .compose import unevaluated_rules
 from .image_provenance import ORIGINS
 from .evidence import CATEGORIES, INVALID, LEVELS, exception_eligible, fingerprint, load_json, purl_key, text, token
@@ -34,7 +34,8 @@ FINDING_ORDER = ("fingerprint", "producer", "producer_version", "rule_pack", "mo
                  "kev", "license", "inputs", "inventory_components", "new", "credential_identity", "ownership",
                  "suppressed", "exception")
 REPORT_ORDER = ("schema_version", "tool", "target", "revision", "branch", "repository", "files_scanned",
-                "imports", "findings", "groups", "inventory", "comparison", "ownership", "policy", "errors")
+                "imports", "findings", "groups", "inventory", "comparison", "ownership", "policy", "profiles",
+                "errors")
 V1_MESSAGE = ("exceptions file version 1 (the 0.2 baseline) is not supported: fingerprints changed with "
               "report schema 3. Regenerate the reviewed entries as an exceptions version 2 file.")
 
@@ -60,6 +61,8 @@ class Policy:
     deny: frozenset = frozenset()
     allow: frozenset = frozenset()
     license_severity: str = "high"
+    # Profile ID -> {"findings": {"severity", "max"}?, "insufficient_evidence": {"max"}?, "controls": set | None}.
+    profiles: dict = field(default_factory=dict)
 
 
 def require(condition, reason, message):
@@ -96,7 +99,7 @@ def read_document(value, limit):
 
 def parse_policy(doc):
     reason = "invalid_policy"
-    only_keys(doc, ("version", "fail_on", "new_only", "include_review", "gates", "rules", "licenses"),
+    only_keys(doc, ("version", "fail_on", "new_only", "include_review", "gates", "rules", "licenses", "profiles"),
               reason, "policy")
     require(type(doc.get("version")) is int and doc["version"] == 1, reason, "policy version must be 1")
     result = Policy(source="policy-file")
@@ -145,6 +148,42 @@ def parse_policy(doc):
     if "severity" in licenses:
         require(licenses["severity"] in LEVELS, reason, "licenses.severity must be a severity")
         result.license_severity = licenses["severity"]
+    thresholds = doc.get("profiles", {})
+    require(isinstance(thresholds, dict), reason, "profiles must be an object")
+    for name, entry in thresholds.items():
+        result.profiles[name] = profile_threshold(name, entry, reason)
+    return result
+
+
+def profile_threshold(name, entry, reason):
+    """One `profiles` entry. The revision pins the mapping: a different shipped revision is invalid."""
+    shipped = control_profiles.registry().get(name)
+    require(shipped is not None, reason, "profiles names an unknown profile")
+    only_keys(entry, ("revision", "findings", "insufficient_evidence", "controls"), reason, "profiles entry")
+    require(type(entry.get("revision")) is int, reason, "profiles entries require an integer revision")
+    require(entry["revision"] == shipped.data["revision"], reason,
+            "profiles revision differs from the installed profile mapping")
+    result = {"controls": None}
+    if "findings" in entry:
+        limits = entry["findings"]
+        only_keys(limits, ("severity", "max"), reason, "profiles findings")
+        require(limits.get("severity", "unknown") in LEVELS, reason, "profiles findings severity must be a severity")
+        require(type(limits.get("max")) is int and limits["max"] >= 0, reason,
+                "profiles limits must be non-negative integers")
+        result["findings"] = {"severity": limits.get("severity", "unknown"), "max": limits["max"]}
+    if "insufficient_evidence" in entry:
+        limits = entry["insufficient_evidence"]
+        only_keys(limits, ("max",), reason, "profiles insufficient_evidence")
+        require(type(limits.get("max")) is int and limits["max"] >= 0, reason,
+                "profiles limits must be non-negative integers")
+        result["insufficient_evidence"] = {"max": limits["max"]}
+    if "controls" in entry:
+        controls = string_list(entry["controls"], reason, "profiles controls")
+        known = {control["id"] for control in shipped.data["controls"]}
+        require(controls and len(set(controls)) == len(controls), reason,
+                "profiles controls must list distinct control IDs")
+        require(set(controls) <= known, reason, "profiles controls names an unknown control")
+        result["controls"] = frozenset(controls)
     return result
 
 
@@ -459,11 +498,14 @@ def warn(exc):
 
 
 def evaluate(report, *, policy=None, exceptions=None, fail_on=None, new_since=None, epss=None, kev=None,
-             today=None, ownership=None):
-    """Apply enrichment, rule profile, license findings, ownership, exceptions, comparison and gates in place.
+             today=None, ownership=None, profiles=()):
+    """Apply enrichment, rule profile, license findings, ownership, exceptions, comparison, gates and control
+    profiles in place.
 
     `ownership` is an ownership.Settings. Without it, a report that already has ownership keeps the
-    per-finding values and only its summary is recomputed; a report without ownership stays without it."""
+    per-finding values and only its summary is recomputed; a report without ownership stays without it.
+    `profiles` lists bundled profile IDs to evaluate besides those the policy thresholds reference and those
+    the report already carries."""
     errors = report["errors"]
     # Comparison gate errors are not scan evidence. Recompute them below.
     errors[:] = [error for error in errors if error not in (
@@ -682,6 +724,39 @@ def evaluate(report, *, policy=None, exceptions=None, fail_on=None, new_since=No
             count = sum(f["severity"] == level for f in considered)
             if count > gates["max"][level]:
                 violations.append({"gate": "max:" + level, "count": count, "limit": gates["max"][level]})
+    # 6. Control profiles: after the gates, from the retained evidence only. Thresholds ignore fail_on,
+    # new_only and include_review; suppressed findings never count and disabled rules leave evidence gaps.
+    carried = report.get("profiles")
+    carried = [row["id"] for row in carried if isinstance(row, dict) and isinstance(row.get("id"), str)] \
+        if isinstance(carried, list) else []
+    results = []
+    if profiles or carried or rules.profiles:
+        shipped = control_profiles.registry()
+        if any(name not in shipped for name in profiles):
+            errors.append({"reason": "invalid_profile"})
+        selected = {name for name in (*profiles, *carried) if name in shipped} | rules.profiles.keys()
+        results = control_profiles.evaluate(report, selected, kept, disabled_rules)
+    severity = {f["fingerprint"]: LEVELS.index(f["severity"]) for f in kept} if rules.profiles else {}
+    for result in results:
+        limits = rules.profiles.get(result["id"])
+        if limits is None:
+            continue
+        rows = [c for c in result["controls"] if limits["controls"] is None or c["id"] in limits["controls"]]
+        if "findings" in limits:
+            level = LEVELS.index(limits["findings"]["severity"])
+            count = sum(any(severity[fp] <= level for fp in c["findings"]) for c in rows)
+            if count > limits["findings"]["max"]:
+                violations.append({"gate": f"profile:{result['id']}:findings", "count": count,
+                                   "limit": limits["findings"]["max"]})
+        if "insufficient_evidence" in limits:
+            count = sum(c["status"] == "insufficient_evidence" for c in rows)
+            if count > limits["insufficient_evidence"]["max"]:
+                violations.append({"gate": f"profile:{result['id']}:insufficient_evidence", "count": count,
+                                   "limit": limits["insufficient_evidence"]["max"]})
+    if results:
+        report["profiles"] = results
+    else:
+        report.pop("profiles", None)
     report["findings"] = [ordered(f, FINDING_ORDER) for f in kept]
     report["groups"] = groups(report["findings"], report["revision"])
     if "ownership" in report:
@@ -701,13 +776,13 @@ def evaluate(report, *, policy=None, exceptions=None, fail_on=None, new_since=No
 
 
 def reevaluate(report, *, policy=None, exceptions=None, fail_on=None, new_since=None, epss=None, kev=None,
-               today=None, ownership=None):
+               today=None, ownership=None, profiles=()):
     """Return a copy of a schema-3 report with enrichment, suppression, comparison and policy recomputed."""
     if not isinstance(report, dict) or report.get("schema_version") != 3:
         raise ValueError("expected a schema 3 CRAB report")
     result = copy.deepcopy(report)
     return evaluate(result, policy=policy, exceptions=exceptions, fail_on=fail_on, new_since=new_since,
-                    epss=epss, kev=kev, today=today, ownership=ownership)
+                    epss=epss, kev=kev, today=today, ownership=ownership, profiles=profiles)
 
 
 def exit_status(report):

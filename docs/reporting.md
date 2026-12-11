@@ -50,7 +50,7 @@ When a scanner or framework was skipped for a reason other than `not_applicable`
 
 `--template technical` is the default. `--template executive` produces a short summary: posture, key metrics, top risks, recommendations and policy. A `.docx` path selects a custom DOCX template.
 
-The executive HTML embeds only the summary data it shows, with no finding locations, fingerprints, errors, coverage rows or inventory. The technical HTML embeds the data behind its page: every finding, coverage, comparison, exceptions, errors and an inventory summary. Only the JSON report has every field.
+The executive HTML embeds only the summary data it shows, with no finding locations, fingerprints, errors, coverage rows or inventory. The technical HTML embeds the data behind its page: every finding, coverage, comparison, exceptions, errors, an inventory summary and any policy profiles. Only the JSON report has every field.
 
 | Template | Markdown and HTML | DOCX |
 |---|---|---|
@@ -411,6 +411,10 @@ VEX contains sca and container findings with a package. License findings are pol
 | not_affected | `state: not_affected` with the exception's justification |
 
 Ratings come from the CVSS score and vector (`CVSSv4`, `CVSSv31`, `CVSSv3`, `CVSSv2` or `other`). Without CVSS, one rating carries the CRAB severity. CWE identifiers become numbers.
+
+## Policy profiles
+
+With `--profile ID` on `scan`, `ci` or `gate`, or a profile threshold in the policy, the report gains an optional top-level `profiles` array: each selected [policy profile](profiles.md) with its mapping revision, data SHA-256, source link, notice, status counts and one result per control (`findings`, `no_findings_in_scope`, `insufficient_evidence`, `manual_review` or `unsupported`, with finding fingerprints, the suppressed count, the evidence it rests on and evidence gaps). The technical Markdown and HTML reports add a "Policy profiles" section with one table per status, the remediation, the gaps, the source link and the notice; the executive template, SARIF, CSV, DOCX, Code Quality and VEX are unchanged. Every result repeats "Profile results are not a compliance determination." Without profiles the report and its renderings are unchanged.
 
 ## Credential identity
 

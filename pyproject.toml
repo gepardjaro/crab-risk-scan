@@ -99,4 +99,4 @@ version = {attr = "crab_risk_scan.__version__"}
 include = ["crab_risk_scan*"]
 
 [tool.setuptools.package-data]
-crab_risk_scan = ["opengrep-v1.yml", "engines.lock.json", "engines/*", "schemas/*.json", "server/static/**/*"]
+crab_risk_scan = ["opengrep-v1.yml", "engines.lock.json", "engines/*", "schemas/*.json", "profile_data/*.json", "server/static/**/*"]

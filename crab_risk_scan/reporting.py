@@ -153,7 +153,7 @@ def _checkov_coverage(entry, meta, batch=None, reason=None):
 def collect(local, *, root, inputs=(), run_manifest=None, revision=None, branch=None, repository=None,
             inventory=None, policy=None, exceptions=None, fail_on=None, new_since=None,
             epss=None, kev=None, today=None, ownership=None, dependency_graphs=None, advisory_symbols=None,
-            derive_dependency_paths=False):
+            derive_dependency_paths=False, profiles=()):
     """Build a complete schema-3 report from built-in hits, producer reports and policy inputs.
 
     `dependency_graphs` maps a manifest to a loaded (DependencyGraph, sha256) pair, and `advisory_symbols` is
@@ -295,7 +295,7 @@ def collect(local, *, root, inputs=(), run_manifest=None, revision=None, branch=
                 report["image_archives"][0]["sbom"] = "failed"
             errors.append({"reason": "invalid_inventory"})
     report = evaluate(report, policy=policy, exceptions=exceptions, fail_on=fail_on, new_since=new_since,
-                      epss=epss, kev=kev, today=today, ownership=ownership)
+                      epss=epss, kev=kev, today=today, ownership=ownership, profiles=profiles)
     if dependency_graphs or derive_dependency_paths:
         from .reports.remediation_graph import MAX_GRAPHS, attach_paths, eligible
         graphs, statuses = dict(dependency_graphs or {}), {}

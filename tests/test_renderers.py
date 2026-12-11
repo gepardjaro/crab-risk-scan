@@ -42,7 +42,7 @@ EXECUTIVE_KEYS = {"variant", "meta", "metaRows", "policy", "posture", "metrics",
                   "recommendations", "findings", "top", "executiveTop", "labels"}
 TECHNICAL_KEYS = {"variant", "meta", "metaRows", "policy", "posture", "frameworkHeaders", "frameworks",
                   "recommendations", "counts", "coverage", "coverage_complete", "comparison",
-                  "exceptions", "errors", "inventory", "findings", "top", "priorityLimit", "labels"}
+                  "exceptions", "errors", "inventory", "findings", "top", "priorityLimit", "labels", "profiles"}
 TECHNICAL_FINDING_KEYS = {"severity", "severityRank", "riskRank", "category", "categoryLabel", "kind", "kindLabel",
                           "rule", "title", "location", "message", "details", "signals", "status", "suppressed",
                           "fingerprint", "help", "search"}

@@ -86,6 +86,17 @@ GitHub outputs: `exit-code`, `passed`, `actionable`, `suppressed`, `findings`, `
 
 Exit 2 takes precedence. `--no-fail` never hides an incomplete scan.
 
+### Policy profiles
+
+`ci` accepts `--profile ID` like `scan`, and evaluates every profile named in the policy's [`profiles` thresholds](profiles.md#thresholds). A threshold fails the run (exit 1) independently of `fail_on`:
+
+```sh
+crab-risk-scan ci . --policy .crab/policy.json --profile owasp-docker-2026-12-05 \
+  --docker-bench /trusted/bench.log.json --docker-bench-target host:node-a --docker-bench-expect 2.3,4.1,5.4
+```
+
+The console summary adds one `Profile <id> (revision N): ...` line per evaluated profile with the control counts per status, and `report.md` and `report.html` add a "Policy profiles" section. Profile results are not a compliance determination: host and runtime controls need a saved Docker Bench assessment, and a control without that evidence stays `insufficient_evidence`.
+
 ## Trusted baselines
 
 `--new-since` compares the scan with a baseline report. Policies with `new_only` gates fail only on findings that are not in the baseline, so the baseline decides what the gate ignores. A baseline from the scanned branch, a pull request or the checkout itself lets the code under review hide its own findings.
