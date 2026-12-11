@@ -3,6 +3,7 @@ import copy
 import io
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -2043,6 +2044,170 @@ class TokenFileTests(ServerCase):
             admin.create_token(self.settings, "uncommitted", ["worker"], output_file=target)
         self.assertFalse(target.exists())
         self.assertEqual([name for name in self.token_names() if name in {"linked", "unwritten", "uncommitted"}], [])
+
+
+class SqliteStorageTests(unittest.TestCase):
+    """The SQLite data directory and database files are private and are not reached through planted links."""
+
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        self.addCleanup(temp.cleanup)
+        # The real path, so that a symbolic link in the temporary directory's own ancestors does not count.
+        self.base = Path(os.path.realpath(temp.name))
+        self.addCleanup(os.chdir, os.getcwd())
+        os.chdir(self.base)
+
+    def open_database(self, url):
+        from crab_risk_scan.server.db import initialize, make_engine
+
+        engine = make_engine(url)
+        self.addCleanup(engine.dispose)
+        initialize(engine)
+        return engine
+
+    def outside(self):
+        """A directory beside the working directory: the test that plants a link must not write into it."""
+        outside = self.base.parent / f"{self.base.name}-outside"
+        outside.mkdir()
+        self.addCleanup(shutil.rmtree, outside, ignore_errors=True)
+        return outside
+
+    def link(self, target, link):
+        try:
+            os.symlink(target, link, target_is_directory=True)
+        except OSError:
+            self.skipTest("cannot create symbolic links here")
+
+    @unittest.skipIf(os.name == "nt", "POSIX permissions")
+    def test_new_data_directory_and_database_files_are_private(self):
+        previous = os.umask(0o022)
+        self.addCleanup(os.umask, previous)
+        (self.base / "d").mkdir(mode=0o755)
+        os.chmod(self.base / "d", 0o755)
+        engine = self.open_database("sqlite:///d/sub/crab.db")
+        with engine.begin() as connection:
+            connection.exec_driver_sql("SELECT COUNT(*) FROM users")
+        modes = {name: os.stat(self.base / name).st_mode & 0o777
+                 for name in ("d", "d/sub", "d/sub/crab.db", "d/sub/crab.db-wal", "d/sub/crab.db-shm")}
+        self.assertEqual(modes, {"d": 0o755, "d/sub": 0o700, "d/sub/crab.db": 0o600,
+                                 "d/sub/crab.db-wal": 0o600, "d/sub/crab.db-shm": 0o600})
+
+    @unittest.skipIf(os.name == "nt", "POSIX permissions")
+    def test_existing_database_keeps_its_permissions(self):
+        database = self.base / "crab.db"
+        database.touch()
+        os.chmod(database, 0o640)
+        with self.assertLogs("crab_risk_scan.server", "WARNING") as logs:
+            self.open_database(f"sqlite:///{database.as_posix()}")
+        self.assertEqual(os.stat(database).st_mode & 0o777, 0o640)
+        self.assertIn("accessible to other accounts: crab.db", logs.output[0])
+        self.assertIn("chmod 600", logs.output[0])
+
+    @unittest.skipIf(os.name == "nt", "POSIX permissions")
+    def test_private_database_starts_without_a_warning(self):
+        database = self.base / "crab.db"
+        database.touch()
+        os.chmod(database, 0o600)
+        with self.assertNoLogs("crab_risk_scan.server", "WARNING"):
+            self.open_database(f"sqlite:///{database.as_posix()}")
+
+    @unittest.skipUnless(hasattr(os, "O_PATH"), "parents need read permission without O_PATH")
+    def test_parents_need_only_search_permission(self):
+        # Meaningful only for a non-root account: root bypasses directory permissions.
+        locked = self.base / "locked"
+        (locked / "open").mkdir(parents=True)
+        os.chmod(locked, 0o300)
+        self.addCleanup(os.chmod, locked, 0o700)
+        self.open_database("sqlite:///locked/open/data/crab.db")
+        self.assertTrue((locked / "open" / "data" / "crab.db").exists())
+
+    def test_links_and_non_files_are_refused(self):
+        outside = self.outside()
+        self.link(outside, self.base / "data")
+        (self.base / "real").mkdir()
+        (self.base / "real" / "crab.db").mkdir()
+        for url in ("sqlite:///data/crab.db", "sqlite:///data/sub/crab.db", "sqlite:///real/crab.db"):
+            with self.subTest(url=url), self.assertRaisesRegex(RuntimeError, "cannot prepare the SQLite database"):
+                self.open_database(url)
+        with self.assertRaisesRegex(RuntimeError, "inside the working directory"):
+            self.open_database("sqlite:///data/crab.db")
+        if os.name != "nt":
+            os.symlink(outside / "crab.db", self.base / "real" / "linked.db")
+            with self.assertRaisesRegex(RuntimeError, "not a regular file"):
+                self.open_database("sqlite:///real/linked.db")
+            for suffix in ("-wal", "-shm", "-journal"):
+                with self.subTest(suffix=suffix):
+                    os.symlink(outside / "victim", self.base / "real" / f"companion.db{suffix}")
+                    with self.assertRaisesRegex(RuntimeError, f"companion.db{suffix}: exists and is not a regular"):
+                        self.open_database("sqlite:///real/companion.db")
+                    os.unlink(self.base / "real" / f"companion.db{suffix}")
+        self.assertEqual(list(outside.iterdir()), [])
+
+    def test_companions_without_their_database_are_refused(self):
+        (self.base / "data").mkdir()
+        (self.base / "data" / "crab.db-wal").write_bytes(b"stale")
+        with self.assertRaisesRegex(RuntimeError, "crab.db-wal exist without crab.db; remove them"):
+            self.open_database("sqlite:///data/crab.db")
+        self.assertFalse((self.base / "data" / "crab.db").exists())
+        (self.base / "data" / "crab.db-wal").unlink()
+        self.open_database("sqlite:///data/crab.db")
+
+    def test_uri_databases_are_left_to_sqlite(self):
+        from crab_risk_scan.server import db
+
+        for value, expected in ((None, False), ("0", False), ("false", False), ("t", True), ("Y", True),
+                                ("1", True), (("0", "1"), True), ("maybe", True)):
+            with self.subTest(value=value):
+                self.assertIs(db._uri_mode(value), expected)
+        target = self.base / "uri" / "crab.db"
+        target.parent.mkdir()
+        self.open_database(f"sqlite:///file:{target.as_posix()}?uri=t")
+        self.assertTrue(target.exists())
+        self.assertEqual(sorted(path.name for path in self.base.iterdir()), ["uri"])
+
+    def test_database_locations(self):
+        from crab_risk_scan.reports.files import UnsafeOutputError
+        from crab_risk_scan.server.db import _sqlite_location
+
+        cases = [("//srv/crab/crab.db", False, ("/srv/crab/crab.db", True)),
+                 ("data/crab.db", False, ("data/crab.db", True)),
+                 ("C:/crab/crab.db", True, ("C:\\crab\\crab.db", True)),
+                 ("\\\\?\\C:\\crab\\crab.db", True, ("C:\\crab\\crab.db", True)),
+                 ("\\\\?\\UNC\\nas\\share\\crab.db", True, ("\\\\nas\\share\\crab.db", False)),
+                 ("//nas/share/crab.db", True, ("\\\\nas\\share\\crab.db", False))]
+        for database, windows, expected in cases:
+            with self.subTest(database=database):
+                self.assertEqual(_sqlite_location(database, windows), expected)
+        for database in ("\\\\.\\pipe\\crab.db", "\\\\?\\Volume{0}\\crab.db"):
+            with self.subTest(database=database), self.assertRaisesRegex(UnsafeOutputError, "device path"):
+                _sqlite_location(database, True)
+
+    def test_network_data_directory_is_created_without_link_checks(self):
+        from crab_risk_scan.server import db
+
+        target = self.base / "share" / "crab" / "crab.db"
+        with mock.patch.object(db, "_sqlite_location", return_value=(str(target), False)), \
+                mock.patch.object(db, "checked_parent", side_effect=AssertionError("link checks ran")):
+            self.open_database(f"sqlite:///{target.as_posix()}")
+        self.assertTrue(target.exists())
+        if os.name != "nt":
+            self.assertEqual(os.stat(target.parent).st_mode & 0o777, 0o700)
+        (self.base / "other").mkdir()
+        (self.base / "other" / "crab.db").mkdir()
+        other = self.base / "other" / "crab.db"
+        with mock.patch.object(db, "_sqlite_location", return_value=(str(other), False)), \
+                self.assertRaisesRegex(RuntimeError, "not a regular file"):
+            self.open_database(f"sqlite:///{other.as_posix()}")
+
+    def test_admin_reports_an_unsafe_database_path(self):
+        from crab_risk_scan.server import admin
+
+        outside = self.outside()
+        self.link(outside, self.base / "data")
+        settings = Settings(database_url="sqlite:///data/x/crab.db", data_dir=Path("data/x"))
+        with self.assertRaisesRegex(admin.AdminError, "link"):
+            admin.list_tokens(settings)
+        self.assertEqual(list(outside.iterdir()), [])
 
 
 if __name__ == "__main__":

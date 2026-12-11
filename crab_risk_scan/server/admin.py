@@ -3,7 +3,7 @@ from sqlalchemy import delete, select
 
 from ..reports.files import UnsafeOutputError, exclusive_file
 from .auth import SCOPES
-from .db import ApiToken, LoginFailure, Project, SessionToken, User, initialize, make_engine, utcnow
+from .db import ApiToken, LoginFailure, Project, SessionToken, StorageError, User, initialize, make_engine, utcnow
 from .security import TOKEN_PREFIX, digest, hash_password, new_secret, normalize_username, validate_password
 from .service import iso
 
@@ -13,7 +13,11 @@ class AdminError(Exception):
 
 
 def _sessions(settings):
-    return initialize(make_engine(settings.database_url))
+    try:
+        engine = make_engine(settings.database_url)
+    except StorageError as exc:
+        raise AdminError(str(exc)) from None
+    return initialize(engine)
 
 
 def create_user(settings, username, password, role="member"):
