@@ -8,10 +8,13 @@ Supported: npm `package-lock.json` and `npm-shrinkwrap.json` with lockfileVersio
 Copies of one npm name@version in several node_modules folders count as one package with several paths; one
 Cargo name@version from two sources stays `ambiguous_component`.
 """
+import fnmatch
 import hashlib
 import json
+import re
 import tomllib
 from collections import defaultdict
+from itertools import accumulate
 from pathlib import PurePosixPath
 
 from .. import ownership
@@ -20,6 +23,12 @@ from .remediation_graph import MAX_EDGES, MAX_GRAPH_BYTES, MAX_NODES, Dependency
 
 ROOT_REF = "."
 MAX_KEY = 4096
+# Folders probed by npm module lookups in one lockfile; deep install locations make each lookup expensive.
+MAX_LOOKUP_STEPS = 1 << 19
+MAX_WORKSPACE_PATTERNS = 1024
+MAX_WORKSPACE_PATTERN = 256
+# Characters compared while matching link targets against the root's workspace patterns.
+MAX_WORKSPACE_STEPS = 1 << 22
 NPM_LOCKFILES = ("package-lock.json", "npm-shrinkwrap.json")
 CARGO_LOCKFILES = ("Cargo.lock",)
 SUPPORTED = NPM_LOCKFILES + CARGO_LOCKFILES
@@ -49,6 +58,18 @@ def _document(root_name, root_version, components, edges):
             "dependencies": [{"ref": ref, "dependsOn": sorted(children)} for ref, children in sorted(edges.items())]}
 
 
+def _meter(limit, message):
+    """A function that adds to a running count and raises ValueError(message) once it exceeds `limit`."""
+    used = 0
+
+    def spend(count):
+        nonlocal used
+        used += count
+        if used > limit:
+            raise ValueError(message)
+    return spend
+
+
 def _budget(count, total):
     if count > MAX_NODES or total > MAX_EDGES:
         raise ValueError("lockfile graph limit")
@@ -69,26 +90,111 @@ def _installed(key):
     return key.startswith("node_modules/") or "/node_modules/" in key
 
 
-def _lookup(packages, key, name):
-    """The lockfile key Node's module lookup reaches from the folder `key` for `name`, following one link."""
+def _search_folders(key, spend):
+    """The folders whose node_modules Node's lookup from the folder `key` searches, nearest first.
+
+    Inside node_modules only the package folders that own a node_modules folder are searched; above the first
+    node_modules every parent folder is, up to the root. A folder outside the root (`../`) is searched up to the
+    folder that it shares with the root (`..` for `../ext/sub`): Node resolves from its real location, so it
+    searches the node_modules of its parent folders but never the root's.
+    """
     parts = key.split("/") if key else []
-    for index in range(len(parts), -1, -1):
-        if index and parts[index - 1] == "node_modules":
-            continue
-        prefix = "/".join(parts[:index])
-        candidate = (prefix + "/" if prefix else "") + "node_modules/" + name
-        entry = packages.get(candidate)
+    first = parts.index("node_modules") if "node_modules" in parts else len(parts)
+    floor = 0
+    while floor < first and parts[floor] == "..":
+        floor += 1
+    indices = [len(parts)] + [i for i in range(len(parts) - 1, first, -1) if parts[i] == "node_modules"]
+    indices = list(dict.fromkeys(indices + list(range(first, floor - 1, -1))))
+    spend(len(indices))
+    ends = [0, *accumulate(len(part) + 1 for part in parts)]
+    return [key[:max(ends[index] - 1, 0)] for index in indices]
+
+
+def _lookup(packages, folders, name, spend):
+    """The lockfile key Node's module lookup reaches through `folders` for `name`, following one link."""
+    for folder in folders:
+        spend(1)
+        entry = packages.get((folder + "/" if folder else "") + "node_modules/" + name)
         if entry is None:
             continue
         if entry.get("link") is True:
-            target = entry.get("resolved")
-            if not isinstance(target, str) or not target or target not in packages:
-                return None
-            if packages[target].get("link") is True:
-                return None
-            return target
-        return candidate
+            return _link_target(packages, entry)
+        return (folder + "/" if folder else "") + "node_modules/" + name
     return None
+
+
+def _link_target(packages, entry):
+    target = entry.get("resolved")
+    if not isinstance(target, str) or not target or target not in packages or packages[target].get("link") is True:
+        return None
+    return target
+
+
+def _workspace_patterns(declared):
+    """The root's workspace patterns, in order, from a list or `{"packages": [...]}`: (negated, segments), where
+    each segment is `**`, a literal folder name or a compiled pattern for one folder name."""
+    if isinstance(declared, dict):
+        declared = declared.get("packages")
+    if declared is None:
+        return []
+    declared = array(declared)
+    if len(declared) > MAX_WORKSPACE_PATTERNS:
+        raise ValueError("lockfile workspace limit")
+    compiled, patterns = {}, []
+    for pattern in declared:
+        if not isinstance(pattern, str) or len(pattern) > MAX_WORKSPACE_PATTERN:
+            raise ValueError("invalid lockfile workspace")
+        bangs = len(pattern) - len(pattern.lstrip("!"))
+        # As in @npmcli/map-workspaces: an odd number of leading `!` excludes, and leading `/` is ignored.
+        segments = []
+        for part in pattern[bangs:].lstrip("/").split("/"):
+            if part in ("", "."):
+                continue
+            if part != "**" and any(c in part for c in "*?["):
+                if part not in compiled:
+                    compiled[part] = re.compile(fnmatch.translate(part)).match
+                segments.append((part, compiled[part]))
+            else:
+                segments.append((part, None))
+        if segments:
+            patterns.append((bangs % 2 == 1, segments))
+    return patterns
+
+
+def _segment_matches(segment, part, spend):
+    pattern, match = segment
+    if match is None:
+        return pattern == part
+    # Like glob without `dot`, a wildcard does not match a hidden folder.
+    if part.startswith(".") and not pattern.startswith("."):
+        return False
+    spend(len(pattern) + len(part))
+    return match(part) is not None
+
+
+def _glob_matches(segments, parts, spend):
+    """True when the folder `parts` matches the glob `segments`: `*`, `?` and `[...]` within one folder name,
+    `**` for any number of folders."""
+    spend((len(segments) + 1) * (len(parts) + 1))
+    reach = [True] + [False] * len(parts)  # reach[j]: the segments so far match the first j folders
+    for segment in segments:
+        if segment[0] == "**":
+            for j in range(1, len(parts) + 1):
+                reach[j] = reach[j] or (reach[j - 1] and not parts[j - 1].startswith("."))
+        else:
+            reach = [False] + [reach[j - 1] and _segment_matches(segment, parts[j - 1], spend)
+                               for j in range(1, len(parts) + 1)]
+    return reach[-1]
+
+
+def _is_workspace(patterns, folder, spend):
+    """True when the last of the root's workspace patterns that matches `folder` includes it."""
+    parts = folder.split("/")
+    included = False
+    for negated, segments in patterns:
+        if included == negated and _glob_matches(segments, parts, spend):
+            included = not negated
+    return included
 
 
 def npm_document(raw, manifest):
@@ -104,6 +210,9 @@ def npm_document(raw, manifest):
         for field in ("dependencies", "optionalDependencies", "peerDependencies", "devDependencies"):
             total += len(mapping(entry.get(field, {})))
     _budget(len(packages), total)
+    # Deep install locations make each lookup expensive, so the lookup work has its own budget.
+    spend = _meter(MAX_LOOKUP_STEPS, "lockfile lookup limit")
+
     root = packages.get("", {})
     components, edges = [], defaultdict(set)
     for key in sorted(packages):
@@ -124,11 +233,24 @@ def npm_document(raw, manifest):
         if not _installed(key):
             fields.append("devDependencies")
         children = edges[_ref(key) if key else ROOT_REF]
-        for field in fields:
-            for name in entry.get(field, {}):
-                target = _lookup(packages, key, _string(name))
-                if target and target != key:
-                    children.add(_ref(target))
+        names = [_string(name) for field in fields for name in entry.get(field, {})]
+        folders = _search_folders(key, spend) if names else []
+        for name in names:
+            target = _lookup(packages, folders, name, spend)
+            if target and target != key:
+                children.add(_ref(target))
+    patterns = _workspace_patterns(root.get("workspaces"))
+    if patterns:
+        spend = _meter(MAX_WORKSPACE_STEPS, "lockfile workspace limit")
+        # npm records workspaces only in the root's `workspaces` patterns and as links in the root's node_modules
+        # to folders inside the root; like npm, the root depends on each linked folder that the patterns match.
+        # Other links there, such as a workspace's `file:` dependency, are not dependencies of the root.
+        for key, entry in packages.items():
+            if entry.get("link") is True and key.rfind("node_modules/") == 0:
+                target = _link_target(packages, entry)
+                if (target and not _installed(target) and target.split("/", 1)[0] != ".."
+                        and _is_workspace(patterns, target, spend)):
+                    edges[ROOT_REF].add(_ref(target))
     name = root.get("name") if isinstance(root.get("name"), str) and root["name"].strip() else None
     version = root.get("version") if name and isinstance(root.get("version"), str) else None
     return _document(name or PurePosixPath(manifest).name, version, components, edges)
@@ -139,6 +261,9 @@ def npm_document(raw, manifest):
 def cargo_document(raw, manifest):
     doc = tomllib.loads(raw.decode("utf-8-sig"))
     rows = array(doc.get("package", []))
+    if "root" in doc:
+        # Version 1 lockfiles name the root crate in a [root] table; Cargo reads it as the first package.
+        rows = [doc["root"], *rows]
     total = 0
     packages = []
     for row in rows:
@@ -149,43 +274,79 @@ def cargo_document(raw, manifest):
         packages.append((_string(row["name"]), _string(row["version"]),
                          _string(source) if source is not None else None, dependencies))
     _budget(len(packages), total)
-    by_name, by_version = defaultdict(list), defaultdict(list)
+    by_name, by_version, by_source = defaultdict(list), defaultdict(list), defaultdict(list)
     for item in packages:
         by_name[item[0]].append(item)
         by_version[item[:2]].append(item)
+        if item[2] is not None:
+            # Dependency strings name a git source without its #commit fragment.
+            by_source[(*item[:2], item[2].split("#", 1)[0])].append(item)
     refs = {}
     for item in packages:
         name, version, source, _ = item
-        ref = f"{name}@{version}" if len(by_version[(name, version)]) == 1 else f"{name}@{version} ({source})"
+        ref = f"{name}@{version}"
+        if len(by_version[(name, version)]) > 1:
+            ref += f" ({source or 'path'})"
         refs[item] = _ref(ref)
+
+    def pick(found):
+        # Cargo never writes the source of a path package, so a string without one names the only path package
+        # with that name and version, or else the only package.
+        paths = [item for item in found if item[2] is None]
+        found = paths or found
+        return refs[found[0]] if len(found) == 1 else None
+
+    # Lookups by "name" and "name version"; the name must have one version.
+    by_spec = {(name,): pick(found) if len({item[1] for item in found}) == 1 else None
+               for name, found in by_name.items()}
+    by_spec.update({key: pick(found) for key, found in by_version.items()})
 
     def resolve(spec):
         # Cargo writes "name", "name version" or "name version (source)", whichever is unambiguous.
         parts = spec.split(" ", 2)
-        if len(parts) == 1:
-            found = by_name.get(parts[0], [])
-        else:
-            found = by_version.get((parts[0], parts[1]), [])
-            if len(parts) == 3:
-                found = [p for p in found if parts[2] == f"({p[2]})"]
+        if len(parts) < 3:
+            return by_spec.get(tuple(parts))
+        source = parts[2][1:-1] if parts[2][:1] == "(" and parts[2][-1:] == ")" else None
+        found = by_source.get((parts[0], parts[1], source), ())
         return refs[found[0]] if len(found) == 1 else None
 
     components, edges, incoming = [], defaultdict(set), set()
     for item in packages:
         name, version, source, dependencies = item
-        component = {"bom-ref": refs[item], "name": name, "version": version}
+        ref = refs[item]
+        component = {"bom-ref": ref, "name": name, "version": version}
         purl = package_url("cargo", name, version)
         if purl:
             component["purl"] = purl
         components.append(component)
         for spec in dependencies:
             target = resolve(spec)
-            if target and target != refs[item]:
-                edges[refs[item]].add(target)
+            if target and target != ref:
+                edges[ref].add(target)
                 incoming.add(target)
     # Cargo.lock names no root. Workspace members and path dependencies have no source; those that nothing
-    # in the lockfile depends on are the top of the graph.
-    edges[ROOT_REF] = {refs[item] for item in packages if item[2] is None and refs[item] not in incoming}
+    # in the lockfile depends on are the top of the graph. Members that depend on each other in a cycle (a
+    # dev-dependency on a test helper) are not, so each one the roots cannot reach becomes a root in turn.
+    reached = set()
+
+    def reach(ref):
+        pending = [ref]
+        reached.add(ref)
+        while pending:
+            for child in edges.get(pending.pop(), ()):
+                if child not in reached:
+                    reached.add(child)
+                    pending.append(child)
+
+    members = sorted(item for item in packages if item[2] is None)
+    roots = [refs[item] for item in members if refs[item] not in incoming]
+    for ref in roots:
+        reach(ref)
+    for item in members:
+        if refs[item] not in reached:
+            roots.append(refs[item])
+            reach(refs[item])
+    edges[ROOT_REF] = set(roots)
     return _document(PurePosixPath(manifest).name, None, components, edges)
 
 
