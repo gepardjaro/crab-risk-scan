@@ -1,3 +1,4 @@
+import argparse
 import contextlib
 import errno
 import functools
@@ -7,6 +8,7 @@ import io
 import json
 import os
 import re
+import shutil
 import signal
 import stat
 import subprocess
@@ -926,6 +928,79 @@ class InstallTests(Folder):
         lock = {"version": 1, "engines": {"trivy": {"version": "1", "install": "download", "assets": {}}}}
         self.assertEqual(self.install(lock, "trivy")[0][1], "failed")
 
+    def link(self, path, to):
+        try:
+            path.symlink_to(to, target_is_directory=True)
+        except OSError:
+            self.skipTest("symbolic links are not available")
+
+    def module_lock(self, members):
+        url, digest = self.publish("mod.nupkg", self.zip_bytes(members))
+        return {"version": 1, "engines": {"psscriptanalyzer": {
+            "version": "1.0.0", "install": "module", "module": "Mod", "requires": "pwsh",
+            "assets": {"any": {"url": url, "sha256": digest, "format": "zip"}}}}}
+
+    def test_linked_installation_folders_are_refused(self):
+        # Only DEST was resolved; bin, venvs and modules below it were followed, so a reinstall could
+        # write into or remove a directory outside DEST.
+        url, digest = self.publish("raw", b"binary")
+        lock = self.lock("osv-scanner", {"url": url, "sha256": digest, "format": "binary"})
+        for folder in ("bin", "venvs", "modules"):
+            with self.subTest(folder=folder):
+                outside = self.base / f"outside-{folder}"
+                (outside / "osv-scanner").mkdir(parents=True)
+                (outside / "osv-scanner" / "keep").write_text("synthetic")
+                self.dest.mkdir(exist_ok=True)
+                self.link(self.dest / folder, outside)
+                with self.assertRaisesRegex(engines.EngineError, f"{folder} in the installation folder is a link"):
+                    self.install(lock, "osv-scanner")
+                self.assertEqual((outside / "osv-scanner" / "keep").read_text(), "synthetic")
+                self.assertEqual(sorted(path.name for path in outside.iterdir()), ["osv-scanner"])
+                (self.dest / folder).unlink()
+
+    def test_module_reinstall_keeps_a_linked_module_folder_target(self):
+        lock = self.module_lock({"Mod.psd1": b"@{}"})
+        outside = self.base / "outside"
+        (outside / "1.0.0").mkdir(parents=True)
+        (outside / "1.0.0" / "keep").write_text("synthetic")
+        (self.dest / "modules").mkdir(parents=True)
+        self.link(self.dest / "modules" / "Mod", outside)
+        (result,) = self.install(lock, "psscriptanalyzer")
+        self.assertEqual(result[1], "failed", result)
+        self.assertIn("modules/Mod in the installation folder is a link", result[2])
+        self.assertEqual((outside / "1.0.0" / "keep").read_text(), "synthetic")
+        self.assertEqual([path.name for path in self.dest.iterdir() if path.name.startswith(".crab")], [])
+
+    def test_module_reinstall_replaces_the_previous_version(self):
+        self.assertEqual(self.install(self.module_lock({"Mod.psd1": b"old", "old.dll": b"x"}),
+                                      "psscriptanalyzer")[0][1], "installed")
+        self.assertEqual(self.install(self.module_lock({"Mod.psd1": b"new"}), "psscriptanalyzer")[0][1], "installed")
+        folder = self.dest / "modules/Mod/1.0.0"
+        self.assertEqual(sorted(path.name for path in folder.iterdir()), ["Mod.psd1"])
+        self.assertEqual((folder / "Mod.psd1").read_bytes(), b"new")
+        self.assertEqual(sorted(path.name for path in self.dest.iterdir()), ["bin", "modules"])
+
+    def test_module_reinstall_stays_beside_the_replaced_folder(self):
+        # A rename into DEST's top level failed with EXDEV when modules/ was a separate mount.
+        self.assertEqual(self.install(self.module_lock({"Mod.psd1": b"old"}), "psscriptanalyzer")[0][1], "installed")
+        real = shutil.rmtree
+
+        def keep_old(path, *args, **kwargs):
+            if not os.path.basename(path).startswith(".crab-old-"):
+                real(path, *args, **kwargs)
+
+        with mock.patch.object(engines.shutil, "rmtree", side_effect=keep_old):
+            self.assertEqual(self.install(self.module_lock({"Mod.psd1": b"new"}), "psscriptanalyzer")[0][1],
+                             "installed")
+        (old,) = [path for path in (self.dest / "modules/Mod").iterdir() if path.name.startswith(".crab-old-")]
+        self.assertEqual((old / "old" / "Mod.psd1").read_bytes(), b"old")
+        self.assertEqual(sorted(path.name for path in self.dest.iterdir()), ["bin", "modules"])
+
+    def test_failed_module_extraction_leaves_no_staging_folder(self):
+        self.assertEqual(self.install(self.module_lock({"../evil": b"x"}), "psscriptanalyzer")[0][1], "failed")
+        self.assertEqual(list((self.dest / "modules/Mod").iterdir()), [])
+        self.assertFalse((self.base / "evil").exists())
+
 
 class LockFileTests(unittest.TestCase):
     def test_pinned_versions_and_digests(self):
@@ -975,6 +1050,78 @@ class CacheTests(unittest.TestCase):
         with mock.patch.dict(os.environ):
             os.environ.pop("CRAB_CACHE_DIR", None)
             self.assertEqual(engines.default_cache_dir().name, "crab-risk-scan")
+
+
+class CacheLinkTests(Folder):
+    """A cache spelled inside the checkout but linked outside it passed checks that compared resolved paths."""
+
+    def setUp(self):
+        super().setUp()
+        self.outside = self.base / "outside-cache"
+        self.outside.mkdir()
+        self.link = self.target / "cache"
+        try:
+            self.link.symlink_to(self.outside, target_is_directory=True)
+        except OSError:
+            self.skipTest("symbolic links are not available")
+
+    def test_checked_cache_dir_walks_the_spelled_path(self):
+        with self.assertRaisesRegex(engines.EngineError, "unsafe engine cache"):
+            engines.checked_cache_dir(self.link, self.target)
+        with self.assertRaises(engines.EngineError):
+            engines.checked_cache_dir(self.link / "deeper", self.target)
+        self.assertEqual(engines.checked_cache_dir(self.outside, self.target), self.outside)
+        # Missing folders are not created; a link outside the scanned directory is the operator's.
+        self.assertEqual(engines.checked_cache_dir(self.base / "new" / "cache", self.target), self.base / "new/cache")
+        self.assertFalse((self.base / "new").exists())
+        alias = self.base / "alias"
+        alias.symlink_to(self.outside, target_is_directory=True)
+        self.assertEqual(engines.checked_cache_dir(alias, self.target), self.outside)
+        with mock.patch.dict(os.environ, {"CRAB_CACHE_DIR": str(self.link)}), self.assertRaises(engines.EngineError):
+            engines.checked_cache_dir(None, self.target)
+
+    def test_ci_workspace_links_are_refused(self):
+        workspace, scanned = self.target, self.target / "service"
+        scanned.mkdir()
+        # Outside the scanned subdirectory, but inside the checkout that CI cloned.
+        self.assertEqual(engines.checked_cache_dir(self.link, scanned), self.outside)
+        with self.assertRaises(engines.EngineError):
+            engines.checked_cache_dir(self.link, scanned, untrusted=(workspace,))
+        with self.assertRaisesRegex(ValueError, "--cache-dir"):
+            pipeline.options_from_args(self.parse(scanned, "--cache-dir", self.link), ci_workspace=workspace)
+        options = pipeline.options_from_args(self.parse(scanned, "--cache-dir", self.outside), ci_workspace=workspace)
+        self.assertEqual(options.ci_workspace, workspace)
+
+    def parse(self, *argv):
+        parser = argparse.ArgumentParser()
+        pipeline.add_scan_arguments(parser)
+        return parser.parse_args([str(a) for a in argv])
+
+    def test_scan_option_refuses_a_linked_cache(self):
+        with self.assertRaisesRegex(ValueError, "--cache-dir: unsafe engine cache"):
+            pipeline.options_from_args(self.parse(self.target, "--cache-dir", self.link))
+
+    def test_engines_fail_with_a_linked_default_cache(self):
+        (self.target / "run.sh").write_text("#!/bin/sh\necho hi\n")
+        work_root = self.base / "work"
+        work_root.mkdir()
+        options = ScanOptions(self.target, engines="shellcheck")
+        with mock.patch.dict(os.environ, {"CRAB_CACHE_DIR": str(self.link)}), \
+                mock.patch.object(engines, "discover", return_value=(Path(sys.executable), None)), \
+                mock.patch.object(engines, "tool_version", return_value="0.11.0"), \
+                mock.patch.object(engines, "run_engine") as run, \
+                contextlib.redirect_stderr(io.StringIO()) as stderr:
+            (producer, report, meta), = engines.run_engines(options, work_root)
+        run.assert_not_called()
+        self.assertEqual((producer, report, meta["status"], meta["reason"]),
+                         ("shellcheck", None, "failed", "cache_inside_target"))
+        self.assertIn("unsafe engine cache", stderr.getvalue())
+
+    def test_database_update_refuses_a_linked_cache(self):
+        with self.assertRaisesRegex(engines.EngineError, "unsafe engine cache"):
+            engines.update_databases(self.link, self.target, opener=mock.Mock(side_effect=AssertionError),
+                                     log=lambda line: None)
+        self.assertEqual(list(self.outside.iterdir()), [])
 
 
 class SbomPathTests(unittest.TestCase):
@@ -1044,6 +1191,33 @@ class PipInstallTests(Folder):
             self.assertIn(flag, pip_argv)
         self.assertEqual(Path(pip_argv[pip_argv.index("-r") + 1]), engines.pip_requirements(entry))
         self.assertNotIn(entry["package"], pip_argv)
+
+
+    def test_pip_reinstall_removes_only_the_installation_venv(self):
+        dest = self.base / "engines"
+        entry = engines.load_lock()["engines"]["bandit"]
+        outside = self.base / "outside"
+        (outside / "bandit").mkdir(parents=True)
+        (outside / "bandit" / "keep").write_text("synthetic")
+        dest.mkdir()
+        try:
+            (dest / "venvs").symlink_to(outside, target_is_directory=True)
+        except OSError:
+            self.skipTest("symbolic links are not available")
+        with mock.patch("crab_risk_scan.engines.subprocess.run") as run, \
+                self.assertRaisesRegex(engines.EngineError, "venvs in the installation folder is a link"):
+            engines._install_pip("bandit", entry, dest)
+        run.assert_not_called()
+        self.assertEqual((outside / "bandit" / "keep").read_text(), "synthetic")
+        (dest / "venvs").unlink()
+        (dest / "venvs" / "bandit" / "stale").mkdir(parents=True)
+        with mock.patch("crab_risk_scan.engines.subprocess.run"), \
+                mock.patch("crab_risk_scan.engines._write_file"), \
+                mock.patch("crab_risk_scan.engines._windows_launcher", return_value=b""):
+            engines._install_pip("bandit", entry, dest)
+        self.assertEqual(list((dest / "venvs" / "bandit").iterdir()), [])
+        self.assertEqual(sorted(path.name for path in dest.iterdir()), ["bin", "venvs"])
+        self.assertEqual(sorted(path.name for path in (dest / "venvs").iterdir()), ["bandit"])
 
 
 class DeadlineTests(Folder):

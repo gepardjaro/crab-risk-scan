@@ -930,7 +930,7 @@ def run_ci(args):
         # The whole checkout is untrusted in CI, not only the scanned subdirectory.
         parser.error(reachability.MESSAGE)
     try:
-        options = pipeline.options_from_args(args)
+        options = pipeline.options_from_args(args, ci_workspace=platform.workspace)
     except IntegrityError as exc:
         # Strict mode was requested but cannot be honoured: record why, like any scan without a report.
         print(f"error: {plain(str(exc))}", file=sys.stderr)

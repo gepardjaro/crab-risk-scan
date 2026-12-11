@@ -73,6 +73,8 @@ class ScanOptions:
     kev: Path | None = None
     offline: bool = True
     cache_dir: Path | None = None
+    # The CI checkout root (`ci`): a cache path may not pass through a link inside it.
+    ci_workspace: Path | None = None
     engine_paths: dict[str, Path] = field(default_factory=dict)
     engine_timeout: int = 900
     mojo_grammar: Path | None = None
@@ -614,7 +616,7 @@ def dependency_graphs(pairs):
     return graphs
 
 
-def options_from_args(args):
+def options_from_args(args, *, ci_workspace=None):
     """Convert parsed scan arguments. Raises ValueError for inconsistent options."""
     directory = args.directory
     if args.image_archive and len(args.image_archive) > 16:
@@ -653,8 +655,14 @@ def options_from_args(args):
     paths = dict(args.engine_path)
     if len(paths) != len(args.engine_path):
         raise ValueError("--engine-path lists an engine more than once")
-    if args.cache_dir and args.cache_dir.resolve().is_relative_to(directory.resolve()):
-        raise ValueError("--cache-dir must be outside the scanned directory")
+    if args.cache_dir:
+        # Check the path as spelled before resolving it: a link in the checkout could lead the cache elsewhere.
+        try:
+            cache = engines.checked_cache_dir(args.cache_dir, directory, untrusted=(ci_workspace,))
+        except engines.EngineError as exc:
+            raise ValueError(f"--cache-dir: {exc}") from None
+        if cache.is_relative_to(directory.resolve()):
+            raise ValueError("--cache-dir must be outside the scanned directory")
     graphs = dependency_graphs(getattr(args, "dependency_graph", None) or [])
     symbols = getattr(args, "advisory_symbols", None)
     symbols = reachability.load(symbols, directory) if symbols is not None else None
@@ -676,7 +684,7 @@ def options_from_args(args):
         image_secrets=args.image_secrets, dockerfile_build=args.dockerfile_build_checks,
         inventory=args.inventory, sbom_formats=_sbom_formats(args, per_image), policy=args.policy,
         exceptions=args.exceptions, fail_on=args.fail_on, new_since=args.new_since, epss=args.epss,
-        kev=args.kev, offline=args.offline, cache_dir=args.cache_dir, engine_paths=paths,
+        kev=args.kev, offline=args.offline, cache_dir=args.cache_dir, ci_workspace=ci_workspace, engine_paths=paths,
         engine_timeout=args.engine_timeout, mojo_grammar=grammar, network_policy=policy,
         compose=ComposeSettings(args.compose_hardening, args.compose_admin_ports),
         compose_rendered=args.compose_rendered,
