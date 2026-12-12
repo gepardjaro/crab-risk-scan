@@ -126,8 +126,8 @@ def locked_row(db, kind, key):
 
 def bucket_clock():
     """Naive UTC time with microseconds. Other timestamps drop them (db.utcnow), but a sign-in bucket keeps the start
-    of its window in full as its generation, so one deleted and started again within a second is still a new
-    generation for settle_attempt."""
+    of its window in full as its generation, so one deleted and started again within a second is a new generation
+    for settle_attempt unless both starts read the same microsecond."""
     return datetime.now(UTC).replace(tzinfo=None)
 
 
