@@ -124,7 +124,7 @@ The release workflow from [#97][i97] attaches `SHA256SUMS` and a release manifes
 
 ### v0.3.2
 
-v0.3.2 predates that workflow. Its [tag run][run-v032] (attempt 1, 6 December 2026) uploaded the wheel and sdist to PyPI with PEP 740 attestations from the `pypi` environment of `release.yml`. The step after the upload, which checks the published files before images are promoted, failed. Image promotion and the post-publication checks were skipped, and a re-run still awaits approval. As a result:
+v0.3.2 predates that workflow. Its [tag run][run-v032] (attempt 1, 6 December 2026) uploaded the wheel and sdist to PyPI with PEP 740 attestations from the `pypi` environment of `release.yml`. The step after the upload, which checks the published files before images are promoted, failed. Image promotion and the post-publication checks were skipped, and a re-run still awaits approval ([#260][i260]). As a result:
 
 - The PyPI wheel `crab_risk_scan-0.3.2-py3-none-any.whl` has SHA-256 `8c512b349676956be938e9b721400f6bdc7af194de3d2a8f40ed3a879a70849c`, and its [PEP 740 provenance][pypi-v032] names the publisher above. It shows who uploaded the file, not the commit it was built from.
 - The GitHub Release has no assets: no `SHA256SUMS` and no release manifest. `gh attestation verify` finds no attestation for the wheel (HTTP 404).
@@ -199,7 +199,7 @@ python -m pip install -e '.[docx,server,dev]'
 python -m unittest discover -s tests -v
 ```
 
-Expected: `OK`. Tests that need installed engines, the PSScriptAnalyzer module, PostgreSQL, cosign, optional parsers or POSIX features are skipped where those are missing; the release workflow runs the full matrix, live engines included. On Windows, enable Developer Mode or run as an administrator: a few tests create symbolic links without checking that Windows allows it, and fail with `WinError 1314` otherwise.
+Expected: `OK`. Tests that need installed engines, the PSScriptAnalyzer module, PostgreSQL, cosign, optional parsers or POSIX features are skipped where those are missing; the release workflow runs the full matrix, live engines included. On Windows, enable Developer Mode or run as an administrator: a few tests create symbolic links without checking that Windows allows it, and fail with `WinError 1314` otherwise ([#261][i261]).
 
 Evidence: the [Test workflow run][run-test] on the assessed commit.
 
@@ -334,7 +334,7 @@ Release evidence lives in the GitHub Release assets and attestations of each rel
 ## Known limitations
 
 - **Isolation.** Engines and parsers are not sandboxed; offline flags and a network policy do not confine them ([engine traffic](network.md#engine-traffic-and-isolation)). With a server URL every template gives the scan container network access, and the GitLab template always does. The Jenkinsfile and the GitLab template set no capability options.
-- **`unshare -rn`.** As an unprivileged user, a build after `v0.3.2` exits 2 under `unshare -rn` before scanning: inside the namespace, root-owned directories belong to uid 65534, so the [path check](network.md#path-checks) of the system network policy refuses `/`. Observed on Linux (WSL 2) at the assessed commit; the [isolated scan example](data-handling.md#isolated-scan) assumes otherwise. `docker run --network none` is not affected.
+- **`unshare -rn`.** As an unprivileged user, a build after `v0.3.2` exits 2 under `unshare -rn` before scanning: inside the namespace, root-owned directories belong to uid 65534, so the [path check](network.md#path-checks) of the system network policy refuses `/`. Observed on Linux (WSL 2) at the assessed commit; the [isolated scan example](data-handling.md#isolated-scan) assumes otherwise ([#259][i259]). `docker run --network none` is not affected.
 - **Windows.** POSIX resource limits do not apply, timeouts end process trees with `taskkill`, and CRAB does not check the ACLs of the system network policy, the engine manifest, the engine installation or the PowerShell folder.
 - **Engine integrity.** Verification and launch are not atomic: an account that can change the installation can replace a file between them ([limits](integrations.md#engine-integrity-manifest)). Without strict mode, `PATH` and `CRAB_ENGINE_DIR` choose the engine ([#93][i93]).
 - **Detection.** ShellCheck, Checkov and PSScriptAnalyzer honour inline suppressions in the target ([#127][i127] for PSScriptAnalyzer). `--engines auto` skips missing engines, so exit 0 means the policy passed within the measured coverage. Advisory databases roll and are not pinned.
@@ -349,7 +349,7 @@ Release evidence lives in the GitHub Release assets and attestations of each rel
 - An engine, saved-report format, outbound destination, network policy purpose or Report Analysis provider is added.
 - Your deployment changes: Git sources, `--online`, `ci --server`, PostgreSQL or several API instances, Windows scan hosts, or another CI template or runner.
 - PowerShell, Python or the container runtime changes on a scan host.
-- [#93][i93], [#90][i90], [#127][i127], [#111][i111] or [#195][i195] changes state, or a change alters a control in [control status](#control-status).
+- [#93][i93], [#90][i90], [#127][i127], [#111][i111], [#195][i195], [#259][i259] or [#260][i260] changes state, or a change alters a control in [control status](#control-status).
 - A security advisory concerns CRAB or one of its engines.
 - `tests/test_security_assessment.py` fails because a cited test was renamed or removed.
 - A year has passed since the last assessment.
@@ -369,6 +369,9 @@ Release evidence lives in the GitHub Release assets and attestations of each rel
 [i111]: https://github.com/jarhu/crab-risk-scan/issues/111
 [i127]: https://github.com/jarhu/crab-risk-scan/issues/127
 [i195]: https://github.com/jarhu/crab-risk-scan/issues/195
+[i259]: https://github.com/jarhu/crab-risk-scan/issues/259
+[i260]: https://github.com/jarhu/crab-risk-scan/issues/260
+[i261]: https://github.com/jarhu/crab-risk-scan/issues/261
 [p249]: https://github.com/jarhu/crab-risk-scan/pull/249
 [p251]: https://github.com/jarhu/crab-risk-scan/pull/251
 [p256]: https://github.com/jarhu/crab-risk-scan/pull/256
