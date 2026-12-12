@@ -31,10 +31,13 @@ services:
       CRAB_SESSION_HOURS: ${CRAB_SESSION_HOURS:-12}
       # Comma-separated host or host:port allowed for git sources. Empty rejects git sources.
       CRAB_GIT_HOSTS: ${CRAB_GIT_HOSTS:-}
+      # Failed logins per account from all client addresses in a lockout window. Five from one address lock the
+      # account only for that address.
+      CRAB_LOGIN_MAX_FAILURES_PER_ACCOUNT: ${CRAB_LOGIN_MAX_FAILURES_PER_ACCOUNT:-20}
       # Failed logins per client address in a lockout window. 0 disables the per-client limit.
       CRAB_LOGIN_MAX_FAILURES_PER_CLIENT: ${CRAB_LOGIN_MAX_FAILURES_PER_CLIENT:-100}
       # Behind a reverse proxy, also trust it, for example with FORWARDED_ALLOW_IPS=<proxy address>;
-      # otherwise all clients share one login bucket.
+      # otherwise all clients share the proxy's login limits.
     ports:
       - "${CRAB_BIND:-127.0.0.1}:${CRAB_PORT:-8080}:8080"
     volumes:

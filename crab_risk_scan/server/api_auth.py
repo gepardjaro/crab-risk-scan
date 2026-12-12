@@ -1,4 +1,5 @@
 """Health, authentication, users and API tokens."""
+import ipaddress
 from contextlib import contextmanager
 from datetime import timedelta
 
@@ -14,7 +15,7 @@ from .auth import (SCOPES, Paging, Principal, get_db, get_principal, load_projec
 from .db import ApiToken, LoginFailure, Membership, Project, SessionToken, User, utcnow
 from .security import (TOKEN_PREFIX, burn_password_check, digest, hash_password, new_secret, normalize_username,
                        validate_password, verify_password)
-from .service import ApiError, iso
+from .service import ApiError, clear_login_failures, iso, pair_key
 
 HASH_WAIT_SECONDS = 5
 
@@ -92,11 +93,29 @@ def hashing_slot(request):
         slots.release()
 
 
+def client_key(host):
+    """Throttling identity of a client address. IPv6 addresses count per /64 network, the usual assignment to one
+    site, so rotating addresses inside it gains nothing; IPv4-mapped addresses count as IPv4. Other values, such as
+    a name a trusted proxy forwarded, are kept within the key column."""
+    try:
+        address = ipaddress.ip_address(host)
+    except ValueError:
+        return host[:64]
+    if address.version == 6 and address.ipv4_mapped:
+        address = address.ipv4_mapped
+    if address.version == 6:
+        return str(ipaddress.IPv6Network((address, 64), strict=False))
+    return str(address)
+
+
 def login_buckets(settings, name, client):
-    """(kind, key, limit) per throttling bucket: the account, and the client address unless disabled."""
-    buckets = [("user", name, settings.login_max_failures)]
+    """(kind, key, limit) per throttling bucket, in row lock order (service.LOGIN_BUCKETS): the account from every
+    address, the account from this client address, and the address for every account unless disabled."""
+    client = client_key(client)
+    buckets = [("user", name, settings.login_max_failures_per_account),
+               ("pair", pair_key(name, client), settings.login_max_failures)]
     if settings.login_max_failures_per_client and client:
-        buckets.append(("client", client[:64], settings.login_max_failures_per_client))
+        buckets.append(("client", client, settings.login_max_failures_per_client))
     return buckets
 
 
@@ -139,21 +158,28 @@ def reserve_attempt(db, buckets, now, window):
     raise ApiError(503, "the server is busy; try again shortly", {"Retry-After": "1"})
 
 
-def settle_attempt(db, buckets, now, window, outcome):
-    """Resolve a reserved attempt. "failure" keeps the count and locks buckets at their limit;
-    "success" clears the account bucket and returns the client reservation; "release" returns
-    both reservations (the check never ran). The caller commits."""
+def settle_attempt(db, buckets, reserved, now, window, outcome):
+    """Resolve an attempt reserved at `reserved`. "failure" keeps the count and locks buckets at their limit;
+    "success" deletes the pair bucket, which forgives that address's failures for the account, and returns the
+    other reservations; "release" returns every reservation (the check never ran). Counts include checks still in
+    flight, so a returned reservation that brings a bucket below its limit lifts a lock reached with its help, and
+    an emptied bucket is deleted. A bucket whose window began after `reserved` belongs to a later window, or was
+    recreated after a success or recovery; it is left alone. The caller commits."""
     for kind, key, limit in buckets:
         row = locked_row(db, kind, key)
-        if row is None:
+        if row is None or row.first_failure_at > reserved:
             continue
         if outcome == "failure":
             if row.failures >= limit:
                 row.locked_until = now + window
-        elif outcome == "success" and kind == "user":
+        elif outcome == "success" and kind == "pair":
             db.delete(row)
         else:
-            row.failures = max(0, row.failures - 1)
+            row.failures -= 1
+            if row.failures <= 0:
+                db.delete(row)
+            elif row.failures < limit:
+                row.locked_until = None
 
 
 @router.post("/auth/login")
@@ -162,7 +188,8 @@ def login(body: LoginBody, request: Request, db=Depends(get_db)):
     name = body.username.strip().lower()[:64]
     window = timedelta(seconds=settings.login_lockout_seconds)
     buckets = login_buckets(settings, name, request.client.host if request.client else "")
-    reserve_attempt(db, buckets, utcnow(), window)
+    reserved = utcnow()
+    reserve_attempt(db, buckets, reserved, window)
     user = db.scalar(select(User).where(User.username == name))
     db.commit()
     try:
@@ -173,15 +200,15 @@ def login(body: LoginBody, request: Request, db=Depends(get_db)):
             else:
                 valid = verify_password(body.password, user.password_hash) and user.active
     except ApiError:
-        settle_attempt(db, buckets, utcnow(), window, "release")
+        settle_attempt(db, buckets, reserved, utcnow(), window, "release")
         db.commit()
         raise
     now = utcnow()
     if not valid:
-        settle_attempt(db, buckets, now, window, "failure")
+        settle_attempt(db, buckets, reserved, now, window, "failure")
         db.commit()
         raise ApiError(401, "invalid username or password")
-    settle_attempt(db, buckets, now, window, "success")
+    settle_attempt(db, buckets, reserved, now, window, "success")
     db.execute(delete(SessionToken).where(SessionToken.expires_at <= now))
     secret = new_secret()
     expires = now + timedelta(hours=settings.session_hours)
@@ -233,10 +260,6 @@ def create_user(body: UserCreate, request: Request, db=Depends(get_db),
     db.add(user)
     db.commit()
     return user_item(user)
-
-
-def clear_login_failures(db, *usernames):
-    db.execute(delete(LoginFailure).where(LoginFailure.kind == "user", LoginFailure.key.in_(set(usernames))))
 
 
 @router.patch("/users/{user_id}")

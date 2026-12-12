@@ -22,6 +22,7 @@ from ..validation import report_validator
 from .cron import CronExpression
 from .db import Finding, Job, LoginFailure, Project, ProjectException, Scan, Schedule, Worker, utcnow
 from .safety import blocked_address, contained, host_allowed, resolve_contained, unc_or_device, within
+from .security import digest
 
 SEVERITIES = ("critical", "high", "medium", "low", "info", "unknown")
 CATEGORIES = ("sast", "secrets", "iac", "sca", "container")
@@ -956,14 +957,44 @@ def enqueue_due(db, settings, now=None):
     return created
 
 
+# Sign-in failure bucket kinds in row lock order. Sign-ins, recovery and pruning lock rows of several kinds in this
+# order, so they cannot deadlock each other on PostgreSQL.
+LOGIN_BUCKETS = ("user", "pair", "client")
+
+
+def pair_prefix(name):
+    """The first half of the key of every bucket of the account `name` at one client address."""
+    return digest(name)[:32]
+
+
+def pair_key(name, client):
+    """Key of the bucket of one account at one client address. Two SHA-256 halves keep it within the key column,
+    and recovery finds every address of an account by the first. The digests only bound the length: names and
+    addresses can be linked to them."""
+    return pair_prefix(name) + digest(client)[:32]
+
+
+def clear_login_failures(db, *names):
+    """Delete the sign-in failures and locks of accounts, from every client address, in row lock order. Buckets of
+    client addresses across accounts stay. Returns the number of rows deleted."""
+    names = sorted(set(names))
+    deleted = db.execute(delete(LoginFailure).where(LoginFailure.kind == "user", LoginFailure.key.in_(names))
+                         .execution_options(synchronize_session=False)).rowcount
+    return deleted + db.execute(delete(LoginFailure).where(
+        LoginFailure.kind == "pair", or_(*(LoginFailure.key.startswith(pair_prefix(name)) for name in names)),
+    ).execution_options(synchronize_session=False)).rowcount
+
+
 def prune_login_failures(db, settings, now=None):
-    """Delete sign-in failure rows whose window has passed and that hold no active lock."""
+    """Delete sign-in failure rows whose window has passed and that hold no active lock, one kind at a time in row
+    lock order."""
     now = now or utcnow()
     horizon = now - timedelta(seconds=settings.login_lockout_seconds)
-    return db.execute(delete(LoginFailure).where(
+    return sum(db.execute(delete(LoginFailure).where(
+        LoginFailure.kind == kind,
         LoginFailure.first_failure_at < horizon,
         or_(LoginFailure.locked_until.is_(None), LoginFailure.locked_until <= now),
-    ).execution_options(synchronize_session=False)).rowcount
+    ).execution_options(synchronize_session=False)).rowcount for kind in LOGIN_BUCKETS)
 
 
 # Dashboards -----------------------------------------------------------------------------------
