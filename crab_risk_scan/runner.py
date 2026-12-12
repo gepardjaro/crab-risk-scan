@@ -158,7 +158,7 @@ def path_prefix(directory, workspace):
         return ""
     try:
         relative = Path(directory).resolve().relative_to(Path(workspace).resolve())
-    except (ValueError, OSError):
+    except (ValueError, OSError, RuntimeError):
         return ""
     return "" if relative == Path(".") else relative.as_posix() + "/"
 
@@ -901,7 +901,7 @@ def add_cli(subparsers):
 
 def run_ci(args):
     """`crab-risk-scan ci` handler."""
-    from . import image_trust, pipeline, reachability
+    from . import engines, image_trust, pipeline, reachability
     from .integrity import IntegrityError
 
     for stream in (sys.stdout, sys.stderr):
@@ -927,16 +927,15 @@ def run_ci(args):
     args.revision = args.revision or platform.revision
     args.branch = args.branch or platform.branch
     args.repository = args.repository or platform.repository
-    if (args.ownership_root is None and (args.service_map or args.codeowners) and platform.workspace
-            and Path(args.directory).resolve().is_relative_to(Path(platform.workspace).resolve())):
-        # Monorepo jobs scan a subdirectory; CODEOWNERS and service paths are relative to the checkout.
-        args.ownership_root = Path(platform.workspace)
     symbols = getattr(args, "advisory_symbols", None)
     if symbols is not None and platform.workspace and reachability.inside(symbols, platform.workspace):
         # The whole checkout is untrusted in CI, not only the scanned subdirectory.
         parser.error(reachability.MESSAGE)
     try:
         options = pipeline.options_from_args(args, workspace=platform.workspace)
+    except pipeline.ScanPathError as exc:
+        print(f"crab-risk-scan ci: error: {exc}", file=sys.stderr)
+        return 2
     except IntegrityError as exc:
         # Strict mode was requested but cannot be honoured: record why, like any scan without a report.
         print(f"error: {plain(str(exc))}", file=sys.stderr)
@@ -951,7 +950,7 @@ def run_ci(args):
         parser.error(image_trust.MESSAGE)
     try:
         result = pipeline.execute(options)
-    except (OSError, ValueError) as exc:
+    except (engines.EngineError, OSError, ValueError) as exc:
         reason = str(exc) if type(exc) is ValueError else type(exc).__name__
         print(f"error: scan failed: {plain(reason)}", file=sys.stderr)
         raw_error = getattr(exc, "raw_error", None)

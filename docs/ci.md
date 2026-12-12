@@ -46,7 +46,11 @@ Set `CRAB_CREDENTIAL_KEY` (64 hex characters) from the CI secret store, as you w
 | `sbom-image-<digest>.cdx.json`, `sbom-image-<digest>.spdx.json` | One SBOM per scanned image, with [per-image `--image-sbom`](integrations.md#per-image-sbom-inventories-87); the console summary adds one `Image inventory` line per image |
 | `crab-run.json` | Run record: platform, run URL, start and finish times, `upload_id`, outputs, scan and final exit status, policy summary, severity counts and upload result |
 
-`crab-run.json` never contains the token. A scan that produced no report still writes `crab-run.json` with `scan_error`, unless CRAB refuses the results folder itself. The results folder and `--output` files must not pass through a link inside the checkout. A refused path fails the run with exit 2, even with `--no-fail`. See [output files and directories](reporting.md#output-files-and-directories). `raw_error` is `null`, or the reason `--keep-raw` could not keep the raw reports (exit 2); a `scan_error` record carries it too.
+Pass an existing directory as the scan target. If the target is missing, a file or a symbolic link, `ci` exits 2 before scanning and writes no artifacts, including `crab-run.json`. For a symlinked checkout, pass the real directory.
+
+If a scan starts but fails before producing a report, `ci` writes `crab-run.json` with `scan_error` unless CRAB refuses the results folder itself. For example, an engine that refuses a temporary directory inside the checkout produces `"scan_error": "EngineError"`. Set the job's temporary directory outside the scan target. The run record never contains the token. `raw_error` is `null` or the reason `--keep-raw` could not keep the raw reports (exit 2).
+
+The results folder and `--output` files must not pass through a link inside the checkout. A refused path fails the run with exit 2, even with `--no-fail`. See [output files and directories](reporting.md#output-files-and-directories).
 
 ## Platform detection
 

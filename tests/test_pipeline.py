@@ -39,14 +39,14 @@ class OptionTests(Folder):
     def test_defaults(self):
         with mock.patch.object(netpolicy, "system_policy_path", return_value=None), \
                 mock.patch.dict(os.environ, {netpolicy.ENVIRONMENT: ""}):
-            options = pipeline.options_from_args(parse("repo"))
-        self.assertEqual(options, ScanOptions(Path("repo"), network_policy=netpolicy.NO_POLICY))
+            options = pipeline.options_from_args(parse(self.base))
+        self.assertEqual(options, ScanOptions(self.base, network_policy=netpolicy.NO_POLICY))
         self.assertTrue(options.offline)
         self.assertEqual(options.engine_timeout, 900)
 
     def test_full_surface(self):
         engine = self.base / "bin" / "gitleaks"
-        args = parse("repo", "--engines", "bandit,gitleaks", "--trivy", "t.json", "--bandit", "b.json",
+        args = parse(DEMO, "--engines", "bandit,gitleaks", "--trivy", "t.json", "--bandit", "b.json",
                      "--sarif", "s.sarif", "--trivy-image", "i.json", "--run-manifest", "run.json",
                      "--revision", "abc123", "--branch", "feature/x", "--repository", "https://example.test/r",
                      "--image", "app:1", "--policy", "p.json", "--exceptions", "e.json", "--fail-on", "none",
@@ -67,10 +67,10 @@ class OptionTests(Folder):
         self.assertEqual(args.format, "markdown")
 
     def test_sbom_formats(self):
-        self.assertEqual(pipeline.options_from_args(parse("repo", "--sbom")).sbom_formats, ["cyclonedx-json"])
-        options = pipeline.options_from_args(parse("repo", "--output", "x.spdx.json", "--output", "r.json"))
+        self.assertEqual(pipeline.options_from_args(parse(DEMO, "--sbom")).sbom_formats, ["cyclonedx-json"])
+        options = pipeline.options_from_args(parse(DEMO, "--output", "x.spdx.json", "--output", "r.json"))
         self.assertEqual(options.sbom_formats, ["cyclonedx-json", "spdx-json"])
-        options = pipeline.options_from_args(parse("repo", "--output", "bom.cdx.json"))
+        options = pipeline.options_from_args(parse(DEMO, "--output", "bom.cdx.json"))
         self.assertEqual(options.sbom_formats, ["cyclonedx-json"])
         with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
             parse("repo", "--sbom", "--inventory", "bom.json")
@@ -96,6 +96,68 @@ class OptionTests(Folder):
         for argv in inconsistent:
             with self.subTest(argv=argv), self.assertRaises(ValueError):
                 pipeline.options_from_args(parse(*argv))
+
+
+class ScanPathTests(Folder):
+    def assert_refused(self, target, message, *flags):
+        single, out = self.base / "single.json", self.base / "out"
+        for command in ("scan", "ci"):
+            with self.subTest(command=command, target=target, flags=flags):
+                run = cli(command, target, *flags, "--output", single, "--output-dir", out)
+                self.assertEqual((run.returncode, run.stdout), (2, ""), run.stderr)
+                self.assertEqual(run.stderr, f"crab-risk-scan {command}: error: {message}\n")
+                self.assertFalse(single.exists())
+                self.assertFalse(out.exists())
+
+    def symlink(self, link, target):
+        try:
+            link.symlink_to(target, target_is_directory=True)
+        except (OSError, NotImplementedError):
+            self.skipTest("symbolic links are not available")
+
+    def test_missing_and_file_targets_do_not_produce_reports(self):
+        target = self.base / "private_canary"
+        self.assert_refused(target, "scan target does not exist", "--engines", "all", "--sbom")
+        target.write_text("x = 1\n")
+        self.assert_refused(target, "scan target is not a directory", "--engines", "all", "--sbom")
+
+    def test_symlink_target_with_or_without_trailing_separator(self):
+        alias = self.base / "alias"
+        self.symlink(alias, DEMO)
+        for target in (str(alias), str(alias) + os.sep):
+            self.assert_refused(target, "scan target is a symbolic link. Pass the real directory",
+                                "--engines", "all", "--sbom")
+
+    def test_symlink_loops_fail_before_scan_or_ci_output(self):
+        first, second = self.base / "private_canary", self.base / "other"
+        self.symlink(first, second)
+        self.symlink(second, first)
+        flags = ("--engines", "none")
+        self.assert_refused(first, "scan target is a symbolic link. Pass the real directory", *flags)
+        # lstat reports a missing child on Windows and ELOOP on POSIX when a parent is a loop.
+        message = "scan target does not exist" if os.name == "nt" else "cannot inspect scan target"
+        self.assert_refused(first / "repo", message, *flags)
+        for engines in ("none", "gitleaks"):
+            self.assert_refused(DEMO, "--cache-dir: unsafe engine cache path",
+                                "--engines", engines, "--cache-dir", first)
+        self.assert_refused(DEMO, "--ownership-root must contain the scanned directory",
+                            *flags, "--codeowners", "auto", "--ownership-root", first)
+        self.assert_refused(DEMO, "--mojo-grammar requires a trusted library outside the scanned directory",
+                            *flags, "--mojo-grammar", first)
+
+    def test_ci_ownership_rejects_looped_workspace(self):
+        loop = self.base / "private_canary"
+        self.symlink(loop, loop)
+        env = dict(os.environ, GITHUB_ACTIONS="true", GITHUB_WORKSPACE=str(loop))
+        out = self.base / "out"
+        run = cli("ci", DEMO, "--engines", "none", "--codeowners", "auto", "--output-dir", out, env=env)
+        self.assertEqual((run.returncode, run.stdout), (2, ""), run.stderr)
+        self.assertEqual(run.stderr, "crab-risk-scan ci: error: cannot resolve CI workspace\n")
+        self.assertFalse(out.exists())
+
+    def test_ci_ownership_falls_back_to_target_for_missing_host_workspace(self):
+        options = pipeline.options_from_args(parse(DEMO, "--codeowners", "auto"), workspace=self.base / "host")
+        self.assertEqual((options.ownership.root, options.ownership.prefix), (DEMO, ""))
 
 
 class ExecuteTests(Folder):

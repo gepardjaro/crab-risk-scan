@@ -334,8 +334,10 @@ class ScanTests(unittest.TestCase):
         self.assertEqual(report["errors"], [])
 
     def test_missing(self):
-        self.root /= "absent"
-        self.assertEqual(self.run_scan(2)["errors"][0]["reason"], "expected_directory")
+        result = subprocess.run([sys.executable, "-m", "crab_risk_scan", "scan", str(self.root / "absent"),
+                                 "--engines", "none"], capture_output=True, text=True, cwd=ROOT)
+        self.assertEqual((result.returncode, result.stdout), (2, ""))
+        self.assertEqual(result.stderr, "crab-risk-scan scan: error: scan target does not exist\n")
 
     def test_exclusions(self):
         (self.root / ".git").mkdir()

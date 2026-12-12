@@ -146,7 +146,10 @@ def checked_cache_dir(cache_dir=None, directory=None, *, untrusted=()):
         raise EngineError(f"unsafe engine cache: {exc}") from None
     except OSError as exc:
         raise EngineError(f"the engine cache folder cannot be checked: {type(exc).__name__}") from None
-    return spelled.resolve()
+    try:
+        return spelled.resolve()
+    except (OSError, RuntimeError):
+        raise EngineError("the engine cache folder cannot be resolved") from None
 
 
 def load_lock(path=LOCK_FILE):
