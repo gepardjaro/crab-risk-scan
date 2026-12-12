@@ -26,7 +26,7 @@ from .pinch import html, mojo, postgres
 from .policy import exit_status
 from .reporting import collect
 from .reports.remediation_graph import MAX_GRAPHS, load_graph
-from .rules import inspect_dockerfile, is_dockerfile, python_tls
+from .rules import USER_INHERITED, inspect_dockerfile, is_dockerfile, python_tls
 from .sbom import SBOM_FORMATS, SbomError, generate
 
 EXCLUDE = {".git", ".venv", "__pycache__", "node_modules"}
@@ -256,7 +256,9 @@ def scan(root, *, grammar=None, strict=False, compose=None, images=None, discove
                         else:
                             hits, reasons = inspect_compose(source, rel, compose, inventory=images)
                         _record(coverage[scope], len(hits), reasons)
-                        errors.extend({"path": rel, "reason": reason} for reason in reasons)
+                        # An inherited final-stage user is a coverage gap (summary.builtin_gaps), not an error.
+                        errors.extend({"path": rel, "reason": reason}
+                                      for reason in reasons if reason != USER_INHERITED)
                         if scope == "dockerfile" and build:
                             # Recorded after the USER check so the `dockerfile` scope counts only its own hits.
                             build_hits, build_reasons = build_checks.inspect(source)

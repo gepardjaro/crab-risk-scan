@@ -260,6 +260,15 @@ def builtin_unevaluated(head):
             .get("reasons", []))
 
 
+def dockerfile_unevaluated_rules(head):
+    """CRAB-CTR-001 when the head's native Dockerfile scope is partial, for example because a final stage now
+    inherits its base image's user: the finding's absence does not show a fix. A report from before
+    `container_coverage` keeps its result."""
+    coverage = head.get("container_coverage") if isinstance(head, dict) else None
+    scope = coverage.get("dockerfile") if isinstance(coverage, dict) else None
+    return {"crab/CRAB-CTR-001"} if isinstance(scope, dict) and scope.get("status") == "partial" else set()
+
+
 def comparable_scopes(base, head):
     """Comparable (producer, framework) pairs; only Checkov subdivides by framework."""
     if (not same_target(base, head)
@@ -603,7 +612,7 @@ def evaluate(report, *, policy=None, exceptions=None, fail_on=None, new_since=No
         fixed, unverified = [], []
         # A configurable Compose rule or an opt-in check that the head did not run cannot show a fix.
         skipped = (disabled_rules | unevaluated_rules(base_report, report)
-                   | dockerfile_build.unevaluated_rules(report))
+                   | dockerfile_build.unevaluated_rules(report) | dockerfile_unevaluated_rules(report))
         for entry in missing:
             image = entry["fingerprint"] in image_fixed and f"{entry['producer']}/{entry['rule']}" not in skipped
             if entry["producer"] == runtime_bench.PRODUCER:

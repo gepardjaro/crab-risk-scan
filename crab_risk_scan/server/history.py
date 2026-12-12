@@ -21,7 +21,7 @@ from sqlalchemy import and_, bindparam, delete, func, or_, select, update
 from .. import dockerfile_build
 from ..compose import unevaluated_rules
 from ..evidence import credential
-from ..policy import LICENSE_RULE, comparable_scopes, verified_absence
+from ..policy import LICENSE_RULE, comparable_scopes, dockerfile_unevaluated_rules, verified_absence
 from .db import Finding, FindingHistory, HistoryStream, Scan
 from .service import chunks, iso, lock_project, unpack
 
@@ -222,7 +222,8 @@ class Replay:
             scopes[base_id] = (comparable_scopes(base, head.coverage),
                                set(head.coverage["policy"].get("disabled_rules", []))
                                | unevaluated_rules(base, head.coverage)
-                               | dockerfile_build.unevaluated_rules(head.coverage))
+                               | dockerfile_build.unevaluated_rules(head.coverage)
+                               | dockerfile_unevaluated_rules(head.coverage))
         covered, disabled = scopes[base_id]
         stable = {row["fingerprint"]} if row["stable"] else set()
         return verified_absence(row, covered, stable, disabled)

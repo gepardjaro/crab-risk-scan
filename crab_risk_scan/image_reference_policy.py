@@ -5,6 +5,7 @@ from pathlib import Path
 
 from .evidence import load_json, network_path
 from .image_targets import reference
+from .rules import USER_INHERITED, USER_UNKNOWN
 
 _ALIASES = {"index.docker.io": "docker.io", "registry-1.docker.io": "docker.io"}
 _COMPONENT = re.compile(r"[a-z0-9]+(?:[._-]+[a-z0-9]+)*")
@@ -125,10 +126,10 @@ def assess(targets, settings, local):
     for scope in ("dockerfile", "compose"):
         coverage = local["container_coverage"].get(scope, {})
         source_reasons = set(coverage.get("reasons", []))
-        # Unknown final USER is independent of reference discovery; heredocs are already
-        # represented by an unresolved reference in Inventory.dockerfile.
+        # The final USER is independent of reference discovery; heredocs are already represented by an
+        # unresolved reference in Inventory.dockerfile.
         if scope == "dockerfile":
-            source_reasons.discard("dockerfile_user_unknown")
+            source_reasons -= {USER_UNKNOWN, USER_INHERITED}
         if (coverage.get("status") == "partial" and source_reasons) or "parser_not_installed" in source_reasons:
             reasons.add("image_reference_source_incomplete")
     if any(error.get("reason") == "image_discovery_limit" for error in local["errors"]):

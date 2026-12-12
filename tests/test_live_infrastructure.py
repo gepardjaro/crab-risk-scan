@@ -33,7 +33,10 @@ class InfrastructureTests(unittest.TestCase):
                 "Dockerfile.corrected": base + "USER root\n" + base + "USER 1000\n" + health,
             }.items():
                 (target / name).write_text(text)
-            report = engine_run(self, target, "checkov", 2)  # inherited runtime user is unknown
+            report = engine_run(self, target, "checkov", 1)
+            # The inherited runtime user is a coverage gap, not an error (#108).
+            self.assertEqual(report["errors"], [])
+            self.assertEqual(report["container_coverage"]["dockerfile"]["reasons"], ["dockerfile_user_inherited"])
             self.assertEqual(report["imports"][0]["producer_version"], load_lock()["engines"]["checkov"]["version"])
             hits = report["findings"]
             self.assertEqual({(h["path"], h["line"]) for h in hits if h["rule"] == "CRAB-CTR-001"},

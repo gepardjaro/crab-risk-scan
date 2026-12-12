@@ -113,6 +113,19 @@ class ContainerScanTests(unittest.TestCase):
                 self.assertEqual(row["status"], "partial")
                 self.assertTrue(row["reasons"])
 
+    def test_final_stage_without_user_is_a_coverage_gap_not_an_error(self):
+        # Issue #108: the base image's user is not assessed, but nothing in the Dockerfile was left unread.
+        self.dockerfile.write_text("FROM alpine:3.20\nRUN echo hi\n")
+        inherited = {"status": "partial", "targets": 1, "findings": 0, "reasons": ["dockerfile_user_inherited"]}
+        for report in self.commands(0):
+            self.assertEqual(report["container_coverage"]["dockerfile"], inherited)
+        (self.repo / "root.Dockerfile").write_text("FROM alpine:3.20\nUSER root\n")
+        for report in self.commands(1):
+            self.assertEqual(report["container_coverage"]["dockerfile"], dict(inherited, targets=2, findings=1))
+        self.dockerfile.write_text("FROM alpine:3.20\nUSER $APP_USER\n")
+        for report in self.commands(2):
+            self.assertEqual(report["errors"], [{"path": "app.Dockerfile", "reason": "dockerfile_user_unknown"}])
+
     def test_compose_fixtures_through_scan_and_ci(self):
         unsafe = FIXTURES / "unsafe" / "compose.yaml"
         self.compose.write_bytes(unsafe.read_bytes())

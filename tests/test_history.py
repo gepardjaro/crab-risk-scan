@@ -139,6 +139,22 @@ class LifecycleTests(HistoryCase):
         entry = self.entry(BUILD_FINGERPRINT)
         self.assertEqual((entry["status"], entry["resolved"]["scan_id"]), ("resolved", resolved))
 
+    def test_root_user_finding_stays_unverified_while_the_head_inherits_its_user(self):
+        # Issue #108: without a final USER the base image's user, often root, applies.
+        root = rule_fingerprint("CRAB-CTR-001")
+
+        def head(revision, **dockerfile):
+            document = with_dockerfile_build(report(revision, drop={"CRAB-CTR-001"}), finding=False, ran=False)
+            document["container_coverage"]["dockerfile"].update(dockerfile)
+            return document
+
+        self.send(report("r1"), at=moment(1))
+        self.send(head("r2", status="partial", reasons=["dockerfile_user_inherited"]), at=moment(2))
+        self.assertEqual(self.entry(root)["status"], "unverified")
+        resolved = self.send(head("r3"), at=moment(3))["id"]
+        entry = self.entry(root)
+        self.assertEqual((entry["status"], entry["resolved"]["scan_id"]), ("resolved", resolved))
+
     def test_stable_credential_resolves(self):
         self.send(report("r1"), at=moment(1))
         self.send(report("r2", drop={"aws-access-token"}), at=moment(2))

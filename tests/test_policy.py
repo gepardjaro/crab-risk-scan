@@ -11,8 +11,8 @@ from unittest import mock
 import jsonschema
 
 from crab_risk_scan import engines, enrich
-from crab_risk_scan.policy import (PolicyError, exit_status, license_acceptable, parse_exceptions, parse_policy,
-                                   reevaluate)
+from crab_risk_scan.policy import (PolicyError, dockerfile_unevaluated_rules, exit_status, license_acceptable,
+                                   parse_exceptions, parse_policy, reevaluate)
 from crab_risk_scan.reporting import collect
 from test_reports import ROOT, cli, validate
 
@@ -296,6 +296,18 @@ class EvaluationTests(unittest.TestCase):
         self.inputs = [("shellcheck", self.save("shellcheck.json", []), engine)]
         comparison = self.run_collect(new_since=base, repository=REPOSITORY)["comparison"]
         self.assertEqual([f["rule"] for f in comparison["fixed"] if f["producer"] == "shellcheck"], ["SC2086"])
+
+    def test_partial_dockerfile_scope_cannot_verify_a_root_user_fix(self):
+        # Issue #108: a final stage that inherits its user can still run as root. Older reports lack the scope.
+        scope = {"status": "complete", "targets": 1, "findings": 0, "reasons": []}
+        for coverage, expected in (
+                (None, set()), ({"dockerfile": scope}, set()),
+                ({"dockerfile": dict(scope, status="skipped", targets=0, reasons=["not_applicable"])}, set()),
+                ({"dockerfile": dict(scope, status="partial", reasons=["dockerfile_user_inherited"])},
+                 {"crab/CRAB-CTR-001"})):
+            with self.subTest(coverage=coverage):
+                head = {} if coverage is None else {"container_coverage": coverage}
+                self.assertEqual(dockerfile_unevaluated_rules(head), expected)
 
     def test_checkov_fix_requires_evidence_for_the_same_framework(self):
         def block(framework, failed):

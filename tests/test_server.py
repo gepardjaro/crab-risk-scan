@@ -655,6 +655,24 @@ class FindingTests(ServerCase):
         result = self.ok("GET", f"/scans/{flagged}/compare?base={base_id}")
         self.assertEqual(([f["fingerprint"] for f in result["fixed"]], result["unverified"]), ([BUILD_FINGERPRINT], []))
 
+    def test_compare_keeps_a_root_user_fix_unverified_while_the_head_inherits_its_user(self):
+        # Issue #108: without a final USER the base image's user, often root, applies.
+        root = fingerprint("CRAB-CTR-001")
+        base_id = self.upload()["id"]
+
+        def head(**dockerfile):
+            document = with_dockerfile_build(fixture(), finding=False, ran=False)
+            document["findings"] = [f for f in document["findings"] if f["fingerprint"] != root]
+            document["container_coverage"]["dockerfile"].update(dockerfile)
+            return document
+
+        inherited = self.upload(report=head(status="partial", reasons=["dockerfile_user_inherited"]))["id"]
+        result = self.ok("GET", f"/scans/{inherited}/compare?base={base_id}")
+        self.assertEqual(([f["fingerprint"] for f in result["unverified"]], result["fixed"]), ([root], []))
+        complete = self.upload(report=head())["id"]
+        result = self.ok("GET", f"/scans/{complete}/compare?base={base_id}")
+        self.assertEqual(([f["fingerprint"] for f in result["fixed"]], result["unverified"]), ([root], []))
+
     def test_compare_requires_the_same_target_and_repository(self):
         base_id = self.upload()["id"]
         count = len(fixture()["findings"])

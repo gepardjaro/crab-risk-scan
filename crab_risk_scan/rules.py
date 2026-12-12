@@ -37,9 +37,18 @@ def is_dockerfile(path):
         name.endswith((".dockerignore", ".Dockerignore")))
 
 
+USER_UNKNOWN = "dockerfile_user_unknown"
+# A final stage without USER runs as its base image's user, which CRAB does not resolve. Unlike USER_UNKNOWN,
+# this is a coverage gap but not an error: every instruction was read.
+USER_INHERITED = "dockerfile_user_inherited"
+
+
 def inspect_dockerfile(source):
-    """Assess explicit final-stage USER only. Never resolve a base image or a build argument."""
-    user = None
+    """Assess explicit final-stage USER only. Never resolve a base image or a build argument.
+
+    USER_INHERITED when the final stage has no USER instruction. USER_UNKNOWN when CRAB cannot tell: no FROM,
+    a final USER or FROM it cannot read, any heredoc, or a keyword that continues on the next line."""
+    user = None  # None: the final stage has no USER; False: its user cannot be read.
     escape = "\\"
     continued = False
     stage = False
@@ -52,22 +61,28 @@ def inspect_dockerfile(source):
         was_continued, continued = continued, instruction.endswith(escape)
         if "<<" in instruction:
             # A heredoc body can contain text that looks like top-level FROM/USER.
-            return [], ["dockerfile_user_unknown"]
+            return [], [USER_UNKNOWN]
         if was_continued:
             continue
         parts = instruction.split(None, 1)
         keyword = parts[0].upper()
+        if continued and len(parts) == 1 and ("FROM".startswith(keyword[:-1]) or "USER".startswith(keyword[:-1])):
+            # BuildKit joins continuation lines before it reads the keyword: this can be FROM or USER.
+            return [], [USER_UNKNOWN]
         if keyword == "FROM":
             stage = True
-            user = None
+            # Without an image on this line, CRAB cannot tell that the stage inherits a base image's user.
+            user = None if len(parts) == 2 and parts[1] != escape else False
         elif keyword == "USER" and stage:
-            user = None
+            user = False
             if not continued and len(parts) == 2:
                 identity = parts[1].partition(":")[0]
                 if re.fullmatch(r"[A-Za-z0-9_.-]+(?::[A-Za-z0-9_.-]+)?", parts[1]):
                     user = line, identity
+    if not stage or user is False:
+        return [], [USER_UNKNOWN]
     if user is None:
-        return [], ["dockerfile_user_unknown"]
+        return [], [USER_INHERITED]
     if user[1] == "root" or re.fullmatch("0+", user[1]):
         return [Hit("CRAB-CTR-001", user[0], "medium",
                     "Final stage explicitly selects root. Review whether a non-root USER is sufficient.")], []

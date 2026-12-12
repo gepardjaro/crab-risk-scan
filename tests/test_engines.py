@@ -369,16 +369,32 @@ class DiscoveryTests(Folder):
                 path.unlink()
 
     def test_native_final_user_evidence(self):
+        unknown, inherited = ["dockerfile_user_unknown"], ["dockerfile_user_inherited"]
         for commands, outcome in (("USER root", "root"), ("USER 0:1000", "root"), ("USER 00", "root"),
-                                  ("USER root\nUSER 1000:0", "clean"), ("USER root\nFROM base:2", "unknown"),
-                                  ("USER root\nFROM base:2\nUSER app", "clean"),
+                                  ("USER root\nUSER 1000:0", "clean"), ("RUN true", "inherited"),
+                                  ("USER root\nFROM base:2", "inherited"),
+                                  ("USER app\nFROM base:2 AS final", "inherited"),
+                                  ("USER root\nFROM base:2\nUSER app", "clean"), ("ONBUILD USER root", "inherited"),
+                                  ("RUN echo \\\n USER root", "inherited"), ("RUN\\\n true", "inherited"),
                                   ("USER root\nUSER ${RUNTIME_USER}", "unknown"),
-                                  ("RUN echo \\\n USER root", "unknown"),
+                                  ("USER ${RUNTIME_USER}\nUSER app", "clean"),
+                                  ("USER", "unknown"), ("USER app # note", "unknown"), ("USER \\\n app", "unknown"),
+                                  # BuildKit joins the lines first: each of these can be USER root.
+                                  ("USER\\\n root", "unknown"), ("US\\\nER root", "unknown"),
+                                  ("\\\nUSER root", "unknown"),
+                                  ("FROM", "unknown"), ("FROM \\\n base:2", "unknown"), ("FROM\nUSER app", "clean"),
+                                  ("FROM base:2 \\\n AS final", "inherited"),
                                   ("RUN <<EOF\nUSER root\nEOF", "unknown")):
             with self.subTest(commands=commands):
                 hits, reasons = rules.inspect_dockerfile("FROM base:1\n" + commands)
                 self.assertEqual([(h.rule, h.line) for h in hits], [("CRAB-CTR-001", 2)] if outcome == "root" else [])
-                self.assertEqual(reasons, ["dockerfile_user_unknown"] if outcome == "unknown" else [])
+                self.assertEqual(reasons, {"unknown": unknown, "inherited": inherited}.get(outcome, []))
+        for source, reasons in (("", unknown), ("# escape=`\n# only comments\n", unknown), ("USER root\n", unknown),
+                                ("# escape=`\nFROM base:1\nUS`\nER root\n", unknown),
+                                ("# escape=`\nFROM base:1\nRUN echo `\n USER root\n", inherited),
+                                ("FROM base:1\r\nUSER root\r\nFROM base:2\r\n", inherited)):
+            with self.subTest(source=source):
+                self.assertEqual(rules.inspect_dockerfile(source), ([], reasons))
 
     def test_truncated_inventory_fails_the_scan_and_gate(self):
         from crab_risk_scan.pipeline import execute

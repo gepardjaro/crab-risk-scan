@@ -39,7 +39,8 @@ class ImageReferencePolicyTests(unittest.TestCase):
             self.assertEqual([(h["rule"], h["line"]) for h in hits], [("CRAB-IMGREF-001", 2)])
             self.assertEqual(hits[0]["image_reference"]["form"], "tag")
             self.assertEqual(report["container_coverage"]["image-references"]["status"], "complete")
-            self.assertEqual(report["container_coverage"]["dockerfile"]["status"], "partial")
+            self.assertEqual(report["container_coverage"]["dockerfile"]["reasons"], ["dockerfile_user_inherited"])
+            self.assertEqual(report["errors"], [])
 
 
     def test_arg_default_change_requires_new_exception_review(self):
