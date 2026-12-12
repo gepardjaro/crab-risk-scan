@@ -191,8 +191,8 @@ class ScanTests(unittest.TestCase):
         head = self.run_without_parsers(0, "--engines", "none", *repo, "--new-since", str(base_path))
         self.assertFalse(head["comparison"]["fixed"])
 
-    def test_inherited_user_is_a_gap_that_cannot_verify_a_root_fix(self):
-        # Issue #108: no error, but the base image's user can still be root.
+    def test_inherited_user_keeps_coverage_complete_but_cannot_verify_a_root_fix(self):
+        # Issue #108: partial coverage without an error or a coverage gap, but the base image's user can be root.
         from crab_risk_scan.reports import sarif, summary
 
         repo = ("--repository", "https://example.invalid/repo")
@@ -206,9 +206,9 @@ class ScanTests(unittest.TestCase):
         (self.root / "client.py").write_text("import ssl\nssl.create_default_context()\n")
         head = self.run_scan(0, *repo, "--new-since", str(base_path))
         self.assertEqual(head["errors"], [])
-        self.assertFalse(summary.posture(head)["coverage_complete"])
-        self.assertEqual([n["message"]["text"] for n in sarif.notifications(head)],
-                         ["crab/dockerfile partial: dockerfile_user_inherited"])
+        self.assertEqual(head["container_coverage"]["dockerfile"]["status"], "partial")
+        self.assertTrue(summary.posture(head)["coverage_complete"])
+        self.assertEqual(sarif.notifications(head), [])
         comparison = head["comparison"]
         self.assertEqual(([f["rule"] for f in comparison["fixed"]], [f["rule"] for f in comparison["unverified"]]),
                          (["CRAB-PY-001"], ["CRAB-CTR-001"]))

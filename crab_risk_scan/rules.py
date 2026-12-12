@@ -38,8 +38,8 @@ def is_dockerfile(path):
 
 
 USER_UNKNOWN = "dockerfile_user_unknown"
-# A final stage without USER runs as its base image's user, which CRAB does not resolve. Unlike USER_UNKNOWN,
-# this is a coverage gap but not an error: every instruction was read.
+# A final stage without USER runs as its base image's user, which CRAB does not resolve. Unlike USER_UNKNOWN, it
+# leaves the scope partial but is neither an error nor a coverage gap: every instruction was read.
 USER_INHERITED = "dockerfile_user_inherited"
 # Go's unicode.IsSpace: what BuildKit trims before and after the `#` of a parser directive.
 GO_SPACE = ("\t\n\v\f\r \x85\xa0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a"

@@ -113,7 +113,7 @@ class ContainerScanTests(unittest.TestCase):
                 self.assertEqual(row["status"], "partial")
                 self.assertTrue(row["reasons"])
 
-    def test_final_stage_without_user_is_a_coverage_gap_not_an_error(self):
+    def test_final_stage_without_user_is_partial_coverage_not_an_error(self):
         # Issue #108: the base image's user is not assessed, but nothing in the Dockerfile was left unread.
         self.dockerfile.write_text("FROM alpine:3.20\nRUN echo hi\n")
         inherited = {"status": "partial", "targets": 1, "findings": 0, "reasons": ["dockerfile_user_inherited"]}

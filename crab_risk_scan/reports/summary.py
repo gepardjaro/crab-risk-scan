@@ -6,8 +6,6 @@ report: titles and locations are built from structured fields only.
 import datetime as dt
 from urllib.parse import quote
 
-from ..rules import USER_INHERITED
-
 # Characters kept as they are in a URL placed inside Markdown. Everything else, including
 # ( ) [ ] < > | \ ` " ' and spaces, is percent-encoded so a crafted URL cannot close the link,
 # start an image, add a title or split a table cell. Existing %XX escapes stay intact.
@@ -354,13 +352,9 @@ def builtin_gap(scope):
 
 def builtin_gaps(report):
     scopes = list(report.get("parser_coverage", {}).items())
-    # Compose without PyYAML is skipped like a parser family, and a Dockerfile whose final stage inherits its user
-    # is partial without an error; other container scopes report errors instead.
-    containers = report.get("container_coverage", {})
-    dockerfile = containers.get("dockerfile")
-    if dockerfile and USER_INHERITED in dockerfile["reasons"]:
-        scopes.append(("dockerfile", dockerfile))
-    compose = containers.get("compose")
+    # Compose without PyYAML is skipped like a parser family; other container scopes report errors instead. A
+    # Dockerfile whose final stage inherits its user is partial without an error, and deliberately not a gap.
+    compose = report.get("container_coverage", {}).get("compose")
     if compose and "parser_not_installed" in compose["reasons"]:
         scopes.append(("compose", compose))
     return [(name, scope) for name, scope in scopes if builtin_gap(scope)]

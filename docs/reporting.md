@@ -44,7 +44,7 @@ Posture rating, first match wins:
 | Low | Open findings are low or informational only |
 | Minimal | No open findings |
 
-When a scanner or framework was skipped for a reason other than `not_applicable`, failed or ran partially, or the report has errors, the rating is a lower bound and the report says so. A scanner skipped as `not_applicable` had nothing to scan and leaves coverage complete.
+When a scanner or framework was skipped for a reason other than `not_applicable`, failed or ran partially, or the report has errors, the rating is a lower bound and the report says so. A scanner skipped as `not_applicable` had nothing to scan and leaves coverage complete. So does a Dockerfile whose final stage has no `USER`: CRAB read it, and only the base image's user is unresolved (`dockerfile_user_inherited`).
 
 ## Templates
 

@@ -256,7 +256,7 @@ def scan(root, *, grammar=None, strict=False, compose=None, images=None, discove
                         else:
                             hits, reasons = inspect_compose(source, rel, compose, inventory=images)
                         _record(coverage[scope], len(hits), reasons)
-                        # An inherited final-stage user is a coverage gap (summary.builtin_gaps), not an error.
+                        # An inherited final-stage user leaves the scope partial, but is not an error.
                         errors.extend({"path": rel, "reason": reason}
                                       for reason in reasons if reason != USER_INHERITED)
                         if scope == "dockerfile" and build:
