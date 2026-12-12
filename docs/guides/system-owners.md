@@ -370,7 +370,7 @@ Exceptions for credential findings (every `secrets` finding, Bandit B105, B106 a
 
 ### Put a TLS reverse proxy in front
 
-The server speaks plain HTTP. Terminate TLS in a reverse proxy, forward to `127.0.0.1:8080`, and rate-limit sign-in requests (`POST /api/v1/auth/login`) there: five failed sign-ins lock an account name for 15 minutes, which anyone who knows the name can trigger ([#111](https://github.com/jarhu/crab-risk-scan/issues/111)). The per-client sign-in limit needs the real client address. With the proxy on the Docker host, the API sees the proxy's connections coming from the gateway of the `crab_frontend` network, not from `127.0.0.1`:
+The server speaks plain HTTP. Terminate TLS in a reverse proxy, forward to `127.0.0.1:8080`, and rate-limit sign-in requests (`POST /api/v1/auth/login`) there. Five failed sign-ins from one client address lock the account for that address for 15 minutes, and 20 from all addresses lock it for everyone: with no earlier failures, attempts from four IPv4 addresses or four IPv6 /64 networks are enough ([#111](https://github.com/jarhu/crab-risk-scan/issues/111)). These limits need the real client address: without it every client shares the proxy's address, and five failures lock an account for everyone. With the proxy on the Docker host, the API sees the proxy's connections coming from the gateway of the `crab_frontend` network, not from `127.0.0.1`:
 
 ```bash
 docker network inspect crab_frontend --format '{{(index .IPAM.Config 0).Gateway}}'
@@ -608,7 +608,7 @@ If you upgraded CI runners or other producers, roll them back before the server.
 | Situation | Recovery |
 |---|---|
 | Lost administrator password | `docker compose exec api crab-risk-scan admin set-password admin` sets a new one and revokes that user's sessions |
-| Account locked after five failed sign-ins (HTTP 429) | `docker compose exec api crab-risk-scan admin unlock NAME`. The lock otherwise ends after 15 minutes. |
+| Sign-in refused with HTTP 429 after failed attempts | `docker compose exec api crab-risk-scan admin unlock NAME` clears the account's locks from every client address. A lock otherwise ends after 15 minutes. The limit of one client address across accounts is not cleared. |
 | Worker token exposed, or worker claims fail with HTTP 401 | Find and delete the token: `crab_api admin "$API/tokens" \| jq -c '.items[] \| {id, name, prefix, last_used_at}'`, then `crab_api admin -X DELETE "$API/tokens/ID"`. Delete the old line from `.env` with `sed -i '/^CRAB_WORKER_TOKEN=/d' .env`, then run the first four commands of [step 5](#5-create-the-worker-credentials-and-start-the-worker) with a new token name. `docker compose up -d worker` recreates the worker, which polls again with the new token. |
 | Scans fail Trivy or OSV-Scanner with `database_missing` | [Prepare the databases](#6-prepare-the-vulnerability-databases) again |
 | Damaged or lost database | [Restore](#back-up-and-restore) the latest backup, then check the [tokens](#after-a-restore) |

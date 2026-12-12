@@ -3,9 +3,9 @@ from sqlalchemy import delete, select
 
 from ..reports.files import UnsafeOutputError, exclusive_file
 from .auth import SCOPES
-from .db import ApiToken, LoginFailure, Project, SessionToken, StorageError, User, initialize, make_engine, utcnow
+from .db import ApiToken, Project, SessionToken, StorageError, User, initialize, make_engine, utcnow
 from .security import TOKEN_PREFIX, digest, hash_password, new_secret, normalize_username, validate_password
-from .service import iso
+from .service import clear_login_failures, iso
 
 
 class AdminError(Exception):
@@ -48,20 +48,20 @@ def set_password(settings, username, password):
             raise AdminError(f"user {name} does not exist")
         user.password_hash = hash_password(password)
         user.updated_at = utcnow()
+        clear_login_failures(db, name)  # before sessions, in the order sign-ins lock rows
         db.execute(delete(SessionToken).where(SessionToken.user_id == user.id))
-        db.execute(delete(LoginFailure).where(LoginFailure.kind == "user", LoginFailure.key == name))
         db.commit()
     return name
 
 
 def unlock(settings, username):
-    """Clear the sign-in failure counter and lockout of one account. Returns whether one existed."""
+    """Clear the sign-in failure counters and lockouts of one account, from every client address. Returns whether
+    there were any."""
     name = (username or "").strip().lower()[:64]
     if not name:
         raise AdminError("username is required")
     with _sessions(settings)() as db:
-        removed = db.execute(delete(LoginFailure).where(LoginFailure.kind == "user",
-                                                        LoginFailure.key == name)).rowcount
+        removed = clear_login_failures(db, name)
         db.commit()
     return name, bool(removed)
 

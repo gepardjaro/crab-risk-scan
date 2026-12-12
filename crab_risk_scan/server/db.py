@@ -56,8 +56,9 @@ class SessionToken(Base):
 
 
 class LoginFailure(Base):
-    """Failed sign-in counter. `kind` separates account buckets ("user") from client buckets
-    ("client"), so a username can never collide with a client address."""
+    """Failed sign-in counter. `kind` separates account buckets ("user"), buckets of one account at one client
+    address ("pair", keyed by digests: service.pair_key) and client buckets ("client"), so a username can never
+    collide with a client address."""
     __tablename__ = "login_failures"
     kind: Mapped[str] = mapped_column(String(8), primary_key=True)
     key: Mapped[str] = mapped_column(String(64), primary_key=True)
