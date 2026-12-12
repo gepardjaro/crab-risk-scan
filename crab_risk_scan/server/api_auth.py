@@ -104,7 +104,7 @@ def client_key(host):
     if address.version == 6 and address.ipv4_mapped:
         address = address.ipv4_mapped
     if address.version == 6:
-        return str(ipaddress.IPv6Network((address, 64), strict=False))
+        return str(ipaddress.IPv6Network((int(address), 64), strict=False))  # from the integer: no scope id
     return str(address)
 
 
@@ -127,9 +127,10 @@ def locked_row(db, kind, key):
 def reserve_attempt(db, buckets, now, window):
     """Count the attempt in every bucket before the password check, in one transaction, so
     concurrent requests can never run more checks than the limit allows. Raises 429 when a
-    bucket is locked or already at its limit."""
+    bucket is locked or already at its limit. Returns the generation of each bucket, its
+    `first_failure_at` as read under the row lock, for settle_attempt."""
     for _ in range(3):
-        refused = None
+        refused, generations = None, []
         try:
             for kind, key, limit in buckets:
                 row = locked_row(db, kind, key)
@@ -146,6 +147,7 @@ def reserve_attempt(db, buckets, now, window):
                 if refused is not None:
                     break
                 row.failures += 1
+                generations.append(row.first_failure_at)
         except IntegrityError:  # a concurrent request created the same row first
             db.rollback()
             continue
@@ -154,20 +156,21 @@ def reserve_attempt(db, buckets, now, window):
             retry = max(1, int((refused - now).total_seconds()) + 1)
             raise ApiError(429, "too many failed sign-in attempts; try again later", {"Retry-After": str(retry)})
         db.commit()
-        return
+        return generations
     raise ApiError(503, "the server is busy; try again shortly", {"Retry-After": "1"})
 
 
-def settle_attempt(db, buckets, reserved, now, window, outcome):
-    """Resolve an attempt reserved at `reserved`. "failure" keeps the count and locks buckets at their limit;
-    "success" deletes the pair bucket, which forgives that address's failures for the account, and returns the
-    other reservations; "release" returns every reservation (the check never ran). Counts include checks still in
-    flight, so a returned reservation that brings a bucket below its limit lifts a lock reached with its help, and
-    an emptied bucket is deleted. A bucket whose window began after `reserved` belongs to a later window, or was
-    recreated after a success or recovery; it is left alone. The caller commits."""
-    for kind, key, limit in buckets:
+def settle_attempt(db, buckets, generations, now, window, outcome):
+    """Resolve an attempt with the generations reserve_attempt returned. "failure" keeps the count and locks buckets
+    at their limit; "success" deletes the pair bucket, so the address starts afresh for the account, also for checks
+    from it still running, and returns the other reservations; "release" returns every reservation (the check never
+    ran). Counts include checks in flight, so a returned reservation that brings a bucket below its limit lifts a
+    lock reached with its help, and an emptied bucket is deleted. A bucket of another generation was reset for a new
+    window or recreated after a success or recovery, and is left alone; only one recreated within the second its
+    predecessor began looks the same. The caller commits."""
+    for (kind, key, limit), generation in zip(buckets, generations):
         row = locked_row(db, kind, key)
-        if row is None or row.first_failure_at > reserved:
+        if row is None or row.first_failure_at != generation:
             continue
         if outcome == "failure":
             if row.failures >= limit:
@@ -188,8 +191,7 @@ def login(body: LoginBody, request: Request, db=Depends(get_db)):
     name = body.username.strip().lower()[:64]
     window = timedelta(seconds=settings.login_lockout_seconds)
     buckets = login_buckets(settings, name, request.client.host if request.client else "")
-    reserved = utcnow()
-    reserve_attempt(db, buckets, reserved, window)
+    generations = reserve_attempt(db, buckets, utcnow(), window)
     user = db.scalar(select(User).where(User.username == name))
     db.commit()
     try:
@@ -200,15 +202,15 @@ def login(body: LoginBody, request: Request, db=Depends(get_db)):
             else:
                 valid = verify_password(body.password, user.password_hash) and user.active
     except ApiError:
-        settle_attempt(db, buckets, reserved, utcnow(), window, "release")
+        settle_attempt(db, buckets, generations, utcnow(), window, "release")
         db.commit()
         raise
     now = utcnow()
     if not valid:
-        settle_attempt(db, buckets, reserved, now, window, "failure")
+        settle_attempt(db, buckets, generations, now, window, "failure")
         db.commit()
         raise ApiError(401, "invalid username or password")
-    settle_attempt(db, buckets, reserved, now, window, "success")
+    settle_attempt(db, buckets, generations, now, window, "success")
     db.execute(delete(SessionToken).where(SessionToken.expires_at <= now))
     secret = new_secret()
     expires = now + timedelta(hours=settings.session_hours)
@@ -295,10 +297,10 @@ def update_user(user_id: int, body: UserPatch, request: Request, db=Depends(get_
     if password_hash is not None:
         user.password_hash = password_hash
         revoke = True
+    clear_login_failures(db, previous_name, user.username)  # before sessions, in the order sign-ins lock rows
     if revoke:
         keep = principal.session.id if user.id == principal.user.id and user.active else None
         db.execute(delete(SessionToken).where(SessionToken.user_id == user.id, SessionToken.id != (keep or -1)))
-    clear_login_failures(db, previous_name, user.username)
     user.updated_at = utcnow()
     db.commit()
     return user_item(user)

@@ -48,8 +48,8 @@ def set_password(settings, username, password):
             raise AdminError(f"user {name} does not exist")
         user.password_hash = hash_password(password)
         user.updated_at = utcnow()
+        clear_login_failures(db, name)  # before sessions, in the order sign-ins lock rows
         db.execute(delete(SessionToken).where(SessionToken.user_id == user.id))
-        clear_login_failures(db, name)
         db.commit()
     return name
 

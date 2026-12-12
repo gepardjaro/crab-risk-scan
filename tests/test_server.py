@@ -1484,38 +1484,6 @@ class LoginThrottleTests(ServerCase):
         self.app.state.hash_slots.release()
         self.login("admin", ADMIN_PASSWORD)
 
-    def test_a_check_in_flight_cannot_leave_a_lock_behind(self):
-        """Counts include checks in flight. When one of them succeeds or is released, a lock that another failure
-        reached with its help is lifted."""
-        window = timedelta(minutes=15)
-        for outcome in ("success", "release"):
-            with self.subTest(outcome=outcome), self.app.state.sessions() as db:
-                buckets, now = [("user", f"ivy-{outcome}", 2)], utcnow()
-                api_auth.reserve_attempt(db, buckets, now, window)
-                api_auth.reserve_attempt(db, buckets, now, window)
-                api_auth.settle_attempt(db, buckets, now, now, window, "failure")
-                db.commit()
-                self.assertIsNotNone(db.get(LoginFailure, ("user", f"ivy-{outcome}")).locked_until)
-                api_auth.settle_attempt(db, buckets, now, now, window, outcome)
-                db.commit()
-                api_auth.reserve_attempt(db, buckets, now, window)  # 429 if the lock had stayed
-
-    def test_a_settlement_leaves_a_bucket_started_after_its_reservation_alone(self):
-        """Recovery during a check deletes its bucket; the bucket a later attempt starts is not the check's."""
-        window, buckets = timedelta(minutes=15), [("user", "judy", 5)]
-        reserved = utcnow() - timedelta(seconds=5)
-        with self.app.state.sessions() as checking:
-            api_auth.reserve_attempt(checking, buckets, reserved, window)
-            with self.app.state.sessions() as db:
-                service.clear_login_failures(db, "judy")
-                db.commit()
-            with self.app.state.sessions() as db:
-                api_auth.reserve_attempt(db, buckets, utcnow(), window)
-            api_auth.settle_attempt(checking, buckets, reserved, utcnow(), window, "release")
-            checking.commit()
-        with self.app.state.sessions() as db:
-            self.assertEqual(db.scalar(select(LoginFailure.failures).where(LoginFailure.key == "judy")), 1)
-
 
 class ClientBucketTests(ServerCase):
     settings_overrides = {"login_max_failures_per_client": 3}
@@ -1527,21 +1495,35 @@ class ClientBucketTests(ServerCase):
         locked = self.client.post("/api/v1/auth/login", json={"username": "admin", "password": ADMIN_PASSWORD})
         self.assertEqual(locked.status_code, 429)
         self.assertGreater(int(locked.headers["retry-after"]), 0)
+        with self.app.state.sessions() as db:  # the refused attempt is not counted for the account either
+            self.assertIsNone(db.get(LoginFailure, ("user", "admin")))
+            self.assertIsNone(db.get(LoginFailure, ("pair", service.pair_key("admin", "testclient"))))
 
     def test_zero_disables_the_client_bucket(self):
         self.settings.login_max_failures_per_client = 0
         for name in ("u1", "u2", "u3", "u4"):
-            self.client.post("/api/v1/auth/login", json={"username": name, "password": "nope-nope-1"})
+            response = self.client.post("/api/v1/auth/login", json={"username": name, "password": "nope-nope-1"})
+            self.assertEqual(response.status_code, 401)
         self.login("admin", ADMIN_PASSWORD)
         for _ in range(self.settings.login_max_failures):  # the account's limit at this address still applies
-            self.client.post("/api/v1/auth/login", json={"username": "admin", "password": "nope-nope-1"})
+            response = self.client.post("/api/v1/auth/login", json={"username": "admin", "password": "nope-nope-1"})
+            self.assertEqual(response.status_code, 401)
         locked = self.client.post("/api/v1/auth/login", json={"username": "admin", "password": ADMIN_PASSWORD})
         self.assertEqual(locked.status_code, 429)
 
 
 class AddressThrottleTests(ServerCase):
     """#111: failures lock an account for the client address they come from, and the account-wide limit counts every
-    address. User names are unique per test, so the PostgreSQL subclass can share one database."""
+    address. User names, bucket keys and addresses are unique per test, so the PostgreSQL subclass can share one
+    database."""
+
+    def setUp(self):
+        super().setUp()
+        unique = uuid.uuid4().bytes
+        self.net, self.net6 = f"10.{unique[0]}.{unique[1]}", f"2001:db8:{unique[2]:02x}{unique[3]:02x}"
+
+    def address(self, host):
+        return f"{self.net}.{host}"
 
     def attempt(self, address, username, password="wrong-password-1"):
         client = TestClient(self.app, client=(address, 50000))
@@ -1560,29 +1542,31 @@ class AddressThrottleTests(ServerCase):
 
     def test_failures_from_one_address_do_not_lock_out_another(self):
         _, name = self.fresh_user()
-        self.lock("198.51.100.1", name)
-        self.assertEqual(self.attempt("198.51.100.1", name).status_code, 429)
-        self.assertEqual(self.attempt("198.51.100.1", name, PASSWORD).status_code, 429)
-        self.assertEqual(self.attempt("203.0.113.9", name, PASSWORD).status_code, 200)
+        self.lock(self.address(1), name)
+        self.assertEqual(self.attempt(self.address(1), name).status_code, 429)
+        self.assertEqual(self.attempt(self.address(1), name, PASSWORD).status_code, 429)
+        self.assertEqual(self.attempt(self.address(2), name, PASSWORD).status_code, 200)
 
     def test_account_limit_counts_failures_from_every_address(self):
-        self.settings.login_max_failures, self.settings.login_max_failures_per_account = 2, 4
+        self.settings.login_max_failures, self.settings.login_max_failures_per_account = 2, 6
         _, name = self.fresh_user()
-        codes = [self.attempt("198.51.100.1", name).status_code for _ in range(4)]
-        self.assertEqual(codes, [401, 401, 429, 429])  # refused attempts are not counted
-        self.assertEqual(self.attempt("198.51.100.2", name).status_code, 401)
-        self.assertEqual(self.attempt("198.51.100.2", name, PASSWORD).status_code, 200)
-        self.assertEqual(self.attempt("198.51.100.1", name, PASSWORD).status_code, 429)  # only its address cleared
-        self.assertEqual(self.attempt("198.51.100.3", name).status_code, 401)  # the account's fourth failure
-        locked = self.attempt("198.51.100.4", name, PASSWORD)
+        first, second = self.address(1), self.address(2)
+        self.assertEqual([self.attempt(first, name).status_code for _ in range(4)], [401, 401, 429, 429])
+        self.assertEqual(self.attempt(second, name).status_code, 401)
+        self.assertEqual(self.attempt(second, name, PASSWORD).status_code, 200)
+        # The success started its own address afresh, but neither the other address nor the account.
+        self.assertEqual([self.attempt(second, name).status_code for _ in range(3)], [401, 401, 429])
+        self.assertEqual(self.attempt(first, name, PASSWORD).status_code, 429)
+        self.assertEqual(self.attempt(self.address(3), name).status_code, 401)  # the account's sixth failure
+        locked = self.attempt(self.address(4), name, PASSWORD)
         self.assertEqual(locked.status_code, 429)
         self.assertGreater(int(locked.headers["retry-after"]), 0)
 
     def test_concurrent_failures_from_many_addresses_never_exceed_the_account_limit(self):
         self.settings.login_max_failures_per_account = 4
         _, name = self.fresh_user()
-        addresses = [f"198.51.100.{number}" for number in range(10, 14)] * 2
-        barrier = threading.Barrier(len(addresses))
+        addresses = [self.address(host) for host in range(10, 14)] * 2
+        barrier = threading.Barrier(len(addresses), timeout=60)
         codes = []
 
         def attempt(address):
@@ -1594,33 +1578,86 @@ class AddressThrottleTests(ServerCase):
         for thread in threads:
             thread.join(120)
         self.assertEqual(sorted(codes), [401] * 4 + [429] * 4)
-        self.assertEqual(self.attempt("198.51.100.20", name, PASSWORD).status_code, 429)
+        self.assertEqual(self.attempt(self.address(20), name, PASSWORD).status_code, 429)
 
     def test_ipv6_addresses_count_per_64_network(self):
         _, name = self.fresh_user()
-        self.lock("2001:db8::1", name)
-        self.assertEqual(self.attempt("2001:db8::ffff:2", name, PASSWORD).status_code, 429)
-        self.assertEqual(self.attempt("2001:db8:0:1::1", name, PASSWORD).status_code, 200)
+        self.lock(f"{self.net6}:1::1", name)
+        self.assertEqual(self.attempt(f"{self.net6}:1::ffff:2", name, PASSWORD).status_code, 429)
+        self.assertEqual(self.attempt(f"{self.net6}:2::1", name, PASSWORD).status_code, 200)
         _, other = self.fresh_user()
-        self.lock("198.51.100.7", other)
-        self.assertEqual(self.attempt("::ffff:198.51.100.7", other, PASSWORD).status_code, 429)
-        forms = ("fe80::1%eth0", "fe80::2", "FE80:0:0:0:0:0:0:3")
-        self.assertEqual(len({api_auth.client_key(form) for form in forms}), 1)
+        self.lock(self.address(7), other)
+        self.assertEqual(self.attempt(f"::ffff:{self.address(7)}", other, PASSWORD).status_code, 429)
+        forms = ("fe80::%eth0", "fe80::1%eth0", "fe80::2%" + "x" * 80, "FE80:0:0:0:0:0:0:3")
+        self.assertEqual({api_auth.client_key(form) for form in forms}, {api_auth.client_key("fe80::")})
 
     def test_recovery_clears_every_address_of_the_account_only(self):
         user_id, name = self.fresh_user()
         _, other = self.fresh_user()
-        for address in ("198.51.100.1", "203.0.113.1"):
-            self.lock(address, name)
-        self.lock("198.51.100.1", other)
+        for host in (1, 2):
+            self.lock(self.address(host), name)
+        self.lock(self.address(1), other)
         self.ok("PATCH", f"/users/{user_id}", json={})
-        for address in ("198.51.100.1", "203.0.113.1"):
-            self.assertEqual(self.attempt(address, name, PASSWORD).status_code, 200, address)
-        self.assertEqual(self.attempt("198.51.100.1", other, PASSWORD).status_code, 429)
+        for host in (1, 2):
+            self.assertEqual(self.attempt(self.address(host), name, PASSWORD).status_code, 200, host)
+        self.assertEqual(self.attempt(self.address(1), other, PASSWORD).status_code, 429)
         renamed = f"renamed-{uuid.uuid4().hex[:12]}"
-        self.lock("198.51.100.1", renamed)  # failures for a name before anyone holds it
+        self.lock(self.address(3), name)
+        self.lock(self.address(3), renamed)  # failures for a name before anyone holds it
         self.ok("PATCH", f"/users/{user_id}", json={"username": renamed})
-        self.assertEqual(self.attempt("198.51.100.1", renamed, PASSWORD).status_code, 200)
+        self.assertEqual(self.attempt(self.address(3), renamed, PASSWORD).status_code, 200)
+        self.assertEqual(self.attempt(self.address(3), name).status_code, 401)  # the old name's lock is gone too
+
+    def test_a_check_in_flight_cannot_leave_a_lock_behind(self):
+        """Counts include checks in flight. When one of them succeeds or is released, a lock that another failure
+        reached with its help is lifted, and that failure stays counted."""
+        window = timedelta(minutes=15)
+        for outcome in ("success", "release"):
+            with self.subTest(outcome=outcome), self.app.state.sessions() as db:
+                key = uuid.uuid4().hex
+                buckets = [("user", key, 2), ("pair", key, 2), ("client", key, 2)]
+                failing = api_auth.reserve_attempt(db, buckets, utcnow(), window)
+                passing = api_auth.reserve_attempt(db, buckets, utcnow(), window)
+                api_auth.settle_attempt(db, buckets, failing, utcnow(), window, "failure")
+                db.commit()
+                self.assertTrue(all(db.get(LoginFailure, (kind, key)).locked_until for kind, _, _ in buckets))
+                api_auth.settle_attempt(db, buckets, passing, utcnow(), window, outcome)
+                db.commit()
+                api_auth.reserve_attempt(db, buckets, utcnow(), window)  # refused if a lock had stayed
+                with self.assertRaises(service.ApiError) as refused:
+                    api_auth.reserve_attempt(db, buckets, utcnow(), window)
+                self.assertEqual(refused.exception.status, 429)
+
+    def test_a_settlement_finds_its_bucket_whatever_the_instance_clock(self):
+        """API instances can have skewed clocks: a check counted in a bucket that an instance with a clock ahead
+        started still returns its reservation."""
+        window, name = timedelta(minutes=15), uuid.uuid4().hex
+        buckets = [("user", name, 5)]
+        with self.app.state.sessions() as db:
+            api_auth.reserve_attempt(db, buckets, utcnow(), window)
+            behind = api_auth.reserve_attempt(db, buckets, utcnow() - timedelta(seconds=5), window)
+            api_auth.settle_attempt(db, buckets, behind, utcnow(), window, "release")
+            db.commit()
+            self.assertEqual(db.scalar(select(LoginFailure.failures).where(LoginFailure.key == name)), 1)
+
+    def test_a_settlement_leaves_a_later_bucket_alone(self):
+        """A bucket reset for a new window, or deleted by recovery and started again, is not the one a check still
+        running was counted in."""
+        window = timedelta(minutes=15)
+        for change, started in (("new window", utcnow() - window - timedelta(seconds=5)),
+                                ("recovery", utcnow() - timedelta(seconds=5))):
+            with self.subTest(change=change), self.app.state.sessions() as checking:
+                name = uuid.uuid4().hex
+                buckets = [("user", name, 5)]
+                generations = api_auth.reserve_attempt(checking, buckets, started, window)
+                with self.app.state.sessions() as db:
+                    if change == "recovery":
+                        service.clear_login_failures(db, name)
+                        db.commit()
+                    api_auth.reserve_attempt(db, buckets, utcnow(), window)
+                api_auth.settle_attempt(checking, buckets, generations, utcnow(), window, "release")
+                checking.commit()
+                self.assertEqual(checking.scalar(select(LoginFailure.failures).where(LoginFailure.key == name)), 1)
 
 
 @unittest.skipUnless(os.environ.get("CRAB_TEST_POSTGRES"), "requires a disposable PostgreSQL database")
@@ -2165,6 +2202,14 @@ class CliTests(unittest.TestCase):
         return subprocess.run([sys.executable, "-m", "crab_risk_scan", *args], cwd=ROOT, input=stdin,
                               capture_output=True, text=True, timeout=120, env=env)
 
+    @staticmethod
+    def admin_env():
+        """The environment of admin commands on a temporary data directory, which an inherited CRAB_DATABASE_URL
+        would override."""
+        env = dict(os.environ, CRAB_ADMIN_PASSWORD=ADMIN_PASSWORD)
+        env.pop("CRAB_DATABASE_URL", None)
+        return env
+
     def test_cli_import_loads_only_the_standard_library(self):
         code = ("import sys, crab_risk_scan.__main__ as m; m.build_parser(); "
                 "print(sorted(n for n in ('fastapi', 'sqlalchemy', 'uvicorn', 'jsonschema') if n in sys.modules))")
@@ -2173,7 +2218,7 @@ class CliTests(unittest.TestCase):
 
     def test_admin_commands(self):
         with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as temp:
-            env = dict(os.environ, CRAB_ADMIN_PASSWORD=ADMIN_PASSWORD)
+            env = self.admin_env()
             common = ("--data-dir", temp)
             created = self.run_cli("admin", "create-user", "frank", "--role", "admin", "--password-stdin", *common,
                                    stdin=PASSWORD + "\n", env=env)
@@ -2213,9 +2258,9 @@ class CliTests(unittest.TestCase):
             finally:
                 app.state.engine.dispose()
 
-    def test_admin_unlock_clears_the_lockout(self):
+    def test_admin_unlock_and_set_password_clear_the_lockout(self):
         with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as temp:
-            env = dict(os.environ, CRAB_ADMIN_PASSWORD=ADMIN_PASSWORD)
+            env = self.admin_env()
             settings = Settings.from_env(data_dir=temp, environ={"CRAB_ADMIN_PASSWORD": ADMIN_PASSWORD})
             app = create_app(settings)
             try:
@@ -2237,6 +2282,16 @@ class CliTests(unittest.TestCase):
                                      [("client", "admin"), ("pair", elsewhere)])
                 again = self.run_cli("admin", "unlock", "admin", "--data-dir", temp, env=env)
                 self.assertIn("no recorded", again.stdout)
+                with app.state.sessions() as db:
+                    db.add(LoginFailure(kind="pair", key=service.pair_key("admin", "198.51.100.1"), failures=5,
+                                        first_failure_at=utcnow(), locked_until=utcnow() + timedelta(minutes=15)))
+                    db.commit()
+                changed = self.run_cli("admin", "set-password", "admin", "--password-stdin", "--data-dir", temp,
+                                       stdin="another-password-1\n", env=env)
+                self.assertEqual(changed.returncode, 0, changed.stderr)
+                with app.state.sessions() as db:
+                    self.assertEqual(sorted((row.kind, row.key) for row in db.scalars(select(LoginFailure))),
+                                     [("client", "admin"), ("pair", elsewhere)])
             finally:
                 app.state.engine.dispose()
 

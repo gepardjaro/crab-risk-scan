@@ -957,8 +957,8 @@ def enqueue_due(db, settings, now=None):
     return created
 
 
-# Sign-in failure bucket kinds in row lock order. Sign-ins, recovery and pruning lock rows of several kinds in this
-# order, so they cannot deadlock each other on PostgreSQL.
+# Sign-in failure bucket kinds in row lock order. Sign-ins lock one row of each kind in this order, and recovery and
+# pruning delete the kinds in the same order, which keeps their lock order consistent on PostgreSQL.
 LOGIN_BUCKETS = ("user", "pair", "client")
 
 
@@ -974,10 +974,10 @@ def pair_key(name, client):
     return pair_prefix(name) + digest(client)[:32]
 
 
-def clear_login_failures(db, *names):
+def clear_login_failures(db, name, *names):
     """Delete the sign-in failures and locks of accounts, from every client address, in row lock order. Buckets of
     client addresses across accounts stay. Returns the number of rows deleted."""
-    names = sorted(set(names))
+    names = sorted({name, *names})
     deleted = db.execute(delete(LoginFailure).where(LoginFailure.kind == "user", LoginFailure.key.in_(names))
                          .execution_options(synchronize_session=False)).rowcount
     return deleted + db.execute(delete(LoginFailure).where(
