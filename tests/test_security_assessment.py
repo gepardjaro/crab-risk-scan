@@ -52,6 +52,20 @@ def defined_tests(path):
             if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name.startswith("test_")}
 
 
+def blocks(prose):
+    """(first line number, text) of each table row and of each paragraph or list item, soft wraps joined."""
+    result, paragraph = [], []
+    for number, line in enumerate(prose.splitlines() + [""], 1):
+        if paragraph and (not line.strip() or line.startswith(("|", "- "))):
+            result.append((paragraph[0][0], " ".join(text for _, text in paragraph)))
+            paragraph = []
+        if line.startswith("|"):
+            result.append((number, line))
+        elif line.strip():
+            paragraph.append((number, line))
+    return result
+
+
 def table_rows(body):
     """The cells of each body row of the Markdown tables in `body`, without header and separator rows."""
     rows, previous = [], ""
@@ -111,9 +125,9 @@ class SecurityAssessmentDocTests(unittest.TestCase):
 
     def test_cited_tests_exist_in_the_file_they_follow(self):
         cited = 0
-        for number, line in enumerate(self.prose.splitlines(), 1):
+        for number, block in blocks(self.prose):
             current = None
-            for label, name in EVIDENCE_TOKEN.findall(line):
+            for label, name in EVIDENCE_TOKEN.findall(block):
                 if label:
                     match = PERMALINK.fullmatch(self.definitions.get(label, ""))
                     current = ROOT / match[2] if match and match[2].startswith("tests/") else None
@@ -148,7 +162,7 @@ class SecurityAssessmentDocTests(unittest.TestCase):
         for step in steps:
             with self.subTest(step=step.splitlines()[0]):
                 self.assertIn("\nExpected: ", step)
-                evidence = re.findall(r"^Evidence: (.+)$", step, re.M)
+                evidence = [text for _, text in blocks(step) if text.startswith("Evidence: ")]
                 self.assertEqual(len(evidence), 1)
                 self.assertRegex(evidence[0], r"`test_\w+`|\]\[run-")
 
