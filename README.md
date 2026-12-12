@@ -231,6 +231,7 @@ crab-risk-scan scan . --repository https://git.example.com/team/app --policy cra
 | [Server](docs/server.md), [API](docs/api.md), [WebUI](docs/webui.md) | Configure the server, call its API and use its pages |
 | [Roadmap](docs/roadmap.md) | Read migration notes for upgrades, design decisions and open work |
 | [0.3.0 release decision](docs/release-0.3.0.md) | Review the qualification evidence for the first offline release |
+| [Security assessment](docs/security-assessment.md) | Evaluate CRAB for an organization: deployment models, processes, files and connections, release provenance, control status and a review checklist |
 | [Security policy](SECURITY.md) | Report a vulnerability in CRAB privately |
 | [Contributor workflows](AGENTS.md) | Change CRAB and verify the change |
 
