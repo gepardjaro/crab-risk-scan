@@ -41,24 +41,37 @@ USER_UNKNOWN = "dockerfile_user_unknown"
 # A final stage without USER runs as its base image's user, which CRAB does not resolve. Unlike USER_UNKNOWN,
 # this is a coverage gap but not an error: every instruction was read.
 USER_INHERITED = "dockerfile_user_inherited"
+# A BuildKit parser directive, recognized only in the lines before any other line (even an empty line or a comment).
+DIRECTIVE = re.compile(r"#[ \t]*([A-Za-z][A-Za-z0-9]*)[ \t]*=[ \t]*(.+?)[ \t]*")
 
 
 def inspect_dockerfile(source):
     """Assess explicit final-stage USER only. Never resolve a base image or a build argument.
 
-    USER_INHERITED when the final stage has no USER instruction. USER_UNKNOWN when CRAB cannot tell: no FROM,
-    a final USER or FROM it cannot read, any heredoc, or a keyword that continues on the next line."""
+    Lines, comments, the escape directive and continuations are read as BuildKit reads them. USER_INHERITED when
+    the final stage has no USER instruction. USER_UNKNOWN when CRAB cannot tell: no FROM, a final USER or FROM it
+    cannot read, a keyword split across lines that may be FROM or USER and that no later FROM or USER settles, or
+    any heredoc."""
     user = None  # None: the final stage has no USER; False: its user cannot be read.
     escape = "\\"
+    directives = True
     continued = False
     stage = False
-    for line, raw in enumerate(source.splitlines(), 1):
+    for line, raw in enumerate(source.split("\n"), 1):
+        raw = raw.rstrip("\r")
         instruction = raw.strip()
+        if directives:
+            directive = DIRECTIVE.fullmatch(raw.lstrip())
+            if directive and directive[1].lower() in ("escape", "syntax", "check"):
+                if directive[1].lower() == "escape" and directive[2] == "`":
+                    escape = "`"
+                continue
+            directives = False
         if not instruction or instruction.startswith("#"):
-            if not stage and re.fullmatch(r"#\s*escape\s*=\s*`", instruction, re.I):
-                escape = "`"
             continue
-        was_continued, continued = continued, instruction.endswith(escape)
+        tail = raw.rstrip(" \t")
+        # The escape character at the end continues the line unless another escape character escapes it.
+        was_continued, continued = continued, tail.endswith(escape) and tail[-2:-1] != escape
         if "<<" in instruction:
             # A heredoc body can contain text that looks like top-level FROM/USER.
             return [], [USER_UNKNOWN]
@@ -67,9 +80,9 @@ def inspect_dockerfile(source):
         parts = instruction.split(None, 1)
         keyword = parts[0].upper()
         if continued and len(parts) == 1 and ("FROM".startswith(keyword[:-1]) or "USER".startswith(keyword[:-1])):
-            # BuildKit joins continuation lines before it reads the keyword: this can be FROM or USER.
-            return [], [USER_UNKNOWN]
-        if keyword == "FROM":
+            # BuildKit joins the lines before it reads the keyword, so this may be FROM or USER.
+            user = False
+        elif keyword == "FROM":
             stage = True
             # Without an image on this line, CRAB cannot tell that the stage inherits a base image's user.
             user = None if len(parts) == 2 and parts[1] != escape else False
