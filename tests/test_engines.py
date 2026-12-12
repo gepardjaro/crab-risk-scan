@@ -400,6 +400,9 @@ class DiscoveryTests(Folder):
                 ("", ([], unknown)), ("# escape=`\n# only comments\n", ([], unknown)), ("USER root\n", ([], unknown)),
                 ("# escape=`\nFROM base:1\nUS`\nER root\n", ([], unknown)),
                 ("# syntax=docker/dockerfile:1\n# escape=`\nFROM base:1\nRUN echo `\n USER root\n", ([], inherited)),
+                # BuildKit trims Unicode spaces around the `#` of a directive, but not every Python whitespace.
+                ("#\u00a0escape =\t`\nFROM base:1\nENV MARK=\\\nUSER root\n", root(4)),
+                ("\x1c# escape=`\nFROM base:1\nRUN echo `\nUSER root\n", root(4)),
                 ("FROM base:1\r\nUSER root\r\nFROM base:2\r\n", ([], inherited)),
                 # An escaped escape character does not continue the line.
                 ("FROM base:1\nENV DIR=C:\\\\\nUSER root\n", root(3)),

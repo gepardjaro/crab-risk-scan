@@ -41,8 +41,12 @@ USER_UNKNOWN = "dockerfile_user_unknown"
 # A final stage without USER runs as its base image's user, which CRAB does not resolve. Unlike USER_UNKNOWN,
 # this is a coverage gap but not an error: every instruction was read.
 USER_INHERITED = "dockerfile_user_inherited"
-# A BuildKit parser directive, recognized only in the lines before any other line (even an empty line or a comment).
-DIRECTIVE = re.compile(r"#[ \t]*([A-Za-z][A-Za-z0-9]*)[ \t]*=[ \t]*(.+?)[ \t]*")
+# Go's unicode.IsSpace: what BuildKit trims before and after the `#` of a parser directive.
+GO_SPACE = ("\t\n\v\f\r \x85\xa0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a"
+            "\u2028\u2029\u202f\u205f\u3000")
+# A parser directive after its `#`, with Go's `\s`. BuildKit reads directives only before any other line, even an
+# empty line or a comment.
+DIRECTIVE = re.compile(r"([A-Za-z][A-Za-z0-9]*)[\t\n\f\r ]*=[\t\n\f\r ]*(.+?)[\t\n\f\r ]*")
 
 
 def inspect_dockerfile(source):
@@ -61,7 +65,8 @@ def inspect_dockerfile(source):
         raw = raw.rstrip("\r")
         instruction = raw.strip()
         if directives:
-            directive = DIRECTIVE.fullmatch(raw.lstrip())
+            text = raw.lstrip(GO_SPACE)
+            directive = text.startswith("#") and DIRECTIVE.fullmatch(text[1:].lstrip(GO_SPACE))
             if directive and directive[1].lower() in ("escape", "syntax", "check"):
                 if directive[1].lower() == "escape" and directive[2] == "`":
                     escape = "`"
