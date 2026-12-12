@@ -10,6 +10,7 @@ import tempfile
 import threading
 import unittest
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from datetime import timedelta
 from pathlib import Path
 from unittest import mock
@@ -1514,8 +1515,8 @@ class ClientBucketTests(ServerCase):
 
 class AddressThrottleTests(ServerCase):
     """#111: failures lock an account for the client address they come from, and the account-wide limit counts every
-    address. User names, bucket keys and addresses are unique per test, so the PostgreSQL subclass can share one
-    database."""
+    address. User names and bucket keys are unique per test and addresses are random per test, so the PostgreSQL
+    subclass can share one database."""
 
     def setUp(self):
         super().setUp()
@@ -1567,16 +1568,12 @@ class AddressThrottleTests(ServerCase):
         _, name = self.fresh_user()
         addresses = [self.address(host) for host in range(10, 14)] * 2
         barrier = threading.Barrier(len(addresses), timeout=60)
-        codes = []
 
         def attempt(address):
             barrier.wait()
-            codes.append(self.attempt(address, name).status_code)
-        threads = [threading.Thread(target=attempt, args=(address,)) for address in addresses]
-        for thread in threads:
-            thread.start()
-        for thread in threads:
-            thread.join(120)
+            return self.attempt(address, name).status_code
+        with ThreadPoolExecutor(len(addresses)) as pool:
+            codes = list(pool.map(attempt, addresses, timeout=120))
         self.assertEqual(sorted(codes), [401] * 4 + [429] * 4)
         self.assertEqual(self.attempt(self.address(20), name, PASSWORD).status_code, 429)
 
@@ -1623,6 +1620,12 @@ class AddressThrottleTests(ServerCase):
                 self.assertTrue(all(db.get(LoginFailure, (kind, key)).locked_until for kind, _, _ in buckets))
                 api_auth.settle_attempt(db, buckets, passing, utcnow(), window, outcome)
                 db.commit()
+                states = {kind: db.execute(select(LoginFailure.failures, LoginFailure.locked_until)
+                                           .where(LoginFailure.kind == kind, LoginFailure.key == key)).one_or_none()
+                          for kind, _, _ in buckets}
+                self.assertEqual({kind: state and tuple(state) for kind, state in states.items()},
+                                 {"user": (1, None), "pair": None if outcome == "success" else (1, None),
+                                  "client": (1, None)})
                 api_auth.reserve_attempt(db, buckets, utcnow(), window)  # refused if a lock had stayed
                 with self.assertRaises(service.ApiError) as refused:
                     api_auth.reserve_attempt(db, buckets, utcnow(), window)
@@ -1639,6 +1642,29 @@ class AddressThrottleTests(ServerCase):
             api_auth.settle_attempt(db, buckets, behind, utcnow(), window, "release")
             db.commit()
             self.assertEqual(db.scalar(select(LoginFailure.failures).where(LoginFailure.key == name)), 1)
+
+    def test_a_settlement_leaves_a_bucket_started_again_within_the_second_alone(self):
+        """Buckets keep the microseconds of their start, so one deleted by recovery and started again within the same
+        second is a new generation for every check counted in the old one."""
+        window, name = timedelta(minutes=15), uuid.uuid4().hex
+        buckets = [("user", name, 2)]
+        started = api_auth.bucket_clock().replace(microsecond=100)
+        again = started.replace(microsecond=200)
+        with self.app.state.sessions() as checking:
+            stale = [api_auth.reserve_attempt(checking, buckets, started, window) for _ in range(2)]
+            with self.app.state.sessions() as db:
+                service.clear_login_failures(db, name)
+                db.commit()
+                for _ in range(2):  # the new bucket reaches its limit and locks
+                    generations = api_auth.reserve_attempt(db, buckets, again, window)
+                    api_auth.settle_attempt(db, buckets, generations, again, window, "failure")
+                    db.commit()
+            for generations, outcome in zip(stale, ("release", "failure")):
+                api_auth.settle_attempt(checking, buckets, generations, utcnow(), window, outcome)
+                checking.commit()
+            state = checking.execute(select(LoginFailure.failures, LoginFailure.locked_until)
+                                     .where(LoginFailure.key == name)).one()
+            self.assertEqual(tuple(state), (2, again + window))
 
     def test_a_settlement_leaves_a_later_bucket_alone(self):
         """A bucket reset for a new window, or deleted by recovery and started again, is not the one a check still

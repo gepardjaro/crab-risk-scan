@@ -370,7 +370,7 @@ Exceptions for credential findings (every `secrets` finding, Bandit B105, B106 a
 
 ### Put a TLS reverse proxy in front
 
-The server speaks plain HTTP. Terminate TLS in a reverse proxy, forward to `127.0.0.1:8080`, and rate-limit sign-in requests (`POST /api/v1/auth/login`) there. Five failed sign-ins from one client address lock the account for that address for 15 minutes, and 20 from all addresses lock it for everyone: with no earlier failures, attempts from four addresses are enough ([#111](https://github.com/jarhu/crab-risk-scan/issues/111)). These limits need the real client address: without it every client shares the proxy's address, and five failures lock an account for everyone. With the proxy on the Docker host, the API sees the proxy's connections coming from the gateway of the `crab_frontend` network, not from `127.0.0.1`:
+The server speaks plain HTTP. Terminate TLS in a reverse proxy, forward to `127.0.0.1:8080`, and rate-limit sign-in requests (`POST /api/v1/auth/login`) there. Five failed sign-ins from one client address lock the account for that address for 15 minutes, and 20 from all addresses lock it for everyone: with no earlier failures, attempts from four IPv4 addresses or four IPv6 /64 networks are enough ([#111](https://github.com/jarhu/crab-risk-scan/issues/111)). These limits need the real client address: without it every client shares the proxy's address, and five failures lock an account for everyone. With the proxy on the Docker host, the API sees the proxy's connections coming from the gateway of the `crab_frontend` network, not from `127.0.0.1`:
 
 ```bash
 docker network inspect crab_frontend --format '{{(index .IPAM.Config 0).Gateway}}'

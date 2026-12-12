@@ -1,7 +1,7 @@
 """Health, authentication, users and API tokens."""
 import ipaddress
 from contextlib import contextmanager
-from datetime import timedelta
+from datetime import UTC, datetime, timedelta
 
 from fastapi import APIRouter, Depends, Query, Request, Response
 from pydantic import Field
@@ -124,11 +124,19 @@ def locked_row(db, kind, key):
     return db.get(LoginFailure, (kind, key), with_for_update=True, populate_existing=True)
 
 
+def bucket_clock():
+    """Naive UTC time with microseconds. Other timestamps drop them (db.utcnow), but a sign-in bucket keeps the start
+    of its window in full as its generation, so one deleted and started again within a second is still a new
+    generation for settle_attempt."""
+    return datetime.now(UTC).replace(tzinfo=None)
+
+
 def reserve_attempt(db, buckets, now, window):
     """Count the attempt in every bucket before the password check, in one transaction, so
     concurrent requests can never run more checks than the limit allows. Raises 429 when a
-    bucket is locked or already at its limit. Returns the generation of each bucket, its
-    `first_failure_at` as read under the row lock, for settle_attempt."""
+    bucket is locked or already at its limit. `now` comes from bucket_clock. Returns the
+    generation of each bucket, its `first_failure_at` as read under the row lock, for
+    settle_attempt."""
     for _ in range(3):
         refused, generations = None, []
         try:
@@ -166,9 +174,8 @@ def settle_attempt(db, buckets, generations, now, window, outcome):
     from it still running, and returns the other reservations; "release" returns every reservation (the check never
     ran). Counts include checks in flight, so a returned reservation that brings a bucket below its limit lifts a
     lock reached with its help, and an emptied bucket is deleted. A bucket of another generation was reset for a new
-    window or recreated after a success or recovery, and is left alone; only one recreated within the second its
-    predecessor began looks the same. The caller commits."""
-    for (kind, key, limit), generation in zip(buckets, generations):
+    window or recreated after a success or recovery, and is left alone. The caller commits."""
+    for (kind, key, limit), generation in zip(buckets, generations, strict=True):
         row = locked_row(db, kind, key)
         if row is None or row.first_failure_at != generation:
             continue
@@ -191,7 +198,7 @@ def login(body: LoginBody, request: Request, db=Depends(get_db)):
     name = body.username.strip().lower()[:64]
     window = timedelta(seconds=settings.login_lockout_seconds)
     buckets = login_buckets(settings, name, request.client.host if request.client else "")
-    generations = reserve_attempt(db, buckets, utcnow(), window)
+    generations = reserve_attempt(db, buckets, bucket_clock(), window)
     user = db.scalar(select(User).where(User.username == name))
     db.commit()
     try:
