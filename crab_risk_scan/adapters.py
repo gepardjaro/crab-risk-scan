@@ -143,16 +143,17 @@ def _opengrep_flow(trace, root):
 def opengrep(doc, root):
     errors = array(doc["errors"])
     result = ImportResult(version=token(doc["version"]), partial=bool(errors))
-    # Only export the known diagnostic from the bundled interfile rule. Producer
+    # Only export the known diagnostic from the bundled interfile rules. Producer
     # messages can contain arbitrary repository text, even in a saved report.
     for error in errors:
         if not isinstance(error, dict) or error.get("type") != "SemgrepWarning":
             continue
         message = error.get("message")
-        if isinstance(message, str) and re.match(
-                r"^SemgrepWarning:\s+rule crab-python-request-sql: the interfile search stopped at depth [0-9]+ with calls beyond it,",
-                message):
-            result.partial_reason = "interfile_depth_limit.crab-python-request-sql"
+        match = isinstance(message, str) and re.match(
+            r"^SemgrepWarning:\s+rule (crab-python-request-(?:sql|url|path)): "
+            r"the interfile search stopped at depth [0-9]+ with calls beyond it,", message)
+        if match:
+            result.partial_reason = "interfile_depth_limit." + match[1]
             break
     for row in array(doc["results"]):
         start, end = row["start"], row["end"]

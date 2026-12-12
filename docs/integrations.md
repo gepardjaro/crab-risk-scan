@@ -390,8 +390,9 @@ c++ -shared parser.o scanner.o -o mojo.so
 
 ### Investigating partial coverage offline
 
-An Opengrep reason of `interfile_depth_limit.crab-python-request-sql` means the
-Python request-to-SQL rule reached its call-depth bound. Findings collected before
+An Opengrep reason of `interfile_depth_limit.<rule>` means that cross-file rule
+(`crab-python-request-sql`, `crab-python-request-url` or `crab-python-request-path`)
+reached its call-depth bound. Findings collected before
 the limit remain in the report. From a trusted directory outside the checkout,
 set TARGET to the absolute checkout path and rerun the installed engine at a finite
 depth (six in this example). Keep raw engine output private as it can contain source.

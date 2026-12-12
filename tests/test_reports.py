@@ -73,15 +73,20 @@ class ReportTests(unittest.TestCase):
         return validate(json.loads(run.stdout))
 
     def test_opengrep_depth_warning_is_safe_and_preserves_partial_status(self):
-        message = ("SemgrepWarning:\n rule crab-python-request-sql: the interfile search stopped at depth 3 "
-                   "with calls beyond it, SYNTHETIC_CANARY")
-        doc = {"version": "2.0.0", "results": [], "errors": [{"type": "SemgrepWarning", "message": message}]}
+        doc = {"version": "2.0.0", "results": [], "errors": []}
         with tempfile.TemporaryDirectory() as tmp:
-            report = save(tmp, "input.json", doc)
-            result = self.scan(2, tmp, "--opengrep", report)
-            self.assertEqual(result["imports"][0]["reason"], "interfile_depth_limit.crab-python-request-sql")
+            for rule, reason in (("crab-python-request-sql", "interfile_depth_limit.crab-python-request-sql"),
+                                 ("crab-python-request-url", "interfile_depth_limit.crab-python-request-url"),
+                                 ("crab-python-request-path", "interfile_depth_limit.crab-python-request-path"),
+                                 ("crab-dom-html", "producer_partial")):
+                with self.subTest(rule=rule):
+                    message = (f"SemgrepWarning:\n rule {rule}: the interfile search stopped at depth 3 "
+                               "with calls beyond it, SYNTHETIC_CANARY")
+                    doc["errors"] = [{"type": "SemgrepWarning", "message": message}]
+                    report = save(tmp, "input.json", doc)
+                    self.assertEqual(self.scan(2, tmp, "--opengrep", report)["imports"][0]["reason"], reason)
             doc["errors"] = []
-            save(tmp, "input.json", doc)
+            report = save(tmp, "input.json", doc)
             self.assertEqual(self.scan(0, tmp, "--opengrep", report)["imports"][0]["status"], "imported")
 
     def test_compose_coverage_depends_on_the_rendered_configuration(self):
