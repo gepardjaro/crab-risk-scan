@@ -101,10 +101,10 @@ class RemediationTests(unittest.TestCase):
         other = osv_doc(MANIFEST, [advisory("CVE-one", "4.0.0", ecosystem="PyPI")])["results"][0]["packages"][0]
         other["package"]["ecosystem"] = "PyPI"
         doc["results"][0]["packages"].extend([newer, other])
-        # Legacy Trivy throws away the second release line. The first is even older than installed.
+        # The applicable Trivy upgrade is the second entry and still conflicts with OSV.
         trivy = trivy_doc([trivy_row(VulnerabilityID="CVE-one", FixedVersion="0.9.9, 1.4.0")])
         saved = self.scan("--trivy", save(self.folder, "trivy.json", trivy), "--osv", save(self.folder, "osv.json", doc))
-        self.assertEqual(next(f for f in saved["findings"] if f["producer"] == "trivy")["fixed_version"], "0.9.9")
+        self.assertEqual(next(f for f in saved["findings"] if f["producer"] == "trivy")["fixed_version"], "1.4.0")
         scopes = {(e["manifest"], e["package"]["ecosystem"], e["package"]["version"]): e["changes"]
                   for e in self.work()["packages"]}
         ambiguous, other_id = scopes.pop((MANIFEST, "npm", "1.0.0"))
@@ -113,7 +113,7 @@ class RemediationTests(unittest.TestCase):
         self.assertEqual(ambiguous["reasons"], ["conflicting_fixed_versions", "trivy_release_line_unknown"])
         identity, = ambiguous["advisories"]
         self.assertEqual(identity["ids"], ["CVE-one", "GHSA-one"])
-        self.assertEqual({f["fixed_version"] for f in identity["findings"]}, {"0.9.9", "1.3.0"})
+        self.assertEqual({f["fixed_version"] for f in identity["findings"]}, {"1.4.0", "1.3.0"})
         self.assertEqual(other_id["reasons"], ["conflicting_fixed_versions"])
         self.assertEqual(len(scopes), 3)
         self.assertEqual({c["status"] for changes in scopes.values() for c in changes}, {"known_fixed_package_version"})
