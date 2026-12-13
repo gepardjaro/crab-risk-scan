@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { Link, NavLink, Navigate, Outlet, useLocation, useNavigate, useOutletContext, useParams } from "react-router";
 import type { Project } from "../api/types";
 import { maintains, useAuth } from "../auth/AuthContext";
@@ -111,7 +111,9 @@ export interface ProjectContext {
   project: Project;
   canMaintain: boolean;
   /** Read the project again. With `reopen`, the page also closes until the answer arrives: for a change that
-   * can take the caller's access, so the page does not go on with the controls and requests of the old role. */
+   * can take the caller's access, so the page does not go on with the controls and requests of the old role.
+   * Called once another page of the project is open, it refreshes that page in place; once another project
+   * is open, it does nothing. */
   reloadProject: (options?: { reopen?: boolean }) => void;
 }
 
@@ -139,8 +141,8 @@ export function ProjectLayout() {
   // Tabs and controls follow the caller's role, which an administrator can change at any time. Every page
   // opened is a visit of its own, also one that browser history returns to: the project is read again for
   // each visit, and the page mounts only with its own visit's answer, never with an earlier role or error.
-  const [visit, setVisit] = useState({ key, pathname, id: 0 });
-  if (visit.key !== key || visit.pathname !== pathname) setVisit({ key, pathname, id: visit.id + 1 });
+  const [visit, setVisit] = useState({ key, pathname, id: 0, recheck: false });
+  if (visit.key !== key || visit.pathname !== pathname) setVisit({ key, pathname, id: visit.id + 1, recheck: false });
   const { data, reload } = useAsync(
     () =>
       api.project(key).then(
@@ -149,16 +151,27 @@ export function ProjectLayout() {
       ),
     [visit.id],
   );
+  // The visit on screen, for pages that call reloadProject after awaiting a request.
+  const shown = useRef(visit);
+  useEffect(() => {
+    shown.current = visit;
+  });
   const reloadProject = useCallback(
-    (options?: { reopen?: boolean }) => (options?.reopen ? setVisit((current) => ({ ...current, id: current.id + 1 })) : reload()),
-    [reload],
+    (options?: { reopen?: boolean }) => {
+      const now = shown.current;
+      if (now.key !== visit.key) return;
+      if (options?.reopen && now.id === visit.id) setVisit({ ...now, id: now.id + 1, recheck: true });
+      else reload();
+    },
+    [visit, reload],
   );
   const current = data?.visit === visit.id ? data : undefined;
   if (current?.error) return <ErrorMessage error={current.error} />;
-  // Until the visit's answer arrives, the header shows the project as last read.
+  // Until the visit's answer arrives, the header shows the project as last read, but while the role is read
+  // again after a change that can take access, the tabs offer only what every member can read.
   const project = current?.project ?? (data?.project?.key === key ? data.project : null);
   if (!project) return <Loading />;
-  const maintain = maintains(project.role);
+  const maintain = maintains(project.role) && (current !== undefined || !visit.recheck);
   const base = `/projects/${encodeURIComponent(key)}`;
   const context: ProjectContext = { project, canMaintain: maintain, reloadProject };
   return (

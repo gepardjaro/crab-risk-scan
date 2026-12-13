@@ -29,14 +29,15 @@ const RUNNING: Job = {
 
 /** A fake API for project "demo" that answers like the server for the caller's role, which a test can
  * change between requests, as an administrator would; null removes the caller from the project.
- * The signed-in user may change their own membership (MAINTAINER, user 3). */
+ * The signed-in user may change their own membership (MAINTAINER, user 3). `refuseJobs` makes the job
+ * list answer 403 whatever the role, as a server that disagrees with itself would. */
 function fakeServer(role: Role, jobs: Job[] = []) {
-  const state: { role: Role | null; held: Promise<void> | null } = { role, held: null };
+  const state: { role: Role | null; refuseJobs: boolean; held: { request: RegExp; until: Promise<void> } | null } = { role, refuseJobs: false, held: null };
   const maintainer = () => state.role === "admin" || state.role === "maintainer";
   const forbidden = () => jsonResponse({ detail: "this action requires the maintainer role on the project" }, 403);
   const { client, fetchSpy } = fakeClient(async (url, init) => {
     const request = `${init.method} ${url.pathname}`;
-    if (request === "GET /api/v1/projects/demo" && state.held) await state.held;
+    if (state.held?.request.test(request)) await state.held.until;
     if (state.role === null) return jsonResponse({ detail: "project not found" }, 404);
     const member = /^PUT \/api\/v1\/projects\/demo\/members\/(\d+)$/.exec(request);
     if (member) {
@@ -53,7 +54,9 @@ function fakeServer(role: Role, jobs: Job[] = []) {
       case "GET /api/v1/projects/demo/remediation-policy":
         return jsonResponse({ windows: { critical: 7 } });
       case "GET /api/v1/projects/demo/jobs":
-        return maintainer() ? jsonResponse({ items: jobs, total: jobs.length }) : forbidden();
+        return maintainer() && !state.refuseJobs ? jsonResponse({ items: jobs, total: jobs.length }) : forbidden();
+      case "GET /api/v1/projects/demo/scans":
+        return jsonResponse({ items: [], total: 0 });
       case "GET /api/v1/projects/demo/schedules":
         return maintainer() ? jsonResponse({ items: [], total: 0 }) : forbidden();
       case "GET /api/v1/projects/demo/members":
@@ -70,13 +73,15 @@ function fakeServer(role: Role, jobs: Job[] = []) {
   });
   /** `METHOD /path` of every request so far. */
   const requests = () => fetchSpy.mock.calls.map(([input, init]) => `${init?.method} ${new URL(String(input), "http://localhost").pathname}`);
-  /** Hold back the answers to `GET /projects/demo` until the returned function is awaited. */
-  const hold = () => {
+  /** Hold back the answers to requests matching `request` (`METHOD /path`, by default the project's role)
+   * until the returned function is awaited. */
+  const hold = (request = /^GET \/api\/v1\/projects\/demo$/) => {
     // Executor form: the ES2023 lib of tsconfig has no Promise.withResolvers.
     let release: () => void = () => undefined;
-    state.held = new Promise<void>((resolve) => {
+    const until = new Promise<void>((resolve) => {
       release = resolve;
     });
+    state.held = { request, until };
     return () =>
       act(async () => {
         state.held = null;
@@ -218,13 +223,35 @@ describe("the project role", () => {
   it("is read again, instead of the member list, after maintainers make themselves viewers", async () => {
     const api = fakeServer("maintainer");
     renderApp("/projects/demo/settings", MAINTAINER, api.client);
-    await userEvent.selectOptions(await screen.findByLabelText("Role for lead"), "viewer");
+    const own = await screen.findByLabelText("Role for lead");
+    const release = api.hold();
+    await userEvent.selectOptions(own, "viewer");
+    // While the role is read again, the page is closed and the tabs offer only what every member reads.
     await waitFor(() => expect(screen.queryByRole("heading", { name: "Members" })).not.toBeInTheDocument());
-    expect(screen.getByLabelText("Name")).toBeDisabled();
+    expect(tabs()).toEqual(["Overview", "Scans", "Exceptions", "Settings"]);
+    await release();
+    await waitFor(() => expect(screen.getByLabelText("Name")).toBeDisabled());
+    expect(screen.queryByRole("heading", { name: "Members" })).not.toBeInTheDocument();
     expect(screen.queryByRole("alert")).not.toBeInTheDocument();
     expect(count(api.requests(), "PUT /api/v1/projects/demo/members/3")).toBe(1);
     expect(count(api.requests(), "GET /api/v1/projects/demo/members")).toBe(1);
     expect(count(api.requests(), "GET /api/v1/projects/demo")).toBe(2);
+  });
+
+  it("is refreshed in place on the page now open when a self-demotion answers after the user moved on", async () => {
+    const api = fakeServer("maintainer");
+    renderApp("/projects/demo/settings", MAINTAINER, api.client);
+    const own = await screen.findByLabelText("Role for lead");
+    const release = api.hold(/^PUT \/api\/v1\/projects\/demo\/members\/3$/);
+    await userEvent.selectOptions(own, "viewer");
+    await userEvent.click(screen.getByRole("link", { name: "Scans" }));
+    expect(await screen.findByText("No scans yet.")).toBeInTheDocument();
+    await release();
+    await waitFor(() => expect(tabs()).toEqual(["Overview", "Scans", "Exceptions", "Settings"]));
+    expect(screen.getByText("No scans yet.")).toBeInTheDocument();
+    expect(count(api.requests(), "GET /api/v1/projects/demo/scans")).toBe(1);
+    expect(count(api.requests(), "GET /api/v1/projects/demo/members")).toBe(1);
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
   });
 
   it("is read again when maintainers add themselves as viewers by a padded ID, and unsaved edits go", async () => {
@@ -269,6 +296,20 @@ describe("the jobs page", () => {
     expect(screen.queryByText("#5")).not.toBeInTheDocument();
     await release();
     expect(await screen.findByText(outcome)).toBeInTheDocument();
+  });
+
+  it("reads the role again only once when the server keeps the role but refuses the job list", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    const api = fakeServer("maintainer", [RUNNING]);
+    renderApp("/projects/demo/jobs", MAINTAINER, api.client);
+    expect(await screen.findByText(/^Refreshing every few seconds/)).toBeInTheDocument();
+    api.state.refuseJobs = true;
+    await act(() => vi.advanceTimersByTimeAsync(3000));
+    expect(await screen.findByRole("alert")).toHaveTextContent("requires the maintainer role");
+    const polls = count(api.requests(), "GET /api/v1/projects/demo/jobs");
+    await act(() => vi.advanceTimersByTimeAsync(12000));
+    expect(count(api.requests(), "GET /api/v1/projects/demo/jobs")).toBe(polls);
+    expect(count(api.requests(), "GET /api/v1/projects/demo")).toBe(2);
   });
 });
 

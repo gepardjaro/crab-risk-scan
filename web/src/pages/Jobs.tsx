@@ -1,5 +1,6 @@
 import { useEffect, useState, type FormEvent } from "react";
 import { ApiError } from "../api/client";
+import type { Project } from "../api/types";
 import { useAuth } from "../auth/AuthContext";
 import { EMPTY_JOB, JobFields, jobInputFrom, type JobValues } from "../components/JobFields";
 import { isActiveJob, JobsTable } from "../components/JobsTable";
@@ -42,16 +43,20 @@ export default function Jobs() {
   const [page, setPage] = useState(1);
   const [notice, setNotice] = useState("");
   const { data, error, loading, reload } = useAsync(() => api.projectJobs(project.key, { page, page_size: PAGE_SIZE }), [project.key, page]);
-  // A 403 or 404 means the caller lost the maintainer role or the membership while the page was open: close
-  // the page and read the role again, so the maintainers-only notice or the project's error takes its place.
+  // A 403 or 404 means the caller lost the maintainer role or the membership while the page was open. Polling
+  // stops and the role is read again, once per refused request, while the page waits: the notice or the
+  // project's error then takes its place. Should the server still report the role, the refusal shows.
   const lost = error instanceof ApiError && (error.status === 403 || error.status === 404);
+  const [check, setCheck] = useState<{ error: unknown; project: Project } | null>(null);
   useEffect(() => {
-    if (lost) reloadProject({ reopen: true });
-  }, [lost, reloadProject]);
+    if (!lost || check?.error === error) return;
+    setCheck({ error, project });
+    reloadProject();
+  }, [lost, error, check, project, reloadProject]);
   const cancel = useAction();
   const polling = (data?.items ?? []).some(isActiveJob);
   useInterval(reload, POLL_MS, polling && !lost);
-  if (lost) return <Loading />;
+  if (lost && (!check || check.error !== error || check.project === project)) return <Loading />;
 
   return (
     <div>

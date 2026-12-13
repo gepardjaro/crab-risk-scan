@@ -110,7 +110,6 @@ export function Details() {
 function Members() {
   const { project, reloadProject } = useProject();
   const { api, user } = useAuth();
-  const navigate = useNavigate();
   const isAdmin = project.role === "admin";
   const { data, error, loading, reload } = useAsync(() => api.members(project.key), [project.key]);
   const users = useAsync(() => (isAdmin ? api.allUsers() : Promise.resolve([])), [isAdmin]);
@@ -124,9 +123,8 @@ function Members() {
     const target = await action.run(work);
     if (target === undefined) return false;
     // Maintainers who demote or remove themselves can no longer read the member list: reopen the page with
-    // the role read again, which also drops unsaved edits shown in its fields, or leave the project.
+    // the role read again, which also drops unsaved edits shown in its fields.
     if (isAdmin || String(target) !== String(user?.id) || next === "maintainer") reload();
-    else if (next === null) navigate("/projects", { replace: true });
     else reloadProject({ reopen: true });
     return true;
   }
