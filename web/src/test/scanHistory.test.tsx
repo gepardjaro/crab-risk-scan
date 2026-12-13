@@ -8,10 +8,10 @@ import type { ProjectContext } from "../components/Layout";
 import ScanHistory from "../pages/ScanHistory";
 import { MEMBER, fakeClient, jsonResponse } from "./helpers";
 
-function scan(id: number, created_at: string): ScanSummary {
+function scan(id: number, created_at: string, project = "demo"): ScanSummary {
   return {
     id,
-    project: "demo",
+    project,
     revision: null,
     branch: "main",
     source: "upload",
@@ -103,8 +103,6 @@ describe("scan history comparison", () => {
     await turn("Next");
     await turn("Next");
     await box(70);
-    // Picks stay visible while no ticked row is on the page.
-    expect(screen.getByText("2/2 selected: #3, #50")).toBeInTheDocument();
     await compare();
     expect(await screen.findByText("/scans/3/compare?base=50")).toBeInTheDocument();
   });
@@ -141,21 +139,29 @@ describe("scan history comparison", () => {
     expect(await screen.findByText("/scans/3/compare?base=70")).toBeInTheDocument();
   });
 
-  it("clears picks from every page", async () => {
+  it("lists picks from other pages and clears them", async () => {
     renderHistory({ demo: DEMO });
     await tick(3);
     await turn("Next");
     await tick(50);
+    await turn("Next");
+    await box(70);
+    // No ticked row is on this page.
+    const count = screen.getByText("2/2 selected: #3, #50");
+    const focused: (string | null)[] = [];
+    count.addEventListener("focus", () => focused.push(count.textContent));
     await userEvent.click(screen.getByRole("button", { name: "Clear selection" }));
-    expect(screen.getByText("0/2 selected")).toHaveFocus();
+    expect(focused).toEqual(["0/2 selected"]);
+    expect(count).toHaveFocus();
     expect(screen.getByRole("button", { name: "Compare selected" })).toBeDisabled();
+    await turn("Previous");
     expect(await box(50)).not.toBeChecked();
     await turn("Previous");
     expect(await box(3)).not.toBeChecked();
   });
 
   it("starts another project's history on its first page with nothing selected", async () => {
-    renderHistory({ demo: DEMO, other: [[scan(100, "2026-03-03T10:00:00Z")]] });
+    renderHistory({ demo: DEMO, other: [[scan(100, "2026-03-03T10:00:00Z", "other")]] });
     await tick(3);
     await turn("Next");
     await tick(50);

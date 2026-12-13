@@ -1,4 +1,5 @@
 import { useRef, useState } from "react";
+import { flushSync } from "react-dom";
 import { useNavigate } from "react-router";
 import type { ScanSummary } from "../api/types";
 import { useAuth } from "../auth/AuthContext";
@@ -35,8 +36,8 @@ function History() {
   }
 
   function clear() {
-    setSelected([]);
-    // The button leaves with the picks; keyboard focus moves to the selection status.
+    // The button leaves with the picks; keyboard focus moves to the selection status once it reads "0/2 selected".
+    flushSync(() => setSelected([]));
     status.current?.focus();
   }
 
