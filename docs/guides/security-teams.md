@@ -506,7 +506,7 @@ The server keeps each project's scans, findings, exceptions and history. Maintai
 
 ### Compare scans and read history
 
-- `GET /scans/{id}/compare?base={id}` and the WebUI Compare page list new, fixed and unverified findings and count unchanged ones. Uploading this guide's r1 and r2 reports gives the same fixed and unverified findings as step 9. Select both scans on the same Scan history page ([#113](https://github.com/jarhu/crab-risk-scan/issues/113)).
+- `GET /scans/{id}/compare?base={id}` and the WebUI Compare page list new, fixed and unverified findings and count unchanged ones. Uploading this guide's r1 and r2 reports gives the same fixed and unverified findings as step 9. In the WebUI, select both scans on the Scan history page, from one page or from different pages; the newer scan is the head.
 - Both scans must belong to one project, and the server does not require a repository URL: two scans without one match, unlike the CLI. Give every scan a repository URL so that both comparisons agree.
 - Finding history marks a finding `open`, `unverified` or `resolved` per stream; only a scan without errors and with comparable coverage resolves it ([finding history](../api.md#finding-history)). A changed credential key can resolve a credential that is still present ([#195](https://github.com/jarhu/crab-risk-scan/issues/195)).
 

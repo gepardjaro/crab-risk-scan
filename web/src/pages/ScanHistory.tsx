@@ -1,5 +1,6 @@
-import { useState } from "react";
+import { useRef, useState } from "react";
 import { useNavigate } from "react-router";
+import type { ScanSummary } from "../api/types";
 import { useAuth } from "../auth/AuthContext";
 import { useProject } from "../components/Layout";
 import { ScanTable } from "../components/scans";
@@ -8,29 +9,42 @@ import { useAsync } from "../lib/useAsync";
 
 const PAGE_SIZE = 50;
 
+/** Scan history of the current project; another project's history starts on page 1 with nothing selected. */
 export default function ScanHistory() {
+  const { project } = useProject();
+  return <History key={project.key} />;
+}
+
+function History() {
   const { project } = useProject();
   const { api } = useAuth();
   const navigate = useNavigate();
   const [page, setPage] = useState(1);
-  const [selected, setSelected] = useState<(string | number)[]>([]);
+  // Picks keep their summaries: a scan ticked on another page still orders by its creation time.
+  const [selected, setSelected] = useState<ScanSummary[]>([]);
+  const status = useRef<HTMLSpanElement>(null);
   const { data, error, loading } = useAsync(() => api.scans(project.key, { page, page_size: PAGE_SIZE }), [project.key, page]);
+  // The server's history order: newest first, the higher id first within the same second.
+  const ordered = [...selected].sort((a, b) => Date.parse(b.created_at) - Date.parse(a.created_at) || Number(b.id) - Number(a.id));
 
-  function toggle(id: string | number) {
+  function toggle(scan: ScanSummary) {
     setSelected((current) => {
-      if (current.includes(id)) return current.filter((item) => item !== id);
-      return [...current, id].slice(-2);
+      if (current.some((item) => item.id === scan.id)) return current.filter((item) => item.id !== scan.id);
+      return [...current, scan].slice(-2);
     });
   }
 
+  function clear() {
+    setSelected([]);
+    // The button leaves with the picks; keyboard focus moves to the selection status.
+    status.current?.focus();
+  }
+
   function compare() {
-    if (selected.length !== 2 || !data) return;
-    // The newer scan is the head; history is ordered newest first, so order by creation time.
-    const chosen = data.items.filter((scan) => selected.includes(scan.id));
-    const [head, base] = [...chosen].sort((a, b) => b.created_at.localeCompare(a.created_at));
-    const headId = head?.id ?? selected[0];
-    const baseId = base?.id ?? selected[1];
-    navigate(`/scans/${encodeURIComponent(String(headId))}/compare?base=${encodeURIComponent(String(baseId))}`);
+    // The newer scan is the head.
+    const [head, base] = ordered;
+    if (!head || !base) return;
+    navigate(`/scans/${encodeURIComponent(String(head.id))}/compare?base=${encodeURIComponent(String(base.id))}`);
   }
 
   return (
@@ -38,9 +52,15 @@ export default function ScanHistory() {
       <div className="row">
         <h2>Scan history</h2>
         <div className="actions">
-          <span className="muted" aria-live="polite">
+          <span ref={status} tabIndex={-1} className="muted" aria-live="polite" aria-atomic="true">
             {selected.length}/2 selected
+            {ordered.length ? `: ${ordered.map((scan) => `#${scan.id}`).join(", ")}` : null}
           </span>
+          {selected.length ? (
+            <button type="button" className="btn" onClick={clear}>
+              Clear selection
+            </button>
+          ) : null}
           <button type="button" className="btn btn-primary" disabled={selected.length !== 2} onClick={compare}>
             Compare selected
           </button>
