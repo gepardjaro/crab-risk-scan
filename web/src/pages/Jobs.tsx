@@ -73,7 +73,7 @@ export default function Jobs() {
       {notice ? <Notice>{notice}</Notice> : null}
       <ErrorMessage error={error ?? cancel.error} />
       {loading && !data ? <Loading /> : null}
-      {data ? (
+      {data && !lost ? (
         <>
           <p className="muted" aria-live="polite">
             {polling ? "Refreshing every few seconds while jobs are queued or running." : "No active jobs."}

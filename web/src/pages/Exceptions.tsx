@@ -104,7 +104,7 @@ export default function Exceptions() {
           </>
         )
       ) : null}
-      {editing ? (
+      {editing && canMaintain ? (
         <Drawer title="Edit exception" onClose={() => setEditing(null)}>
           <p className="mono small">{editing.fingerprint}</p>
           <TriageForm

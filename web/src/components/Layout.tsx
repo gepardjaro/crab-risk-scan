@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { Link, NavLink, Navigate, Outlet, useLocation, useNavigate, useOutletContext, useParams } from "react-router";
 import type { Project } from "../api/types";
 import { maintains, useAuth } from "../auth/AuthContext";
@@ -151,11 +151,12 @@ export function ProjectLayout() {
       ),
     [visit.id],
   );
-  // The visit on screen, for pages that call reloadProject after awaiting a request.
+  // The visit on screen, for pages that call reloadProject after awaiting a request. Updated during the
+  // commit, so no request that settles after a navigation sees the previous visit.
   const shown = useRef(visit);
-  useEffect(() => {
+  useLayoutEffect(() => {
     shown.current = visit;
-  });
+  }, [visit]);
   const reloadProject = useCallback(
     (options?: { reopen?: boolean }) => {
       const now = shown.current;

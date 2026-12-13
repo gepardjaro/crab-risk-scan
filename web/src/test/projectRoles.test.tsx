@@ -55,8 +55,8 @@ function fakeServer(role: Role, jobs: Job[] = []) {
         return jsonResponse({ windows: { critical: 7 } });
       case "GET /api/v1/projects/demo/jobs":
         return maintainer() && !state.refuseJobs ? jsonResponse({ items: jobs, total: jobs.length }) : forbidden();
-      case "GET /api/v1/projects/demo/scans":
-        return jsonResponse({ items: [], total: 0 });
+      case "GET /api/v1/projects/demo/exceptions":
+        return jsonResponse({ items: [{ fingerprint: "e".repeat(64), status: "accepted", reason: "Synthetic example", reviewer: "lead", updated_at: "2026-12-01T10:00:00Z" }], total: 1 });
       case "GET /api/v1/projects/demo/schedules":
         return maintainer() ? jsonResponse({ items: [], total: 0 }) : forbidden();
       case "GET /api/v1/projects/demo/members":
@@ -244,12 +244,15 @@ describe("the project role", () => {
     const own = await screen.findByLabelText("Role for lead");
     const release = api.hold(/^PUT \/api\/v1\/projects\/demo\/members\/3$/);
     await userEvent.selectOptions(own, "viewer");
-    await userEvent.click(screen.getByRole("link", { name: "Scans" }));
-    expect(await screen.findByText("No scans yet.")).toBeInTheDocument();
+    await userEvent.click(screen.getByRole("link", { name: "Exceptions" }));
+    await userEvent.click(await screen.findByRole("button", { name: "Edit" }));
+    expect(screen.getByRole("dialog", { name: "Edit exception" })).toBeInTheDocument();
     await release();
     await waitFor(() => expect(tabs()).toEqual(["Overview", "Scans", "Exceptions", "Settings"]));
-    expect(screen.getByText("No scans yet.")).toBeInTheDocument();
-    expect(count(api.requests(), "GET /api/v1/projects/demo/scans")).toBe(1);
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Edit" })).not.toBeInTheDocument();
+    expect(screen.getByText("Synthetic example")).toBeInTheDocument();
+    expect(count(api.requests(), "GET /api/v1/projects/demo/exceptions")).toBe(1);
     expect(count(api.requests(), "GET /api/v1/projects/demo/members")).toBe(1);
     expect(screen.queryByRole("alert")).not.toBeInTheDocument();
   });
@@ -306,6 +309,8 @@ describe("the jobs page", () => {
     api.state.refuseJobs = true;
     await act(() => vi.advanceTimersByTimeAsync(3000));
     expect(await screen.findByRole("alert")).toHaveTextContent("requires the maintainer role");
+    expect(screen.queryByText("#5")).not.toBeInTheDocument();
+    expect(screen.queryByText(/^Refreshing every few seconds/)).not.toBeInTheDocument();
     const polls = count(api.requests(), "GET /api/v1/projects/demo/jobs");
     await act(() => vi.advanceTimersByTimeAsync(12000));
     expect(count(api.requests(), "GET /api/v1/projects/demo/jobs")).toBe(polls);
