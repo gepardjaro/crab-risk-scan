@@ -128,7 +128,7 @@ medium,CRAB-PY-001,client.py,4,1fa5a64d0eca8a0447b10388e384d006823f4c3cf7d7ac189
 |---|---|
 | `path`, `line` | Relative to the scanned folder, here `app`. SARIF (Static Analysis Results Interchange Format, the report format GitHub code scanning reads) uses the same base in `artifactLocation.uri`, and the CSV and Markdown reports show the same location. |
 | `byte_offset`, `end_byte_offset` | The span of the flagged code in UTF-8 bytes, counted from the start of the reported line (`end_byte_offset` from the start of `end_line` when the code spans lines). Here bytes 10 to 42 of line 4 are `ssl._create_unverified_context()`. |
-| `producer`, `rule_pack`, `rule` | Who reported it, and with which rules. `rule_pack` names the rule set behind the finding: `crab` with `pinch-v1` is a built-in check; engine findings name the engine, such as `bandit`, and its rule pack. For Trivy the rule pack is the advisory database date, such as `trivy-db@2026-12-09` (step 6). Look the rule up in the [rule catalog](../detection-rules.md#crab-native-source-checks), which also says what the rule cannot establish: `CRAB-PY-001` matches the call by name and does not prove that the context is used for a connection. |
+| `producer`, `rule_pack`, `rule` | Who reported it, and with which rules. `rule_pack` names the rule set behind the finding: `crab` with `pinch-v1` is a built-in check; engine findings name the engine, such as `bandit`, and its rule pack. For Trivy the rule pack includes the advisory database date when available (step 6). Look the rule up in the [rule catalog](../detection-rules.md#crab-native-source-checks), which also says what the rule cannot establish: `CRAB-PY-001` matches the call by name and does not prove that the context is used for a connection. |
 | `kind` | `review` asks a person to look at the code; `vulnerability` comes from advisories and engine rules |
 | `category`, `cwe` | The area (`sast`, `secrets`, `iac`, `sca`, `container`) and the weakness as a CWE (Common Weakness Enumeration) ID |
 | `fingerprint` | The finding's identity across scans. It survives unrelated line changes. SARIF carries it as `partialFingerprints["crab/v2"]`; exceptions and comparisons use it. |
@@ -164,13 +164,13 @@ A rescan is **comparable** when both scans agree on the following points. CRAB c
 
 - the `--repository` URL and the folder name;
 - the CRAB version string recorded in the report. It gains `+osvfix.1` when OSV results were imported, so running OSV in only one of the two scans makes the built-in findings `unverified` too;
-- for each engine, the same engine having run and completed, with the same version and the same rule pack. For Trivy the rule pack includes the database date, to the day;
+- for each engine, the same engine having run and completed, with the same version and the same rule pack. For Trivy the rule pack includes the database date, to the day. When the baseline records a target count, the rescan must cover at least as many targets.
 - no scan error from that engine, and for the built-in checks, no parser that was missing or only partly used.
 
 Keep these equal yourself, because CRAB cannot detect a difference:
 
-- the CRAB commit or scanner image digest. Every commit since v0.3.2 reports 0.3.2, and the rule packs that ship with CRAB do not change their name;
-- the OSV database contents, because the rule pack is only `osv-offline` or `osv-online`;
+- the CRAB commit or scanner image digest. Different commits can report the same version and rule pack.
+- the OSV database contents. The rule pack identifies the scan mode and coverage revision.
 - a Trivy database updated on the same day.
 
 A rescan with a different CRAB commit or OSV database can still list a finding as `fixed` that was not corrected.
@@ -345,6 +345,8 @@ osv: updated 1/1 ecosystems (PyPI)
 trivy	complete	trivy-db@2026-12-09
 osv	complete	osv-offline
 ```
+
+The example above shows the output at the revision tested for this guide. Current filesystem scans use [updated rule packs](../integrations.md#engines) such as `trivy-db-v2@2026-12-09` and `osv-offline-v2`.
 
 The scan completes and exits 1, because the advisory databases list vulnerabilities for this version of `requests`; the number changes as the advisories change, and the Trivy rule pack records the database date. The cache held 3.4 GB afterwards. Keep it outside the repository: CRAB refuses a cache inside the scanned folder. Pass the same `--cache-dir` to every scan, and refresh it with `db update` as often as your policy requires. See [offline databases in CI](../ci.md#offline-databases-in-ci) and [offline databases](../integrations.md#offline-databases).
 

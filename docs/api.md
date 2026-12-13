@@ -13,7 +13,7 @@ List endpoints return `{"items": [...], "total": n}` and accept `page` (default 
 | 409 | Conflict: duplicate name, last admin, job not held by this worker, job already finished, job cancelled, upload ID reused for a different report |
 | 413 | Request body, report or SBOM larger than 32 MiB |
 | 422 | Validation failure |
-| 429 | Sign-in temporarily locked for the account or the client address; see `Retry-After` |
+| 429 | Sign-in temporarily locked for the account, for the account from this client address, or for the client address; see `Retry-After` |
 | 503 | Password hashing is saturated (sign-in, user creation, password change); see `Retry-After` |
 | 501 | Report format needs an optional dependency that is not installed |
 

@@ -900,7 +900,7 @@ def build_psscriptanalyzer(ctx):
 
 def build_trivy(ctx):
     return [Command([str(ctx.executable), "filesystem", *_trivy_common(ctx), "--pkg-types", "library",
-                     str(ctx.target)])]
+                     "--include-dev-deps", str(ctx.target)])]
 
 
 def build_trivy_image(ctx):
@@ -915,8 +915,9 @@ def build_trivy_image(ctx):
 def build_osv(ctx):
     config = ctx.work.cwd / "osv-scanner.toml"
     config.write_text("", encoding="utf-8")
-    argv = [str(ctx.executable), "scan", "source", "--recursive", "--format", "json",
-            "--output-file", str(ctx.report), "--config", str(config)]
+    # Include clean lockfiles in the comparison scope, even when a checkout ignores them.
+    argv = [str(ctx.executable), "scan", "source", "--recursive", "--no-ignore", "--all-packages",
+            "--format", "json", "--output-file", str(ctx.report), "--config", str(config)]
     if ctx.offline:
         argv += ["--offline-vulnerabilities", "--no-resolve"]
     return [Command(argv + [str(ctx.target)])]
@@ -993,15 +994,15 @@ REGISTRY = {
                       lambda files, options: checkov_frameworks(files, online=not options.offline)),
     "shellcheck": Engine("shellcheck", "shellcheck", "shellcheck", "crab-shellcheck-v2", build_shellcheck,
                          exit_shellcheck, lambda files, options: bool(_shellcheck_files(files))),
-    "psscriptanalyzer": Engine("psscriptanalyzer", "psscriptanalyzer", "psscriptanalyzer", "crab-pssa-v1",
+    "psscriptanalyzer": Engine("psscriptanalyzer", "psscriptanalyzer", "psscriptanalyzer", "crab-pssa-v2",
                                build_psscriptanalyzer, exit_zero,
                                lambda files, options: bool(_powershell_files(files)), env_psscriptanalyzer,
                                {PSSA_POLICY_EXIT: "execution_policy"}),
-    "trivy": Engine("trivy", "trivy", "trivy", "trivy-db", build_trivy, exit_zero,
+    "trivy": Engine("trivy", "trivy", "trivy", "trivy-db-v2", build_trivy, exit_zero,
                     lambda files, options: bool(ecosystems(files))),
     "trivy-image": Engine("trivy-image", "trivy-image", "trivy", "trivy-db", build_trivy_image, exit_zero,
                           lambda files, options: bool(options.image)),
-    "osv-scanner": Engine("osv-scanner", "osv", "osv-scanner", "osv-offline", build_osv, exit_osv,
+    "osv-scanner": Engine("osv-scanner", "osv", "osv-scanner", "osv-offline-v2", build_osv, exit_osv,
                           lambda files, options: bool(ecosystems(files)), env_osv),
 }
 
@@ -1053,14 +1054,14 @@ def tool_version(tool, executable, *, target=None, cache_dir=None, module_manife
     return _first_version(probe([str(executable), *command], target=target, guard=guard))
 
 
-def trivy_rule_pack(executable, cache_dir, target, guard=None):
+def trivy_rule_pack(executable, cache_dir, target, pack, guard=None):
     text = probe([str(executable), "version", "--format", "json", "--cache-dir", str(cache_dir / "trivy")],
                  target=target, guard=guard)
     try:
         updated = json.loads(text)["VulnerabilityDB"]["UpdatedAt"][:10]
-        return token("trivy-db@" + updated) if re.fullmatch(r"\d{4}-\d{2}-\d{2}", updated) else "trivy-db"
+        return token(f"{pack}@{updated}") if re.fullmatch(r"\d{4}-\d{2}-\d{2}", updated) else pack
     except (TypeError, KeyError, ValueError):
-        return "trivy-db"
+        return pack
 
 
 def trivy_database_present(cache_dir):
@@ -1166,12 +1167,13 @@ def _prepare(engine, options, target, files, cache_dir, module_manifest=None, *,
         if options.offline and not trivy_database_present(cache_dir):
             return dict(meta, status="failed", reason="database_missing"), None
         try:
-            meta["rule_pack"] = trivy_rule_pack(executable, cache_dir, target, guard=guard)
+            meta["rule_pack"] = trivy_rule_pack(executable, cache_dir, target, engine.rule_pack, guard=guard)
         except integrity.IntegrityError as exc:
             print(f"crab-risk-scan: {exc}", file=sys.stderr)
             return dict(meta, status="failed", reason=exc.reason), None
     if engine.name == "osv-scanner":
-        meta["rule_pack"] = "osv-offline" if options.offline else "osv-online"
+        if not options.offline:
+            meta["rule_pack"] = "osv-online-v2"
         if options.offline and not osv_database_present(cache_dir, files):
             return dict(meta, status="failed", reason="database_missing"), None
     return meta, Launch(executable, module_manifest, guard)

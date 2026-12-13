@@ -284,11 +284,13 @@ class CommandTests(Folder):
         self.assertEqual(argv[argv.index("--cache-dir") + 1], str(ctx.cache_dir / "trivy"))
         for flag in ("--skip-db-update", "--skip-java-db-update", "--offline-scan", "--skip-version-check"):
             self.assertIn(flag, argv)
+        self.assertIn("--include-dev-deps", argv)
         self.assertEqual(argv[argv.index("--pkg-types") + 1], "library")
         self.assertEqual(argv[argv.index("--scanners") + 1], "vuln")
         self.assertTrue(Path(argv[argv.index("--config") + 1]).is_relative_to(ctx.work.cwd))
         self.assertTrue(Path(argv[argv.index("--ignorefile") + 1]).is_relative_to(ctx.work.cwd))
         online = self.build("trivy", offline=False)[1][0].argv
+        self.assertIn("--include-dev-deps", online)
         self.assertNotIn("--skip-db-update", online)
         self.assertNotIn("--offline-scan", online)
 
@@ -296,6 +298,7 @@ class CommandTests(Folder):
         ctx, (command,) = self.build("trivy-image", image="registry.example/app:1")
         argv = command.argv
         self.assertEqual(argv[1], "image")
+        self.assertNotIn("--include-dev-deps", argv)
         self.assertEqual(argv[-2:], ["--", "registry.example/app:1"])
         self.assertEqual(argv[argv.index("--image-src") + 1], "docker,containerd,podman")
         self.assertEqual(argv[argv.index("--pkg-types") + 1], "os,library")
@@ -306,6 +309,11 @@ class CommandTests(Folder):
         self.assertEqual(argv[1:3], ["scan", "source"])
         self.assertIn("--offline-vulnerabilities", argv)
         self.assertIn("--no-resolve", argv)
+        online = self.build("osv-scanner", offline=False)[1][0].argv
+        for flag in ("--all-packages", "--no-ignore"):
+            with self.subTest(flag=flag):
+                self.assertIn(flag, argv)
+                self.assertIn(flag, online)
         self.assertTrue(Path(argv[argv.index("--config") + 1]).is_relative_to(ctx.work.cwd))
         env = engines.REGISTRY["osv-scanner"].env(ctx)
         self.assertEqual(env["OSV_SCANNER_LOCAL_DB_CACHE_DIRECTORY"], str(ctx.cache_dir / "osv"))

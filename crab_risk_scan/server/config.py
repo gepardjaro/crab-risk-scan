@@ -97,6 +97,7 @@ class Settings:
     scheduler: bool = True
     scheduler_interval: float = 30.0
     login_max_failures: int = 5
+    login_max_failures_per_account: int = 20
     login_max_failures_per_client: int = 100
     login_lockout_seconds: int = 900
     password_hash_concurrency: int = 4
@@ -121,6 +122,7 @@ class Settings:
             max_attempts=_number(environ, "CRAB_JOB_MAX_ATTEMPTS", 3, int, 1),
             scheduler=_flag(environ, "CRAB_SCHEDULER", True),
             scheduler_interval=_number(environ, "CRAB_SCHEDULER_INTERVAL", 30.0, float, 1),
+            login_max_failures_per_account=_number(environ, "CRAB_LOGIN_MAX_FAILURES_PER_ACCOUNT", 20, int, 1),
             login_max_failures_per_client=_number(environ, "CRAB_LOGIN_MAX_FAILURES_PER_CLIENT", 100, int, 0),
             password_hash_concurrency=_number(environ, "CRAB_PASSWORD_HASH_CONCURRENCY", 4, int, 1),
             api_docs=_flag(environ, "CRAB_API_DOCS", False),

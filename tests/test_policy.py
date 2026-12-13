@@ -309,6 +309,60 @@ class EvaluationTests(unittest.TestCase):
                 head = {} if coverage is None else {"container_coverage": coverage}
                 self.assertEqual(dockerfile_unevaluated_rules(head), expected)
 
+    def test_pssa_does_not_close_findings_from_the_old_recursive_walk(self):
+        producer = "psscriptanalyzer"
+        rule = "PSAvoidUsingInvokeExpression"
+        (self.root / "example.ps1").write_text("Invoke-Expression $x\n")
+        rows = [{"RuleName": rule, "ScriptPath": "example.ps1", "Severity": "Warning",
+                 "Extent": {"StartLineNumber": 1, "EndLineNumber": 1, "StartColumnNumber": 1, "EndColumnNumber": 21}}]
+        old = {"origin": "engine", "status": "complete", "version": "1.24.0", "rule_pack": "crab-pssa-v1"}
+        self.inputs = [(producer, self.save("ps.json", rows), old)]
+        base = self.save("base.json", self.run_collect(repository=REPOSITORY))
+        current = dict(old, rule_pack=engines.REGISTRY[producer].rule_pack)
+        self.inputs = [(producer, self.save("ps.json", []), current)]
+        comparison = self.run_collect(new_since=base, repository=REPOSITORY)["comparison"]
+        self.assertEqual([f["rule"] for f in comparison["unverified"] if f["producer"] == producer], [rule])
+        self.assertFalse([f for f in comparison["fixed"] if f["producer"] == producer])
+
+    def test_osv_fix_requires_coverage_of_distinct_lockfiles(self):
+        def source(path, version, vulnerable=False):
+            row = {"package": {"name": "widget", "version": version, "ecosystem": "npm"}}
+            if vulnerable:
+                row["vulnerabilities"] = [{"id": "CVE-2099-0001"}]
+            return {"source": {"type": "lockfile", "path": path}, "packages": [row]}
+
+        engine = {"origin": "engine", "status": "complete", "version": "2.7.1",
+                  "rule_pack": engines.REGISTRY["osv-scanner"].rule_pack}
+        clean = source("tools/package-lock.json", "2.0.0")
+        affected = source("package-lock.json", "1.0.0", vulnerable=True)
+        self.inputs = [("osv", self.save("osv.json", {"results": [affected, clean]}), engine)]
+        before = self.run_collect(repository=REPOSITORY)
+        self.assertEqual(before["imports"][0]["targets"], 2)
+        base = self.save("base.json", before)
+
+        self.save("osv.json", {"results": [source("package-lock.json", "2.0.0"), clean]})
+        head = self.run_collect(new_since=base, repository=REPOSITORY)
+        self.assertEqual(head["imports"][0]["targets"], 2)
+        self.assertFalse([f for f in head["findings"] if f["producer"] == "osv"])
+        self.assertEqual([f["rule"] for f in head["comparison"]["fixed"]], ["CVE-2099-0001"])
+        self.assertFalse(head["comparison"]["unverified"])
+
+        # Older OSV runs counted only sources with advisories.
+        before["imports"][0].update(rule_pack="osv-offline", targets=1)
+        old = self.save("old.json", before)
+        comparison = self.run_collect(new_since=old, repository=REPOSITORY)["comparison"]
+        self.assertFalse(comparison["fixed"])
+        self.assertEqual([f["rule"] for f in comparison["unverified"]], ["CVE-2099-0001"])
+
+        # Neither an unversioned package nor a duplicate of the clean source proves a fix.
+        for replacement in (source("package-lock.json", ""), source("./tools/package-lock.json", "2.0.0")):
+            with self.subTest(replacement=replacement):
+                self.save("osv.json", {"results": [replacement, clean]})
+                head = self.run_collect(new_since=base, repository=REPOSITORY)
+                self.assertEqual(head["imports"][0]["targets"], 1)
+                self.assertFalse(head["comparison"]["fixed"])
+                self.assertEqual([f["rule"] for f in head["comparison"]["unverified"]], ["CVE-2099-0001"])
+
     def test_checkov_fix_requires_evidence_for_the_same_framework(self):
         def block(framework, failed):
             return {"check_type": framework, "results": {"failed_checks": failed},

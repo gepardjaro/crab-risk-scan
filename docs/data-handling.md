@@ -24,7 +24,7 @@ Notes:
 - **Server jobs never run online.** Job options accept only `engines`, `sbom` and `fail_on`, and the worker never passes `--online`.
 - **Online Trivy image scans.** An offline `trivy-image` scan reads the image from the local Docker, containerd or Podman store. `--online --image REF` drops that restriction, so Trivy can pull the image from its registry.
 - **Online Checkov and Helm.** With `--online`, Checkov also renders Helm charts with `helm template --dependency-update`, which downloads chart dependencies from the repositories the chart names and writes them into the target.
-- **Proxy variables.** Without a policy, CRAB's own connections honour `HTTP_PROXY`, `HTTPS_PROXY` and `NO_PROXY` from the environment, so whoever sets the environment can redirect them through a proxy. Under a policy, CRAB connects directly ([enforcement](network.md#enforcement)).
+- **Proxy variables.** Plain HTTP worker requests and CI uploads to loopback addresses bypass proxies. Without a policy, other CRAB connections honour `HTTP_PROXY`, `HTTPS_PROXY` and `NO_PROXY` from the environment, so whoever sets the environment can redirect them through a proxy. Under a policy, CRAB connects directly ([enforcement](network.md#enforcement)).
 - **`CRAB_CREDENTIAL_KEY`** is a local input of the scan and the worker's scan subprocess. CRAB uses it to compute credential fingerprints and never sends it.
 
 ### GitHub Action
@@ -83,7 +83,7 @@ Never included: source fragments, secret values and tokens. CRAB does not read t
 | Analysis preview and output | Redacted source excerpts (preview); model answers (output) | New file, 0600 on POSIX | Keep both private |
 | ChatGPT token store | Tokens of the signed-in account | Owner-only folder, or DPAPI on Windows ([locations](analysis-providers.md#chatgpt-plan-sign-in-with-chatgpt)) | Sign out when no longer needed |
 | Server database and volumes | See [what runs where](guides/system-owners.md#what-runs-where) | New SQLite folders 0700 and database files 0600 on POSIX; link checks ([SQLite data directory](server.md#sqlite-data-directory)) | Define retention and deletion |
-| Server: `findings`, `finding_history`, `exceptions`, `workers`, `login_failures` tables | Finding fields above, their history, exception reviewers and reasons, worker names, user names and client addresses of failed sign-ins | — | Included in backups |
+| Server: `findings`, `finding_history`, `exceptions`, `workers`, `login_failures` tables | Finding fields above, their history, exception reviewers and reasons, worker names, user names and client addresses of failed sign-ins, and SHA-256 digests of name and address pairs, which can be linked back to them | — | Included in backups |
 | Server access log | Uvicorn writes client addresses and request paths to stdout, where the Docker log driver keeps them | — | Configure the log driver's rotation |
 | CI artifacts, code scanning alerts, job summaries and caches | Everything the CI publication channels carry | — | They follow the CI platform's visibility and retention settings |
 
