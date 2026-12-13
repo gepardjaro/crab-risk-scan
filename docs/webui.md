@@ -41,7 +41,7 @@ A dependency advisory from a scan run with `--dependency-graph` or `--derive-dep
 
 A Python dependency advisory from a scan run with `--advisory-symbols` has a "Reachability" section: "Observed call", "No observed direct call from application code in the analyzed scope" (with the note that calls made by other dependencies are not analyzed) or "Unknown"; the analyzed scope and number of Python files; the metadata source, date and advisories; the affected symbols; observed call locations as `path:line:column`; and the reasons as sentences (an unknown reason is shown as received). When the finding's dependency paths show the package only behind another component, a note says the package is transitive. The section is evidence for ordering work, not proof of unreachability ([dependency reachability](reporting.md#dependency-reachability-python)).
 
-A previous **keyed** credential can appear resolved when the next scanner lacks the same key, even though the credential is still present. Check the [triage limitations](server.md#triage-and-reports) before closing it.
+The earlier credential stays unverified when the same producer still reports credentials and key continuity is uncertain. Check the [triage limitations](server.md#triage-and-reports) before closing it.
 
 ## Roles
 

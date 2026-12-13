@@ -332,7 +332,7 @@ exit 0
 `<fingerprint>` differs on every run, because the keyed fingerprint is an HMAC over the flagged line with the generated key. The scan still exits 1 because it ran without the exception; the gate with the exception passes. A keyed fingerprint changes with the key, so:
 
 - Use one key for every scanner of a project and keep it in a secret store ([CI usage](../ci.md#usage)). Never commit it or reuse a published one. On the self-hosted server, all workers of a deployment share one key and apply it to every project they serve, so every CI runner that uploads to any project on that server needs that key too. Separate keys per project need separate server deployments ([workers](../server.md#workers)).
-- After a key is lost or rotated, review the credential exceptions again and take a new baseline. A comparison between scans with different keys can list a credential that is still present as fixed ([#195](https://github.com/jarhu/crab-risk-scan/issues/195)).
+- After a key is lost or rotated, review the credential exceptions again and take a new baseline. When the same producer still reports credentials, a key change leaves earlier occurrences unverified ([#195](https://github.com/jarhu/crab-risk-scan/issues/195)).
 - A placeholder or test value needs the same review as a real credential: a pattern match does not validate a credential, and an exception does not rotate one.
 
 ### 9. Apply the fix and compare scans

@@ -10,7 +10,7 @@ from . import __version__, enrich, image_comparison, ownership as owners
 from . import dockerfile_build, image_secrets, rendered_compose, runtime_bench
 from .compose import unevaluated_rules
 from .image_provenance import ORIGINS
-from .evidence import CATEGORIES, INVALID, LEVELS, exception_eligible, fingerprint, load_json, purl_key, text, token
+from .evidence import CATEGORIES, INVALID, LEVELS, credential, exception_eligible, fingerprint, load_json, purl_key, text, token
 from .triage import groups, relink, relink_image
 
 POLICY_LIMIT = 1024 * 1024
@@ -260,8 +260,18 @@ def builtin_unevaluated(head):
             .get("reasons", []))
 
 
+def credential_producers(report):
+    """Whether every credential from each producer has a keyed identity."""
+    result = {}
+    for hit in report.get("findings", ()):
+        if credential(hit):
+            producer = hit["producer"]
+            result[producer] = result.get(producer, True) and exception_eligible(hit)
+    return result
+
+
 def comparable_scopes(base, head):
-    """Comparable (producer, framework) pairs; only Checkov subdivides by framework."""
+    """Producer/framework scopes plus an independent credential identity scope per producer."""
     if (not same_target(base, head)
             or (head.get("policy", {}).get("disabled_findings") and "disabled_rules" not in head["policy"])
             or any(not e.get("producer") and not e.get("path") for e in head["errors"])):
@@ -286,6 +296,15 @@ def comparable_scopes(base, head):
                                if row["status"] == "complete")
             else:
                 covered.add((producer, None))
+    # Absence can still be established when the producer found no credentials at all.
+    marker = base.get("credential_key_id")
+    same_key = bool(marker and marker == head.get("credential_key_id"))
+    producers = credential_producers(head) if "findings" in head else head.get("credential_producers")
+    # Older stored history subsets do not record whether credentials were present.
+    if producers is not None:
+        comparable_credentials = {producer for producer, _ in covered
+                                  if producer not in producers or (same_key and producers[producer])}
+        covered.update((producer, "credential_identity") for producer in comparable_credentials)
     return covered
 
 
@@ -296,6 +315,8 @@ def stable_ids(findings):
 def verified_absence(finding, covered, stable, disabled):
     producer = finding["producer"]
     scope = (producer, finding.get("framework") if producer == "checkov" else None)
+    if credential(finding) and (producer, "credential_identity") not in covered:
+        return False
     return (finding["fingerprint"] in stable and scope in covered and finding["rule"] != LICENSE_RULE
             and finding["category"] != "container" and finding.get("framework") != "compose-rendered"
             and not (producer == "crab" and finding["rule"].startswith("CRAB-IMGREF-"))
