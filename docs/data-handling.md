@@ -2,7 +2,7 @@
 
 This page lists what each CRAB operation sends over the network, where it goes, which credential it uses, which report fields reveal metadata and what stays on disk. A default scan opens no connection of its own: engines run with their offline flags, and everything a CI job publishes goes through the CI system ([standalone and connected modes](ci.md#standalone-and-connected-modes)). Each row is short and links to the page that owns the details. The [network policy](network.md) restricts or refuses the connections that CRAB itself opens.
 
-> **Verified revision.** The commands on this page were checked on 11 December 2026 against commit [`ab84458962de6b4b8348a3b35a30b7c626281975`](https://github.com/jarhu/crab-risk-scan/commit/ab84458962de6b4b8348a3b35a30b7c626281975) (CRAB 0.3.2 plus unreleased changes), installed from source on Linux with no engines. The [isolated scan](#isolated-scan) ran under `unshare -rn` (no network) with an offline policy and `--engines none`, and `--online` was refused. The [approved upload](#approved-server-upload) ran against a stub server on `127.0.0.1` with a restricted policy, and again with an offline policy. The `docker run` form ran with a test image that holds CRAB from source and no engines, not with the scanner image. A live GitHub workflow and real engines were not run: the [GitHub Actions example](#github-actions-without-sarif-or-artifacts) was checked only against the text of `action.yml` at that commit and at `v0.3.2`.
+> **Verified revision.** The commands on this page were checked on 11 December 2026 against commit [`ab84458962de6b4b8348a3b35a30b7c626281975`](https://github.com/jarhu/crab-risk-scan/commit/ab84458962de6b4b8348a3b35a30b7c626281975) (CRAB 0.3.2 plus unreleased changes), installed from source on Linux with no engines. The offline policy refused `--online`. The updated container command below was not part of that run. The [approved upload](#approved-server-upload) ran against a stub server on `127.0.0.1` with a restricted policy, and again with an offline policy. The `docker run` form ran with a test image that holds CRAB from source and no engines, not with the scanner image. A live GitHub workflow and real engines were not run: the [GitHub Actions example](#github-actions-without-sarif-or-artifacts) was checked only against the text of `action.yml` at that commit and at `v0.3.2`.
 
 ## What leaves the scan environment
 
@@ -122,23 +122,19 @@ An offline policy:
 {"version": 1, "mode": "offline"}
 ```
 
-Save it outside the checkout, for example as `~/crab/offline.json`, and run from outside the checkout. This needs a CRAB built after `v0.3.2`:
+Save it as `$HOME/crab/offline.json` outside the checkout. Use a [scanner image](ci.md#scanner-image) built after `v0.3.2` and run the following from the checkout root. Create the output folder first so your account can write to it. This example runs the built-in checks. For external engines, prepare a trusted database cache and mount it separately.
 
 ```sh
-unshare -rn crab-risk-scan scan ./app --network-policy ~/crab/offline.json --output-dir ~/crab/results
+mkdir -p "$HOME/crab-results"
+docker run --rm --network none --cap-drop ALL --security-opt no-new-privileges --user "$(id -u):$(id -g)" -e HOME=/tmp \
+  -v "$PWD:/work:ro" -v "$HOME/crab-results:/out" -v "$HOME/crab/offline.json:/offline.json:ro" \
+  crab-risk-scan scan /work --engines none --network-policy /offline.json --output-dir /out
 echo $?
 ```
 
-`unshare -rn` runs the scan in a new network namespace with no network, where Linux allows unprivileged user namespaces. The exit status follows the policy: 0 passed, 1 failed, 2 incomplete. In the verified run, the demo fixture with `--engines none` exited 1 and wrote five report files. With `--online` added, CRAB exits 2 with `--online is refused by the network policy`.
+Exit 0 means the policy passed, 1 means it failed and 2 means the scan was incomplete. Docker disables external networking even for processes outside CRAB's policy controls.
 
-With the scanner image, `--network none` gives the same isolation ([scanner image](ci.md#scanner-image)). Create the two host folders first: Docker creates missing ones as root, and the container, which runs under your uid, then cannot write the results. This form ran with a test image, not the scanner image:
-
-```sh
-mkdir -p "$HOME/crab-results" "$HOME/crab-cache"
-docker run --rm --network none --cap-drop ALL --security-opt no-new-privileges --user "$(id -u):$(id -g)" -e HOME=/tmp \
-  -v "$PWD:/work:ro" -v "$HOME/crab-results:/out" -v "$HOME/crab-cache:/cache" \
-  crab-risk-scan ci . --output-dir /out --cache-dir /cache
-```
+Unprivileged `unshare -rn` is unsupported. In a user namespace, root-owned directories can appear to belong to the overflow UID (usually 65534). CRAB refuses to trust the system policy path even when the file is absent. Use isolation that preserves the ownership of the system policy and its parent directories.
 
 ### Approved server upload
 
