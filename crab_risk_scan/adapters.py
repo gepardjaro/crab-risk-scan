@@ -143,6 +143,16 @@ def _opengrep_flow(trace, root):
 def opengrep(doc, root):
     errors = array(doc["errors"])
     result = ImportResult(version=token(doc["version"]), partial=bool(errors))
+    skipped = array(mapping(doc.get("paths", {})).get("skipped", []))
+    if skipped:
+        from .engines import rule_pack_suffixes
+        suffixes = rule_pack_suffixes()
+        for row in skipped:
+            path = Path(mapping(row)["path"])
+            if path.suffix.lower() in suffixes or path.name in suffixes:
+                result.partial = True
+                result.partial_reason = "opengrep_skipped_target"
+                break
     # Only export the known diagnostic from the bundled interfile rule. Producer
     # messages can contain arbitrary repository text, even in a saved report.
     for error in errors:
