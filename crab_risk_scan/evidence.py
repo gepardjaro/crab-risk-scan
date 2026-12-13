@@ -351,6 +351,12 @@ def credential_key():
     return "invalid", None
 
 
+def credential_key_id():
+    """Domain-separated public comparison marker, independent of source material."""
+    _, key = credential_key()
+    return hmac.digest(key, b"crab-risk-scan/credential-key-id/v1", "sha256").hex() if key else None
+
+
 def credential_identity_summary(findings):
     """Report-level note on credential findings that carry no credential identity.
 

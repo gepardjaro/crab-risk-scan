@@ -1,3 +1,6 @@
+// Offline Trivy and OSV scans need a trusted database cache outside the checkout.
+// On a cold runner, populate CRAB_CACHE_DIR before this job on a connected run.
+// The mounted cache starts empty even with a prefetched image. Missing databases cause exit 2.
 // CRAB scan and gate for Jenkins.
 //
 // Requires the Docker Pipeline plugin and a Linux agent with Docker. The Warnings Next Generation

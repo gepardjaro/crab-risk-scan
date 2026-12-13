@@ -3,6 +3,7 @@ import argparse
 import hashlib
 import importlib.util
 import os
+import re
 import stat
 import sys
 from contextlib import closing
@@ -249,7 +250,14 @@ def scan(root, *, grammar=None, strict=False, compose=None, images=None, discove
                         if family:
                             _record(parsers[family], 0, ["size_limit"])
                         continue
-                    source = raw.decode("utf-8-sig")
+                    if scope is None and check is python_tls:
+                        # Only the parser decides whether a first/second-line cookie is effective.
+                        # Retain the existing UnicodeDecodeError diagnostic for undecorated files.
+                        lines = raw.split(b"\n", 2)[:2]
+                        declared = any(re.match(rb"^[ \t\f]*#.*?coding[:=][ \t]*[-\w.]+", line) for line in lines)
+                        source = raw if declared else raw.decode("utf-8-sig")
+                    else:
+                        source = raw.decode("utf-8-sig")
                     if scope:
                         if scope == "dockerfile":
                             hits, reasons = inspect_dockerfile(source)
