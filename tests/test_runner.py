@@ -542,6 +542,11 @@ class CommandLine(unittest.TestCase):
                                "--token", TOKEN)
         self.assertEqual(insecure.returncode, 2)
         self.assertIn("must use https", insecure.stderr)
+        subdomain = self.run_ci("examples/demo", "--server", "http://ci.localhost", "--project", "p",
+                                "--token", TOKEN)
+        self.assertEqual(subdomain.returncode, 2)
+        self.assertIn("must use https", subdomain.stderr)
+        self.assertNotIn(TOKEN, subdomain.stderr)
 
     def test_ci_scan_of_a_subdirectory_checks_links_elsewhere_in_the_checkout(self):
         # The whole checkout is untrusted in CI: --cache-dir and --keep-raw are both refused when they pass
