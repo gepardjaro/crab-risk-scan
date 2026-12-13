@@ -6,9 +6,13 @@ The [original phases 1–4](https://github.com/jarhu/crab-risk-scan/blob/c9aee35
 
 ## CLI migration
 
+Schema 3 adds optional `policy.unknown_below_threshold`. Update strict readers before ingesting reports with unscored findings and an explicit severity cutoff.
+
 `ci --server http://x.localhost` now exits 2 before scanning because a resolver may send subdomains of `localhost` to DNS. Use HTTPS for those names. For local plain HTTP use `localhost`, `127.0.0.1` or `[::1]`. CI uploads and worker requests to those plain HTTP endpoints now bypass proxies. An active network policy still requires an explicitly allowed numeric loopback origin. See [#197](https://github.com/jarhu/crab-risk-scan/issues/197) and [#198](https://github.com/jarhu/crab-risk-scan/issues/198).
 
 Dependency scans now cover [ignored lockfiles and development dependencies](integrations.md#engines) ([#148](https://github.com/jarhu/crab-risk-scan/issues/148), [#151](https://github.com/jarhu/crab-risk-scan/issues/151)). This can surface additional findings and change the policy result. OSV also counts lockfiles with versioned packages but no advisories in `targets` ([#130](https://github.com/jarhu/crab-risk-scan/issues/130)). For `--new-since`, generate a fresh baseline with the updated scanner. Findings missing across the change to `osv-offline-v2`, `osv-online-v2` or `trivy-db-v2` stay `unverified`. Trivy image scans and the report schema are unchanged.
+
+The optional schema-3 import field `unevaluated_manifests` lists OSV lockfile sources without any versioned package, including unpinned requirements. It does not change the exit status. Update strict report readers before ingesting this field.
 
 PowerShell engine scans now record `crab-pssa-v2` ([#125](https://github.com/jarhu/crab-risk-scan/issues/125), [#126](https://github.com/jarhu/crab-risk-scan/issues/126), [#127](https://github.com/jarhu/crab-risk-scan/issues/127)). The [exporter](integrations.md#powershell-inputs) treats brackets literally, skips links and includes findings suppressed by `SuppressMessageAttribute`. A previously clean scan can now fail its policy. When comparing against `crab-pssa-v1`, missing findings are `unverified` because file selection changed. Generate a new baseline with the updated scanner to compare like-for-like coverage. The saved report format is unchanged.
 
@@ -170,6 +174,8 @@ History groups scans by project, target, repository, branch and scan root. The r
 ### Upgrading stored scans and exceptions
 
 Schema 2 adds one scan per worker job. The upgrade keeps historical scans and preserves the result linked from each job. Any older duplicate scans remain in history with the redundant job association cleared. Upgrade workers alongside the API for retries after a lease expires.
+
+Schema 3 adds optional `credential_key_id`, a domain-separated HMAC of a constant when a keyed credential is present. It links reports using the same key. Update strict readers first. Older reports without a marker cannot prove key continuity. New history rows retain per-producer identity coverage. Previously stored resolutions are not rewritten.
 
 For stable credential exceptions, configure `CRAB_CREDENTIAL_KEY` in the trusted scanner environment with a separate randomly generated 32-byte key per project, encoded as 64 hexadecimal characters. Store it in the project's secret store. The key stays out of reports and external engine environments. Re-review existing credential exceptions after upgrading or rotating the key. Findings with missing source evidence remain open and actionable under a new-only gate. Other fingerprints retain their existing semantics.
 

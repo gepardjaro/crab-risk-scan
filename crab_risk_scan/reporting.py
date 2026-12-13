@@ -8,7 +8,7 @@ from .adapters import ADAPTERS, trivy
 from .jinja import MESSAGES as JINJA_CONTEXTS
 from .image_provenance import classify, merge_evidence
 from .evidence import (CATEGORIES, INVALID, LEVELS, SourceLines, array, assign_fingerprints,
-                       credential_identity_summary, error_reason, http_uri,
+                       credential_identity_summary, credential_key_id, error_reason, http_uri,
                        load_json, fingerprint, mapping, relative_path, token)
 from .policy import evaluate
 from .triage import link_inventory
@@ -220,6 +220,8 @@ def collect(local, *, root, inputs=(), run_manifest=None, revision=None, branch=
             version = batch.version or version
             entry.update(producer_version=version, targets=batch.targets,
                          status=status if status in {"complete", "partial"} else "imported")
+            if batch.unevaluated_manifests:
+                entry["unevaluated_manifests"] = batch.unevaluated_manifests
             if batch.partial or status == "partial":
                 reason = "inventory_truncated" if meta.get("reason") == "inventory_truncated" else (
                     batch.partial_reason or "producer_partial")
@@ -280,6 +282,8 @@ def collect(local, *, root, inputs=(), run_manifest=None, revision=None, branch=
                 "runtime_assessments"):
         if key in local:
             report[key] = local[key]
+    if any(hit.get("credential_identity") for hit in observations) and (marker := credential_key_id()):
+        report["credential_key_id"] = marker
     if note := credential_identity_summary(observations):
         report["credential_identity"] = note
     for row in report.get("image_archives", []):

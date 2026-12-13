@@ -72,6 +72,13 @@ class ReportTests(unittest.TestCase):
         self.assertNotIn("SYNTHETIC_CANARY", run.stdout + run.stderr)
         return validate(json.loads(run.stdout))
 
+    def test_opengrep_skipped_target_is_partial(self):
+        doc = {"version": "2.0.0", "results": [], "errors": [], "paths": {"skipped": [
+            {"path": "app.min.js", "reason": "SYNTHETIC_CANARY"}]}}
+        with tempfile.TemporaryDirectory() as tmp:
+            result = self.scan(2, tmp, "--opengrep", save(tmp, "input.json", doc))
+            self.assertEqual(result["imports"][0]["reason"], "opengrep_skipped_target")
+
     def test_opengrep_depth_warning_is_safe_and_preserves_partial_status(self):
         message = ("SemgrepWarning:\n rule crab-python-request-sql: the interfile search stopped at depth 3 "
                    "with calls beyond it, SYNTHETIC_CANARY")
@@ -97,6 +104,12 @@ class ReportTests(unittest.TestCase):
                     else:
                         self.assertEqual(result["errors"], [])
                         self.assertEqual(len(result["findings"]), code)
+
+    def test_osv_unversioned_source_is_visible(self):
+        doc = osv_doc("requirements.txt", [], version="")
+        with tempfile.TemporaryDirectory() as tmp:
+            result = self.scan(0, tmp, "--osv", save(tmp, "input.json", doc))
+            self.assertEqual(result["imports"][0]["unevaluated_manifests"], ["requirements.txt"])
 
     def test_duplicate_import_and_priority(self):
         args = ("examples/demo", "--trivy", REPORT, "--trivy", REPORT)

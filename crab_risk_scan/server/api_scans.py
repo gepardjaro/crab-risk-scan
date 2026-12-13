@@ -10,7 +10,7 @@ from ..compose import unevaluated_rules
 from ..policy import comparable_scopes, dockerfile_unevaluated_rules, same_target, stable_ids, verified_absence
 from . import service
 from .auth import Paging, Principal, get_db, get_principal, load_project
-from .db import Finding, Project, ProjectException, Scan, utcnow
+from .db import Finding, Project, ProjectException, Scan
 from .service import CATEGORIES, OWNERSHIP_STATES, SEVERITIES, ApiError
 
 router = APIRouter()
@@ -166,8 +166,8 @@ def download_report(scan_id: int, format: str = Query("json"), template: str | N
         raise ApiError(422, "template must be technical or executive")
     scan, project = load_scan(db, principal, scan_id)
     report = service.apply_exceptions(service.unpack(scan.report_gz), service.project_exceptions(db, project.id))
+    options = {"generated_at": service.iso(scan.scanned_at or scan.created_at)}
     db.commit()
-    options = {"generated_at": service.iso(utcnow())}
     if template is not None:
         options["template"] = template
     try:

@@ -176,6 +176,15 @@ class EvaluationTests(unittest.TestCase):
         self.assertEqual(exit_status(report), 1)
         self.assertEqual(sum(len(g["observations"]) for g in report["groups"]), len(report["findings"]))
 
+    def test_unknown_below_threshold(self):
+        report = self.run_collect()
+        report["findings"][0]["severity"] = "unknown"
+        strict = validate(reevaluate(report, fail_on="info"))
+        expected = sum(f["severity"] == "unknown" for f in report["findings"])
+        self.assertEqual(strict["policy"]["unknown_below_threshold"], expected)
+        for level in ("unknown", "none"):
+            self.assertNotIn("unknown_below_threshold", reevaluate(report, fail_on=level)["policy"])
+
     def test_rules_licenses_and_gates(self):
         policy = self.save("policy.json", POLICY)
         report = self.run_collect(policy=policy, inventory=self.inventory)
@@ -423,6 +432,17 @@ class EvaluationTests(unittest.TestCase):
                                   exceptions=self.save("v1.json", {"version": 1, "suppressions": []}))
         self.assertEqual(sorted(e["reason"] for e in report["errors"]),
                          ["invalid_epss", "invalid_exceptions", "invalid_kev", "invalid_policy"])
+
+    def test_malformed_saved_report(self):
+        report = self.run_collect()
+        for bad in ({"schema_version": 3, "findings": []}, dict(report, findings=[{}]),
+                    dict(report, findings=[dict(report["findings"][0], severity=[])])):
+            saved = self.save("bad-report.json", bad)
+            for args in (("gate", saved), ("report", saved), ("report", saved, "--format", "html")):
+                run = cli(*args)
+                self.assertEqual(run.returncode, 2, run.stderr)
+                self.assertEqual(run.stdout, "")
+                self.assertEqual(len(run.stderr.splitlines()), 1)
 
     def test_reevaluate_and_gate_cli(self):
         report = self.run_collect(inventory=self.inventory)

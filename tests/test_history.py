@@ -155,6 +155,16 @@ class LifecycleTests(HistoryCase):
         entry = self.entry(root)
         self.assertEqual((entry["status"], entry["resolved"]["scan_id"]), ("resolved", resolved))
 
+    def test_rotated_credentials_are_unverified(self):
+        base = dict(report("r1"), credential_key_id="a" * 64)
+        base_id = self.send(base, at=moment(1))["id"]
+        head = dict(report("r2"), credential_key_id="b" * 64)
+        next(f for f in head["findings"] if f["fingerprint"] == SECRET)["fingerprint"] = "c" * 64
+        head_id = self.send(head, at=moment(2))["id"]
+        compared = self.ok("GET", f"/scans/{head_id}/compare?base={base_id}")
+        self.assertIn(SECRET, [f["fingerprint"] for f in compared["unverified"]])
+        self.assertEqual(self.entry(SECRET)["status"], "unverified")
+
     def test_stable_credential_resolves(self):
         self.send(report("r1"), at=moment(1))
         self.send(report("r2", drop={"aws-access-token"}), at=moment(2))

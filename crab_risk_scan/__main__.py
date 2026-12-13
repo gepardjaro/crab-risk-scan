@@ -64,6 +64,42 @@ def run_scan(args):
     return result.exit_code
 
 
+def check_shape(value, spec, definitions):
+    """Check required fields and basic JSON types using the bundled schema, without server extras."""
+    if "$ref" in spec:
+        target = definitions
+        for part in spec["$ref"].removeprefix("#/$defs/").split("/"):
+            target = target[part]
+        check_shape(value, target, definitions)
+    types = spec.get("type")
+    kind = {dict: "object", list: "array", str: "string", int: "integer", float: "number",
+            bool: "boolean", type(None): "null"}[type(value)]
+    if isinstance(types, str):
+        types = [types]
+    if types and kind not in types and not (kind == "integer" and "number" in types):
+        raise ValueError("invalid report field type")
+    if ("enum" in spec and value not in spec["enum"]) or ("const" in spec and value != spec["const"]):
+        raise ValueError("invalid report field value")
+    if isinstance(value, dict):
+        if not value.keys() >= set(spec.get("required", ())):
+            raise ValueError("missing required report field")
+        for key, child in spec.get("properties", {}).items():
+            if key in value:
+                check_shape(value[key], child, definitions)
+    elif isinstance(value, list) and "items" in spec:
+        for item in value:
+            check_shape(item, spec["items"], definitions)
+    for choice in spec.get("anyOf", ()):
+        try:
+            check_shape(value, choice, definitions)
+            break
+        except ValueError:
+            continue
+    else:
+        if "anyOf" in spec:
+            raise ValueError("invalid report field")
+
+
 def load_report(path):
     report = load_json(path, REPORT_LIMIT)
     if not isinstance(report, dict) or report.get("schema_version") != 3:
@@ -73,6 +109,8 @@ def load_report(path):
             validate_saved_flow(finding["data_flow"])
     # Re-evaluation links findings to image inventory rows: refuse rows it could not read.
     validate_image_inventories(report)
+    schema = json.loads((Path(__file__).parent / "schemas/report-v3.schema.json").read_text(encoding="utf-8"))
+    check_shape(report, schema, schema["$defs"])
     return report
 
 
@@ -85,6 +123,8 @@ def run_report(args):
         pipeline.write_report_outputs(report, args)
     except (OSError, ValueError) as exc:
         return fail("report", f"cannot write outputs: {exc}")
+    except INVALID:
+        return fail("report", "invalid schema-3 report")
     return 0
 
 
@@ -123,8 +163,11 @@ def run_gate(args):
         report = load_report(args.report)
     except INVALID as exc:
         return fail("gate", f"cannot read {args.report.name}: {exc}")
-    report = reevaluate(report, policy=args.policy, exceptions=args.exceptions, fail_on=args.fail_on,
-                        new_since=args.new_since, epss=args.epss, kev=args.kev)
+    try:
+        report = reevaluate(report, policy=args.policy, exceptions=args.exceptions, fail_on=args.fail_on,
+                            new_since=args.new_since, epss=args.epss, kev=args.kev)
+    except INVALID:
+        return fail("gate", "invalid schema-3 report")
     print(json.dumps(report["policy"], indent=2))
     status = exit_status(report)
     if status == 2:

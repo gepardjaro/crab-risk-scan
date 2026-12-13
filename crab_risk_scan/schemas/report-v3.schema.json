@@ -48,6 +48,7 @@
         "jinja": {"$ref": "#/$defs/containerScope"}
       }
     },
+    "credential_key_id": {"type": "string", "pattern": "^[0-9a-f]{64}(?!\n)$"},
     "credential_identity": {
       "type": "object", "additionalProperties": false,
       "required": ["key", "unidentified"],
@@ -515,6 +516,7 @@
         "reason": {"$ref": "#/$defs/identifier"},
         "producer_version": {"$ref": "#/$defs/nullableIdentifier"},
         "rule_pack": {"$ref": "#/$defs/nullableIdentifier"},
+        "unevaluated_manifests": {"type": "array", "items": {"type": "string", "maxLength": 4096}},
         "frameworks": {"type": "array", "items": {"$ref": "#/$defs/frameworkCoverage"}},
         "targets": {"type": ["integer", "null"], "minimum": 0}
       },
@@ -861,6 +863,7 @@
         "minimum_severity": {"anyOf": [{"$ref": "#/$defs/level"}, {"const": "none"}]},
         "new_only": {"type": "boolean"},
         "include_review": {"type": "boolean"},
+        "unknown_below_threshold": {"type": "integer", "minimum": 1},
         "actionable": {"type": "integer", "minimum": 0},
         "suppressed": {"type": "integer", "minimum": 0},
         "disabled_findings": {"type": "integer", "minimum": 0},
