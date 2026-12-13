@@ -52,6 +52,7 @@ describe("finding filter state", () => {
   it("requests findings with the filters from the URL and refetches on change", async () => {
     const { client, fetchSpy } = fakeClient((url) => {
       if (url.pathname === "/api/v1/scans/7") return jsonResponse({ id: 7, project: "demo", imports: [{ input: 1, producer: "sarif" }], producers: ["gosec"] });
+      if (url.pathname === "/api/v1/projects/demo") return jsonResponse({ key: "demo", name: "Demo", role: "viewer" });
       return jsonResponse({ items: [], total: 0 });
     });
     renderRoute(<Findings />, { path: "/scans/:id/findings", url: "/scans/7/findings?severity=high&q=app", client, user: MEMBER });
@@ -73,6 +74,7 @@ describe("finding filter state", () => {
     const { client, fetchSpy } = fakeClient((url) => {
       if (url.pathname === "/api/v1/scans/7")
         return jsonResponse({ id: 7, project: "demo", producers: [], stream_id: 3, ownership: { root_prefix: "", service_map: null, codeowners: null, services: ["payments"], owners: ["@org/pay"] } });
+      if (url.pathname === "/api/v1/projects/demo") return jsonResponse({ key: "demo", name: "Demo", role: "viewer" });
       return jsonResponse({
         items: [{ fingerprint: "a".repeat(64), rule: "R1", severity: "high", category: "sast", kind: "vulnerability", producer: "semgrep", path: "pay/app.py", line: 3, suppressed: false, ownership: { service: "shared", services: ["billing", "payments"], owners: [], owner_source: null } }],
         total: 1,

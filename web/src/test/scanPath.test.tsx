@@ -8,11 +8,13 @@ import type { ProjectContext } from "../components/Layout";
 import { Details } from "../pages/ProjectSettings";
 import { ADMIN, MAINTAINER, fakeClient, jsonResponse } from "./helpers";
 
-const PROJECT: Project = { key: "demo", name: "Demo", scan_path: "/srv/repos/demo", role: "maintainer" };
+const PROJECT: Project = { key: "demo", name: "Demo", scan_path: "/srv/repos/demo" };
 
-function renderDetails(user: User) {
-  const { client, fetchSpy } = fakeClient(async (_url, init) => jsonResponse({ ...PROJECT, ...JSON.parse(String(init.body ?? "{}")) }));
-  const context: ProjectContext = { project: PROJECT, canMaintain: true, reloadProject: () => undefined };
+/** Details of PROJECT for `user`, whose role on the project the server reports as `role`. */
+function renderDetails(user: User, role: Project["role"]) {
+  const project = { ...PROJECT, role };
+  const { client, fetchSpy } = fakeClient(async (_url, init) => jsonResponse({ ...project, ...JSON.parse(String(init.body ?? "{}")) }));
+  const context: ProjectContext = { project, canMaintain: true, reloadProject: () => undefined };
   render(
     <MemoryRouter initialEntries={["/projects/demo/settings"]}>
       <AuthProvider client={client} initialUser={user}>
@@ -30,7 +32,7 @@ function renderDetails(user: User) {
 
 describe("project scan path", () => {
   it("is shown read-only to maintainers and never sent by them", async () => {
-    const patchBodies = renderDetails(MAINTAINER);
+    const patchBodies = renderDetails(MAINTAINER, "maintainer");
     const field = screen.getByLabelText(/^Scan path/);
     expect(field).toHaveValue("/srv/repos/demo");
     expect(field).toBeDisabled();
@@ -40,7 +42,7 @@ describe("project scan path", () => {
   });
 
   it("is editable by administrators", async () => {
-    const patchBodies = renderDetails(ADMIN);
+    const patchBodies = renderDetails(ADMIN, "admin");
     const field = screen.getByLabelText(/^Scan path/);
     expect(field).toBeEnabled();
     await userEvent.clear(field);

@@ -1,7 +1,7 @@
 import { useEffect } from "react";
 import { Link, Route, Routes, useLocation, useNavigate } from "react-router";
 import { useAuth } from "./auth/AuthContext";
-import { AppLayout, ProjectLayout, RequireAdmin, RequireAuth } from "./components/Layout";
+import { AppLayout, ProjectLayout, RequireAdmin, RequireAuth, RequireMaintainer } from "./components/Layout";
 import AdminTokens from "./pages/AdminTokens";
 import AdminUsers from "./pages/AdminUsers";
 import AdminWorkers from "./pages/AdminWorkers";
@@ -60,8 +60,10 @@ export default function App() {
               <Route index element={<ProjectOverview />} />
               <Route path="scans" element={<ScanHistory />} />
               <Route path="exceptions" element={<Exceptions />} />
-              <Route path="jobs" element={<Jobs />} />
-              <Route path="schedules" element={<Schedules />} />
+              <Route element={<RequireMaintainer />}>
+                <Route path="jobs" element={<Jobs />} />
+                <Route path="schedules" element={<Schedules />} />
+              </Route>
               <Route path="settings" element={<ProjectSettings />} />
             </Route>
             <Route path="scans/:id" element={<ScanDetail />} />

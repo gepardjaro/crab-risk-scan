@@ -96,7 +96,7 @@ The server creates missing tables at startup and records the schema version in `
 | admin | global | Everything, including users, projects, service tokens, the job queue and workers |
 | member | global | Sign in and see projects where they hold a membership |
 | maintainer | project | Upload scans, triage exceptions, run jobs inside the project's scan path, manage schedules, project settings except the scan path, members and project tokens |
-| viewer | project | Read scans, findings, reports, exceptions, jobs and dashboards |
+| viewer | project | Read project details, scans, findings, reports, exceptions, remediation deadlines, dashboards and a job by its ID; not the project's job list, schedules, members or project tokens |
 
 Projects that a principal cannot see answer 404. Visible projects with an insufficient role answer 403.
 

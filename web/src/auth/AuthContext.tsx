@@ -1,6 +1,6 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useState, type ReactNode } from "react";
 import { api as defaultApi, type ApiClient } from "../api/client";
-import type { ProjectRole, User } from "../api/types";
+import type { Project, User } from "../api/types";
 
 export type AuthStatus = "loading" | "anonymous" | "authenticated";
 
@@ -9,14 +9,17 @@ export interface Auth {
   user: User | null;
   api: ApiClient;
   isAdmin: boolean;
-  /** Effective role on a project: "admin" for global admins, the membership role, or null. */
-  projectRole: (key: string) => "admin" | ProjectRole | null;
-  /** True when the user may triage, run jobs and change settings for the project. */
-  canMaintain: (key: string) => boolean;
   login: (username: string, password: string) => Promise<User>;
   logout: () => Promise<void>;
   /** Drop the local session after the server rejected the token. */
   expire: () => void;
+}
+
+/** True when a project role may triage, run jobs and manage schedules, settings, members and project tokens.
+ * Pass the role the server reports for the project (`Project.role`), never memberships kept from sign-in:
+ * those go stale when an administrator changes the role. */
+export function maintains(role: Project["role"]): boolean {
+  return role === "admin" || role === "maintainer";
 }
 
 const AuthContext = createContext<Auth | null>(null);
@@ -81,28 +84,10 @@ export function AuthProvider({ children, client = defaultApi, initialUser }: { c
     setStatus("anonymous");
   }, [client]);
 
-  const value = useMemo<Auth>(() => {
-    const isAdmin = user?.role === "admin";
-    const projectRole = (key: string) => {
-      if (!user) return null;
-      if (isAdmin) return "admin" as const;
-      return user.memberships?.find((m) => m.project === key)?.role ?? null;
-    };
-    return {
-      status,
-      user,
-      api: client,
-      isAdmin,
-      projectRole,
-      canMaintain: (key: string) => {
-        const role = projectRole(key);
-        return role === "admin" || role === "maintainer";
-      },
-      login,
-      logout,
-      expire,
-    };
-  }, [status, user, client, login, logout, expire]);
+  const value = useMemo<Auth>(
+    () => ({ status, user, api: client, isAdmin: user?.role === "admin", login, logout, expire }),
+    [status, user, client, login, logout, expire],
+  );
 
   return <AuthContext.Provider value={value}>{children}</AuthContext.Provider>;
 }

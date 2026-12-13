@@ -1,4 +1,5 @@
-import { useState, type FormEvent } from "react";
+import { useEffect, useState, type FormEvent } from "react";
+import { ApiError } from "../api/client";
 import { useAuth } from "../auth/AuthContext";
 import { EMPTY_JOB, JobFields, jobInputFrom, type JobValues } from "../components/JobFields";
 import { isActiveJob, JobsTable } from "../components/JobsTable";
@@ -36,13 +37,19 @@ function RunScan({ onQueued }: { onQueued: (id: string | number) => void }) {
 }
 
 export default function Jobs() {
-  const { project, canMaintain } = useProject();
+  const { project, canMaintain, reloadProject } = useProject();
   const { api } = useAuth();
   const [page, setPage] = useState(1);
   const [notice, setNotice] = useState("");
   const { data, error, loading, reload } = useAsync(() => api.projectJobs(project.key, { page, page_size: PAGE_SIZE }), [project.key, page]);
+  // A 403 means the caller lost the maintainer role while the page was open: stop polling and re-read
+  // the role, so the page gives way to the maintainers-only notice.
+  const forbidden = error instanceof ApiError && error.status === 403;
+  useEffect(() => {
+    if (forbidden) reloadProject();
+  }, [forbidden, reloadProject]);
   const cancel = useAction();
-  const polling = (data?.items ?? []).some(isActiveJob);
+  const polling = !forbidden && (data?.items ?? []).some(isActiveJob);
   useInterval(reload, POLL_MS, polling);
 
   return (

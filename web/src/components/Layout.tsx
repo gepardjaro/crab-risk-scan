@@ -1,9 +1,9 @@
 import { useEffect, useState } from "react";
 import { Link, NavLink, Navigate, Outlet, useLocation, useNavigate, useOutletContext, useParams } from "react-router";
 import type { Project } from "../api/types";
-import { useAuth } from "../auth/AuthContext";
+import { maintains, useAuth } from "../auth/AuthContext";
 import { useAsync } from "../lib/useAsync";
-import { ErrorMessage, Loading } from "./ui";
+import { ErrorMessage, Loading, Notice } from "./ui";
 
 type Theme = "system" | "light" | "dark";
 const THEME_KEY = "crab.theme";
@@ -117,15 +117,30 @@ export function useProject(): ProjectContext {
   return useOutletContext<ProjectContext>();
 }
 
+/** Project pages whose requests need the maintainer role. Viewers who open one by URL get a notice instead. */
+export function RequireMaintainer() {
+  const context = useProject();
+  if (!context.canMaintain) {
+    return (
+      <Notice>
+        This page is available to project maintainers. <Link to={`/projects/${encodeURIComponent(context.project.key)}`}>Go to the project overview</Link>
+      </Notice>
+    );
+  }
+  return <Outlet context={context} />;
+}
+
 export function ProjectLayout() {
   const { key = "" } = useParams();
-  const { api, canMaintain } = useAuth();
-  const { data: project, error, loading, reload } = useAsync(() => api.project(key), [key]);
+  const { pathname } = useLocation();
+  const { api } = useAuth();
+  // Tabs and controls follow the role the server reports, which an administrator can change at any time,
+  // so the project is read again each time a page of it opens.
+  const { data, error, reload } = useAsync(async () => ({ key, pathname, project: await api.project(key) }), [key, pathname]);
   if (error) return <ErrorMessage error={error} />;
-  if (loading && !project) return <Loading />;
-  if (!project) return null;
-  // The server reports the caller's role per project; fall back to memberships from /auth/me.
-  const maintain = project.role === "admin" || project.role === "maintainer" || canMaintain(key);
+  if (!data || data.key !== key) return <Loading />;
+  const { project } = data;
+  const maintain = maintains(project.role);
   const base = `/projects/${encodeURIComponent(key)}`;
   const context: ProjectContext = { project, canMaintain: maintain, reloadProject: reload };
   return (
@@ -142,11 +157,16 @@ export function ProjectLayout() {
         </NavLink>
         <NavLink to={`${base}/scans`}>Scans</NavLink>
         <NavLink to={`${base}/exceptions`}>Exceptions</NavLink>
-        <NavLink to={`${base}/jobs`}>Jobs</NavLink>
-        <NavLink to={`${base}/schedules`}>Schedules</NavLink>
+        {maintain ? (
+          <>
+            <NavLink to={`${base}/jobs`}>Jobs</NavLink>
+            <NavLink to={`${base}/schedules`}>Schedules</NavLink>
+          </>
+        ) : null}
         <NavLink to={`${base}/settings`}>Settings</NavLink>
       </nav>
-      <Outlet context={context} />
+      {/* A page mounts only with the role read for it, so it never sends a request its role cannot make. */}
+      {data.pathname === pathname ? <Outlet context={context} /> : <Loading />}
     </div>
   );
 }

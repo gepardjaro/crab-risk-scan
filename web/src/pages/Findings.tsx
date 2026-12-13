@@ -1,7 +1,7 @@
 import { useEffect, useState, type FormEvent } from "react";
 import { Link, useParams, useSearchParams } from "react-router";
 import { CATEGORIES, EMPTY_FILTERS, OWNERSHIP_STATES, SEVERITIES, type Finding, type FindingFilters, type FindingOwnership, type ScanOwnership } from "../api/types";
-import { useAuth } from "../auth/AuthContext";
+import { maintains, useAuth } from "../auth/AuthContext";
 import { FindingDetail } from "../components/FindingDetail";
 import { Drawer, Empty, ErrorMessage, Loading, Notice, Pagination, SeverityBadge, StatusBadge } from "../components/ui";
 import { activeFilterCount, filtersFromParams, filtersToParams } from "../lib/filters";
@@ -208,7 +208,12 @@ export function FindingsTable({ findings, onSelect, showService = false }: { fin
 
 export default function Findings() {
   const { id = "" } = useParams();
-  const { api, canMaintain } = useAuth();
+  // Keyed by scan, so another scan starts without the previous scan's selection, project or role.
+  return <ScanFindings key={id} id={id} />;
+}
+
+function ScanFindings({ id }: { id: string }) {
+  const { api } = useAuth();
   const [params, setParams] = useSearchParams();
   const filters = filtersFromParams(params);
   const page = Math.max(1, Number.parseInt(params.get("page") ?? "1", 10) || 1);
@@ -219,7 +224,9 @@ export default function Findings() {
   const [notice, setNotice] = useState("");
 
   const project = scan.data?.project ?? "";
-  const maintain = project ? canMaintain(project) : false;
+  // Triage follows the role the server reports for the project now, not memberships kept from sign-in.
+  const access = useAsync(() => (project ? api.project(project) : Promise.resolve(null)), [project]);
+  const maintain = maintains(access.data?.role);
   const producers = scan.data?.producers ?? [];
   const ownership = scan.data?.ownership ?? null;
 
