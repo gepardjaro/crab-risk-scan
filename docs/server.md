@@ -126,6 +126,8 @@ A token created through the API stays valid only while its creator is active and
 
 ## Workers
 
+Path jobs accept optional caller-supplied labels in `options`, for example `{"revision":"abc123","branch":"feature/demo"}`. Use them for a known checkout snapshot. The worker does not verify these labels against the filesystem. Git jobs use the checked-out revision and requested ref instead.
+
 ```sh
 crab-risk-scan worker --server https://crab.example.com \
     --scan-root /srv/repos [--allow-git] [--git-host HOST[:PORT] ...] [--name NAME] [--poll-interval 10] \

@@ -24,7 +24,7 @@ from urllib.parse import urlsplit
 
 from . import __version__, engines, integrity, netpolicy
 from .server.config import parse_git_hosts
-from .server.safety import blocked_address, host_allowed, resolve_contained, unc_or_device, within
+from .server.safety import blocked_address, host_allowed, resolve_contained, unc_or_device, valid_snapshot_label, within
 
 LOG_LIMIT = 64 * 1024
 ERROR_LIMIT = 2000
@@ -512,6 +512,11 @@ class Worker:
             repository = source.get("url")
         else:
             raise JobError("unsupported source type")
+        if source["type"] in ("path", "project_path"):
+            revision, branch = options.get("revision"), options.get("branch")
+            for field in ("revision", "branch"):
+                if field in options and not valid_snapshot_label(field, options[field]):
+                    raise JobError("invalid path job revision or branch")
         output = workdir / "out"
         output.mkdir(mode=0o700)
         code, log = self.run_scan(self.command(directory, output, options, revision, branch, repository),
