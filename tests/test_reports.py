@@ -72,6 +72,13 @@ class ReportTests(unittest.TestCase):
         self.assertNotIn("SYNTHETIC_CANARY", run.stdout + run.stderr)
         return validate(json.loads(run.stdout))
 
+    def test_opengrep_skipped_target_is_partial(self):
+        doc = {"version": "2.0.0", "results": [], "errors": [], "paths": {"skipped": [
+            {"path": "app.min.js", "reason": "SYNTHETIC_CANARY"}]}}
+        with tempfile.TemporaryDirectory() as tmp:
+            result = self.scan(2, tmp, "--opengrep", save(tmp, "input.json", doc))
+            self.assertEqual(result["imports"][0]["reason"], "opengrep_skipped_target")
+
     def test_opengrep_depth_warning_is_safe_and_preserves_partial_status(self):
         message = ("SemgrepWarning:\n rule crab-python-request-sql: the interfile search stopped at depth 3 "
                    "with calls beyond it, SYNTHETIC_CANARY")
