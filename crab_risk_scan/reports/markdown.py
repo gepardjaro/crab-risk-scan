@@ -246,7 +246,7 @@ def inventory_lines(model):
         return ["No software inventory was linked or generated.", ""]
     lines = [f"Components: {inventory['components']} ({esc(inventory['format'])} {esc(inventory['spec_version'])}). "
              f"Direct: {inventory['direct']}. Transitive: {inventory['transitive']}. "
-             f"With findings: {inventory['with_findings']}.", ""]
+             f"Unknown: {inventory['unknown']}. With findings: {inventory['with_findings']}.", ""]
     lines += table(["License", "Components"], [[esc(name), str(count)] for name, count in inventory["licenses"]])
     return lines
 
