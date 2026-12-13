@@ -72,7 +72,7 @@ For PostgreSQL, set `POSTGRES_PASSWORD` and `CRAB_DATABASE_URL=postgresql+psycop
 | Schedule loop | `--no-scheduler` | `CRAB_SCHEDULER=0` | enabled |
 | Schedule loop interval in seconds | | `CRAB_SCHEDULER_INTERVAL` | 30 |
 | Scans kept per project branch | | `CRAB_RETAIN_SCANS` (1 or more) | unset: every scan is kept |
-| Days a finished job is kept | | `CRAB_RETAIN_JOB_DAYS` (1 or more) | unset: every job is kept |
+| Days a finished job is kept | | `CRAB_RETAIN_JOB_DAYS` (1 to 36500) | unset: every job is kept |
 | Trusted reverse proxies | `--forwarded-allow-ips` | `FORWARDED_ALLOW_IPS` (read by uvicorn) | `127.0.0.1` |
 | Failed sign-ins per account from all client addresses per lockout window | | `CRAB_LOGIN_MAX_FAILURES_PER_ACCOUNT` | 20 |
 | Failed sign-ins per client address per lockout window | | `CRAB_LOGIN_MAX_FAILURES_PER_CLIENT` (0 disables) | 100 |

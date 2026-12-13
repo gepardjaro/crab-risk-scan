@@ -210,14 +210,16 @@ function DeleteScan({ scan }: { scan: Scan }) {
   return (
     <section className="card danger-zone" aria-labelledby="del-title">
       <h2 id="del-title">Delete scan</h2>
-      <p className="muted">Deletes this scan with its findings, report and SBOM. Finding history and dashboards are recalculated without it.</p>
+      <p className="muted">
+        Deletes this scan with its findings, report and SBOM. The finding history of its stream is recalculated from the remaining scans, which also forgets what it learned only from scans that retention already deleted. Dashboards cover the remaining scans.
+      </p>
       <ErrorMessage error={remove.error} />
       <button
         type="button"
         className="btn btn-danger"
         disabled={remove.busy}
         onClick={async () => {
-          if (!confirmAction(`Delete scan #${scan.id} of ${scan.project}?`)) return;
+          if (!confirmAction(`Delete scan #${scan.id} of ${scan.project}? Its findings, report and SBOM are deleted, and the finding history of its stream is recalculated from the remaining scans.`)) return;
           const done = await remove.run(async () => {
             await api.deleteScan(scan.id);
             return true;

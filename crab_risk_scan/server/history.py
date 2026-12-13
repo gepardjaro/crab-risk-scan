@@ -293,7 +293,9 @@ def attach_truncated(db, stream, scan):
 
 def truncate(db, stream):
     """Record what a consistent (not stale) stream needs before retention deletes some of its scans: the first
-    run of each revision and the newest run. From then on scans apply through `attach_truncated`."""
+    run of each revision, and the run of its newest state, which is the newest run it applied (a scan that ran
+    later sorts earlier: a superseded re-run that changed nothing). From then on scans apply through
+    `attach_truncated`."""
     if stream.truncated:
         return
     scans = db.execute(select(Scan.id, Scan.revision, Scan.scanned_at).where(Scan.stream_id == stream.id)).all()
@@ -301,8 +303,7 @@ def truncate(db, stream):
             for revision, (at, scan_id) in revision_epochs(scans).items()]
     for batch in chunks(rows):
         db.execute(HistoryRevision.__table__.insert(), batch)
-    at, scan_id = max((scan.scanned_at, scan.id) for scan in scans)
-    stream.applied_run = [iso(at), scan_id]
+    stream.applied_run = stream.latest_key[2:]
     stream.truncated = True
 
 

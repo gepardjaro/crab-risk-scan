@@ -7,7 +7,7 @@ project, then job rows in id order, then scans; job pruning also locks job rows 
 """
 from datetime import timedelta
 
-from sqlalchemy import delete, exists, func, select, update
+from sqlalchemy import delete, exists, func, insert, select, update
 
 from . import history, posture
 from .db import FindingHistory, HistoryCoverage, HistoryStream, Job, Scan, Schedule, Worker, utcnow
@@ -40,7 +40,7 @@ def prune_scans(db, keep, budget=SCAN_BUDGET):
         if deleted >= budget:
             break
         if lock_project(db, project_id) is not None and not history.has_pending(db, project_id):
-            deleted += remove_scans(db, expired_scans(db, project_id, keep, budget - deleted))
+            deleted += remove_scans(db, project_id, expired_scans(db, project_id, keep, budget - deleted))
         db.commit()
     return deleted
 
@@ -56,28 +56,26 @@ def expired_scans(db, project_id, keep, limit):
                       .order_by(ranked.c.id).limit(limit)).all()
 
 
-def remove_scans(db, ids):
+def remove_scans(db, project_id, ids):
     """Delete attached scans of one locked project with their findings: truncate their streams, keep the coverage
     that history rows verify absences against, detach their jobs. Returns the number deleted."""
     if not ids:
         return 0
-    rows = db.execute(select(Scan.id, Scan.stream_id, Scan.job_id, Scan.coverage).where(Scan.id.in_(ids))).all()
+    rows = db.execute(select(Scan.id, Scan.stream_id, Scan.job_id).where(Scan.id.in_(ids))).all()
     streams = {row.stream_id for row in rows}
     for stream in db.scalars(select(HistoryStream).where(HistoryStream.id.in_(streams))
                              .execution_options(populate_existing=True)):
         history.truncate(db, stream)
     reference = func.coalesce(FindingHistory.baseline_scan_id, FindingHistory.last_seen_scan_id)
-    needed = set(db.scalars(select(reference).where(FindingHistory.stream_id.in_(streams), reference.in_(ids))
-                            .distinct()))
-    kept = [{"scan_id": row.id, "stream_id": row.stream_id, "coverage": row.coverage} for row in rows
-            if row.id in needed]
-    if kept:
-        db.execute(HistoryCoverage.__table__.insert(), kept)
+    # Copied inside the database: coverage holds every import and error of a report.
+    needed = select(reference).where(FindingHistory.stream_id.in_(streams), reference.in_(ids))
+    db.execute(insert(HistoryCoverage).from_select(["scan_id", "stream_id", "coverage"], select(
+        Scan.id, Scan.stream_id, Scan.coverage).where(Scan.id.in_(needed))))
     detach_jobs(db, [row.job_id for row in rows if row.job_id is not None])
     db.execute(delete(Scan).where(Scan.id.in_(ids)).execution_options(synchronize_session=False))
-    # Coverage kept earlier that no row verifies against any more, because the rows moved to newer baselines.
+    # Coverage kept earlier that no row of the project verifies against any more: its rows moved to newer scans.
     db.execute(delete(HistoryCoverage).where(
-        HistoryCoverage.stream_id.in_(streams),
+        HistoryCoverage.stream_id.in_(select(HistoryStream.id).where(HistoryStream.project_id == project_id)),
         ~exists().where(FindingHistory.stream_id == HistoryCoverage.stream_id, reference == HistoryCoverage.scan_id),
     ).execution_options(synchronize_session=False))
     return len(rows)

@@ -73,8 +73,12 @@ describe("scan deletion", () => {
   it("lets an administrator delete the scan after confirming, then shows the project's scans", async () => {
     const confirm = vi.spyOn(window, "confirm").mockReturnValue(true);
     const deletes = renderScan(ADMIN);
-    await userEvent.click(await screen.findByRole("button", { name: "Delete scan" }));
-    expect(confirm).toHaveBeenCalledWith("Delete scan #5 of demo?");
+    const button = await screen.findByRole("button", { name: "Delete scan" });
+    expect(screen.getByText(/forgets what it learned only from scans that retention already deleted/)).toBeInTheDocument();
+    await userEvent.click(button);
+    expect(confirm).toHaveBeenCalledWith(
+      "Delete scan #5 of demo? Its findings, report and SBOM are deleted, and the finding history of its stream is recalculated from the remaining scans.",
+    );
     expect(await screen.findByText("Scan list")).toBeInTheDocument();
     expect(deletes()).toEqual(["/api/v1/scans/5"]);
   });
