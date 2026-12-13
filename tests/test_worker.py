@@ -48,6 +48,18 @@ class WorkerUnitTests(unittest.TestCase):
     def tearDown(self):
         self.temp.cleanup()
 
+    def test_path_snapshot_labels(self):
+        job = {"source": {"type": "path", "path": str(self.root / "demo"), "scope": "worker"},
+               "options": {"revision": "abc123", "branch": "feature/demo"}}
+        with mock.patch.object(self.worker, "run_scan", side_effect=JobError("stop")) as run:
+            with self.assertRaisesRegex(JobError, "stop"):
+                self.worker.execute(job, Path(self.temp.name), None)
+            self.assertEqual(run.call_args.args[0][-4:], ["--revision", "abc123", "--branch", "feature/demo"])
+            job["options"]["branch"] = "--help"
+            with self.assertRaisesRegex(JobError, "invalid"):
+                self.worker.execute(job, Path(self.temp.name), None)
+            run.assert_called_once()
+
     def test_path_sources_are_confined(self):
         self.assertEqual(self.worker.resolve_path(str(self.root / "demo")), self.root / "demo")
         for path in (str(self.root / "demo" / ".." / ".."), "relative", str(self.root / "missing")):

@@ -21,7 +21,7 @@ from ..ownership import summarize as summarize_ownership
 from ..validation import report_validator
 from .cron import CronExpression
 from .db import Finding, Job, LoginFailure, Project, ProjectException, Scan, Schedule, Worker, utcnow
-from .safety import blocked_address, contained, host_allowed, resolve_contained, unc_or_device, within
+from .safety import blocked_address, contained, host_allowed, resolve_contained, unc_or_device, valid_snapshot_label, within
 from .security import digest
 
 SEVERITIES = ("critical", "high", "medium", "low", "info", "unknown")
@@ -698,9 +698,15 @@ def check_schedule_capacity(db, project_id):
 
 def validate_options(options):
     options = options or {}
-    if not isinstance(options, dict) or set(options) - {"engines", "sbom", "fail_on"}:
-        raise ApiError(422, "options accept engines, sbom and fail_on")
+    if not isinstance(options, dict) or set(options) - {"engines", "sbom", "fail_on", "branch", "revision"}:
+        raise ApiError(422, "options accept engines, sbom, fail_on, branch and revision")
     result = {}
+    for field in ("branch", "revision"):
+        if field in options:
+            value = options[field]
+            if not valid_snapshot_label(field, value):
+                raise ApiError(422, f"invalid options.{field}")
+            result[field] = value
     if options.get("engines") is not None:
         engines = options["engines"]
         if not isinstance(engines, str) or not ENGINES.fullmatch(engines):
