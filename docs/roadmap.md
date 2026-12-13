@@ -6,6 +6,8 @@ The [original phases 1–4](https://github.com/jarhu/crab-risk-scan/blob/c9aee35
 
 ## CLI migration
 
+Opengrep engine scans now record `crab-opengrep-v3` ([#265](https://github.com/jarhu/crab-risk-scan/issues/265)). The bundled pack adds `crab-python-request-url` and `crab-python-request-path`, which follow Flask query values to outbound request URLs and to file paths. A previously clean Python scan can now fail its policy. When comparing against `crab-opengrep-v2`, missing Opengrep findings are `unverified`; generate a new baseline with the updated scanner. A depth-limited search in either rule records `interfile_depth_limit.crab-python-request-url` or `interfile_depth_limit.crab-python-request-path`. The report schema is unchanged.
+
 Schema 3 adds optional `policy.unknown_below_threshold`. Update strict readers before ingesting reports with unscored findings and an explicit severity cutoff.
 
 `ci --server http://x.localhost` now exits 2 before scanning because a resolver may send subdomains of `localhost` to DNS. Use HTTPS for those names. For local plain HTTP use `localhost`, `127.0.0.1` or `[::1]`. CI uploads and worker requests to those plain HTTP endpoints now bypass proxies. An active network policy still requires an explicitly allowed numeric loopback origin. See [#197](https://github.com/jarhu/crab-risk-scan/issues/197) and [#198](https://github.com/jarhu/crab-risk-scan/issues/198).
