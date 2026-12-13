@@ -332,14 +332,17 @@ class JobHistoryTests(HistoryCase):
 class MigrationTests(HistoryCase):
     def downgrade(self):
         with self.app.state.engine.begin() as conn:
-            conn.exec_driver_sql("DROP TABLE finding_history")
-            conn.exec_driver_sql("DROP TABLE history_streams")
+            for table in ("finding_history", "history_coverage", "history_revisions", "history_streams",
+                          "crab_sequences"):
+                conn.exec_driver_sql(f"DROP TABLE {table}")
             conn.exec_driver_sql("DROP INDEX uq_scans_upload")
             conn.exec_driver_sql("DROP INDEX ix_scans_stream_id")
             conn.exec_driver_sql("DROP INDEX ix_scans_project_posture")
+            conn.exec_driver_sql("DROP INDEX ix_scans_project_branch")
             for table, columns in (("scans", ("scanned_at", "upload_id", "report_sha256", "scan_root", "repository",
                                               "stream_id", "coverage", "posture")),
-                                   ("findings", ("ownership", "services", "owners", "framework", "image_digest"))):
+                                   ("findings", ("ownership", "services", "owners", "framework", "image_digest")),
+                                   ("schedules", ("skipped_runs", "last_skipped_at"))):
                 for column in columns:
                     conn.exec_driver_sql(f"ALTER TABLE {table} DROP COLUMN {column}")
             conn.exec_driver_sql("UPDATE crab_schema SET version=2")
@@ -352,10 +355,11 @@ class MigrationTests(HistoryCase):
         second = self.send(report("r2", drop={"B323"}))["id"]
         self.downgrade()
         sessions = initialize(self.app.state.engine)
-        self.assertEqual(schema_version(sessions), 4)
-        self.assertEqual(schema_version(initialize(self.app.state.engine)), 4)
+        self.assertEqual(schema_version(sessions), 5)
+        self.assertEqual(schema_version(initialize(self.app.state.engine)), 5)
         indexes = {index["name"]: index["column_names"] for index in inspect(self.app.state.engine).get_indexes("scans")}
         self.assertEqual(indexes["ix_scans_project_posture"], ["project_id", "posture", "id"])
+        self.assertEqual(indexes["ix_scans_project_branch"], ["project_id", "branch", "created_at", "id"])
         with sessions() as db:
             scans = db.execute(select(Scan.id, Scan.stream_id, Scan.scanned_at, Scan.created_at, Scan.posture)).all()
             self.assertEqual(len(scans), 2)

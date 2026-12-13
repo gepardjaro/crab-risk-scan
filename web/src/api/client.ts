@@ -340,6 +340,9 @@ export class ApiClient {
   scan(id: string | number): Promise<ScanDetail> {
     return this.request("GET", `/scans/${seg(id)}`);
   }
+  deleteScan(id: string | number): Promise<void> {
+    return this.request("DELETE", `/scans/${seg(id)}`);
+  }
   findings(id: string | number, filters: Partial<FindingFilters>, page: PageRequest = {}): Promise<Page<Finding>> {
     return this.list<Finding>(`/scans/${seg(id)}/findings`, { ...filters, ...page });
   }

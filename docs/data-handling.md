@@ -87,7 +87,7 @@ Never included: source fragments, secret values and tokens. CRAB does not read t
 | Server access log | Uvicorn writes client addresses and request paths to stdout, where the Docker log driver keeps them | — | Configure the log driver's rotation |
 | CI artifacts, code scanning alerts, job summaries and caches | Everything the CI publication channels carry | — | They follow the CI platform's visibility and retention settings |
 
-CRAB has no automatic expiry. Scans, findings, finding history and job logs stay until their project is deleted, which removes them with it. The scheduler prunes only expired sign-in failure records, and expired sessions are deleted at the next sign-in. Backups contain every stored report and SBOM ([back up and restore](guides/system-owners.md#back-up-and-restore)).
+By default CRAB has no automatic expiry: scans, findings, finding history and job logs stay until their project is deleted, which removes them with it. With `CRAB_RETAIN_SCANS` and `CRAB_RETAIN_JOB_DAYS` the scheduler deletes older scans, with their findings, reports and SBOMs, and old finished jobs with their logs. Finding history keeps each finding's rule, path, severity, owners and lifecycle after its scans are deleted. An administrator can delete a single scan, for example one whose report holds data that should not have been stored ([retention and deletion](server.md#retention-and-deletion)). The scheduler also prunes expired sign-in failure records, and expired sessions are deleted at the next sign-in. Backups contain every report and SBOM stored when they were taken ([back up and restore](guides/system-owners.md#back-up-and-restore)).
 
 ## Network policy: implemented controls and limits
 
@@ -109,7 +109,7 @@ Not provided by CRAB:
 - Control of what the CI platform publishes.
 - Control of the scanner image pull.
 - Filtering of inbound traffic to the server.
-- Retention periods or expiry of stored data.
+- Expiry of finding history, and expiry of scans by age rather than by count.
 - Removing individual fields from uploads.
 
 ## Examples
@@ -205,7 +205,7 @@ The job summary, the action's outputs and the job log are still written. Restore
 - Isolate the scan at the network layer: `--network none`, a Kubernetes NetworkPolicy or host firewall rules.
 - Choose a network policy: offline for scans, restricted for uploads, workers and downloads. pip engines and the Trivy update also need `engine_network: allow`.
 - Restrict who can read CI artifacts, code scanning alerts and job logs.
-- Define retention and deletion for the server database, its backups, CI artifacts and logs.
+- Define retention and deletion for the server database (`CRAB_RETAIN_SCANS`, `CRAB_RETAIN_JOB_DAYS`), its backups, CI artifacts and logs.
 - Protect `CRAB_CREDENTIAL_KEY`, `CRAB_TOKEN`, worker tokens and provider keys in a secret store.
 
 [Network policy](network.md) · [CI runner](ci.md) · [Report formats](reporting.md) · [Report Analysis](analysis.md) · [Server reference](server.md) · [System owners](guides/system-owners.md) · [Roadmap and migrations](roadmap.md)

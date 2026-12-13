@@ -1,9 +1,9 @@
 """Background maintenance loop: lease expiry, sign-in failure pruning, scheduled scan enqueueing,
-finding history for pending scans and posture decisions for undecided scans."""
+finding history for pending scans, posture decisions for undecided scans and retention."""
 import logging
 import threading
 
-from . import posture
+from . import posture, retention
 from .history import process_pending
 from .service import enqueue_due, prune_login_failures, requeue_expired
 
@@ -40,6 +40,10 @@ class Scheduler:
             decided = posture.process_pending(db)
             if decided:
                 log.info("posture decided for %d scans", decided)
+        with self.sessions() as db:
+            scans, jobs = retention.prune(db, self.settings)
+            if scans or jobs:
+                log.info("retention deleted %d scans and %d finished jobs", scans, jobs)
         return created
 
     def _run(self):

@@ -7,7 +7,7 @@ is undecided. Undecided rows always follow every decided row of their project. T
 schema 4 upgrade and are decided in id order from the stored coverage, by the next upload of the
 project and by the schedule loop.
 """
-from sqlalchemy import select, update
+from sqlalchemy import func, select, update
 
 from ..engines import REGISTRY
 from ..policy import builtin_unevaluated
@@ -153,6 +153,18 @@ def choose(db, project, scan_id):
         # A later scan stored before schema 3 still waits for history processing to prepare its coverage.
         db.rollback()
         raise ApiError(409, "later scans are still waiting for history processing; try again later")
+
+
+def withdraw(db, project):
+    """Decide again, after the project's posture scan was deleted, every scan after the newest remaining posture
+    scan, or every scan when none remains, as `decide` would have without the deleted scan. Earlier decisions,
+    including a maintainer's choice, stand. The caller holds the project lock; scans waiting for history
+    processing stay undecided for the schedule loop."""
+    previous = db.scalar(select(func.max(Scan.id)).where(Scan.project_id == project.id, Scan.posture.is_(True)))
+    db.execute(update(Scan).where(Scan.project_id == project.id, Scan.id > (previous or 0)).values(posture=None)
+               .execution_options(synchronize_session=False))
+    while decide(db, project) == BATCH:
+        pass
 
 
 def gap(db, project, latest_id, posture_id):
