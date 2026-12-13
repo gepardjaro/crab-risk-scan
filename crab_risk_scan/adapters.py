@@ -204,12 +204,24 @@ def opengrep(doc, root):
     return result
 
 
-def gitleaks(doc, root):
+def gitleaks(doc, root, *, version=None):
     result = ImportResult()
     for row in array(doc):
         # Do not ingest Match, Secret, Fingerprint, commit messages or author metadata.
         rule = token(row["RuleID"])
-        cols = (row["StartColumn"], positive_integer(row["EndColumn"]) + 1) if row.get("StartColumn") else None
+        cols = None
+        if row.get("StartColumn"):
+            left = positive_integer(row["StartColumn"])
+            right = positive_integer(row["EndColumn"])
+            # Gitleaks v8.28.0 detect/location.go counts from the previous LF,
+            # including that byte. The first line has no preceding LF.
+            if version == "8.28.0":
+                shift_start = positive_integer(row["StartLine"]) > 1 and left > 1
+                if shift_start:
+                    left -= 1
+                if right > 1 and (shift_start or row["EndLine"] != row["StartLine"]):
+                    right -= 1
+            cols = (left, right + 1)  # CRAB uses an exclusive end.
         hit = source("gitleaks", "Sniffer", rule, relative_path(row["File"], root),
                      row["StartLine"], row["EndLine"], "unknown", columns=cols)
         hit.update(severity=secret_severity(rule), cwe=list(SECRET_CWE),

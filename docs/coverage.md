@@ -122,7 +122,7 @@ Policy files can override a rule's severity with `rules.severity`, for example `
 |---|---|
 | Bandit | `test_id`, severity, confidence, line range, byte offsets, `issue_cwe.id` as `cwe`, `more_info` as `help_uri` |
 | Opengrep | `check_id`, severity, line and column span, `extra.metadata.cwe` normalized to `CWE-n`, the first http(s) URL in `metadata.references`, `source` or `shortlink` as `help_uri`. Bundled IDs are reviews except `crab-browser-html-flow` with a valid trace, which has kind `vulnerability`. |
-| Gitleaks | Rule ID, file, line and column span. Secret, match, fingerprint and commit metadata are discarded. |
+| Gitleaks | Rule ID, file, line and column span. For engine and manifest inputs identifying 8.28.0, CRAB compensates for the preceding newline in later-line columns. Unversioned reports keep producer positions. Byte columns in multibyte text and the first line of a later scan fragment can still be approximate. Secret, match, fingerprint and commit metadata are discarded. |
 | Checkov | Check ID, severity, framework, resource, line range, `guideline` as `help_uri`. Results of the `secrets` framework become `secrets` findings (module Sniffer, severity high when Checkov gives none). Their resource is dropped, because Checkov sets it to the SHA-1 of the secret. |
 | ShellCheck | Code, level, span, `https://www.shellcheck.net/wiki/SC<code>` as `help_uri` |
 | PSScriptAnalyzer | Rule name, severity, extent, the Microsoft Learn rule page for built-in `PS*` rules as `help_uri` |
