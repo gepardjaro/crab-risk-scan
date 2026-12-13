@@ -411,13 +411,17 @@ def fixed_version(value):
     return first if re.fullmatch(r"[\w@.+:/~^!-]{1,256}", first, re.ASCII) else None
 
 
-def trivy_fixed_version(value, installed):
+def trivy_fixed_version(value, installed, *, os_package=False):
     """Choose the nearest proven upgrade from unordered Trivy release lines."""
     if not isinstance(value, str) or not value or len(value) > 16384:
         return None
     # A single distro-specific value is still useful evidence. Never order
     # distro revisions lexically or guess the applicable branch of a mixed list.
     single = fixed_version(value) if "," not in value else None
+    if os_package:
+        # Distro revisions such as Alpine r9 -> r10 can resemble SemVer
+        # prereleases while following different ordering rules.
+        return single
     candidates = [v.strip() for v in value.split(",")]
     versions = [installed, *candidates]
     if any(not v or len(v) > 256 for v in versions):
@@ -489,7 +493,8 @@ def trivy(doc, root, *, image=False, archive=None):
             hit["package"]["purl"] = purl_for(row.get("PkgIdentifier", {}).get("PURL"), hit["package"])
             if image:
                 hit["image_layer"] = layer_evidence(archive, row.get("Layer"), group["Class"])
-            fixed = trivy_fixed_version(row.get("FixedVersion"), row["InstalledVersion"])
+            fixed = trivy_fixed_version(row.get("FixedVersion"), row["InstalledVersion"],
+                                        os_package=group["Class"] == "os-pkgs")
             if fixed:
                 hit["fixed_version"] = fixed
             cwes = cwe_list(array(row.get("CweIDs") or []))

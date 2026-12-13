@@ -2,7 +2,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from crab_risk_scan.adapters import trivy_fixed_version
+from crab_risk_scan.adapters import trivy, trivy_fixed_version
 from crab_risk_scan.pipeline import scan
 from crab_risk_scan.reporting import collect
 from crab_risk_scan.reports import render
@@ -25,6 +25,13 @@ class TrivyFixes(unittest.TestCase):
             with self.subTest(installed=installed, versions=versions):
                 self.assertEqual(trivy_fixed_version(versions, installed), expected)
                 self.assertEqual(trivy_fixed_version(",".join(reversed(versions.split(","))), installed), expected)
+
+    def test_alpine_image_revisions_are_not_semver_prereleases(self):
+        for fixes, expected in (("1.2.3-r10", "1.2.3-r10"), ("1.2.3-r10, 1.2.4-r0", None)):
+            doc = trivy_doc([trivy_row(InstalledVersion="1.2.3-r9", FixedVersion=fixes)], image="a")
+            doc["Results"][0].update(Class="os-pkgs", Type="alpine")
+            hit, = trivy(doc, Path.cwd(), image=True).findings
+            self.assertEqual(hit.get("fixed_version"), expected)
 
     def test_advisory_uses_newer_release(self):
         row = trivy_row(InstalledVersion="3.2.6", FixedVersion="2.2.25, 3.1.23, 3.2.8")
