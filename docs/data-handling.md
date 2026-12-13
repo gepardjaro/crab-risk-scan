@@ -24,7 +24,7 @@ Notes:
 - **Server jobs never run online.** Job options accept only `engines`, `sbom` and `fail_on`, and the worker never passes `--online`.
 - **Online Trivy image scans.** An offline `trivy-image` scan reads the image from the local Docker, containerd or Podman store. `--online --image REF` drops that restriction, so Trivy can pull the image from its registry.
 - **Online Checkov and Helm.** With `--online`, Checkov also renders Helm charts with `helm template --dependency-update`, which downloads chart dependencies from the repositories the chart names and writes them into the target.
-- **Proxy variables.** Without a policy, CRAB's own connections honour `HTTP_PROXY`, `HTTPS_PROXY` and `NO_PROXY` from the environment, so whoever sets the environment can redirect them through a proxy. Under a policy, CRAB connects directly ([enforcement](network.md#enforcement)).
+- **Proxy variables.** Plain HTTP worker requests and CI uploads to loopback addresses bypass proxies. Without a policy, other CRAB connections honour `HTTP_PROXY`, `HTTPS_PROXY` and `NO_PROXY` from the environment, so whoever sets the environment can redirect them through a proxy. Under a policy, CRAB connects directly ([enforcement](network.md#enforcement)).
 - **`CRAB_CREDENTIAL_KEY`** is a local input of the scan and the worker's scan subprocess. CRAB uses it to compute credential fingerprints and never sends it.
 
 ### GitHub Action
