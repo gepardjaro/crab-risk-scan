@@ -165,7 +165,7 @@ Dependency paths: not supplied.
 ## package-lock.json: crab-demo-root 2.0.0 (npm)
 Dependency paths: not supplied.
 ### Manual review: 2.0.1
-- A saved Trivy fix represents one release line. Check the original advisory for alternatives.
+- Verify the applicable Trivy release line in the original advisory.
 ```
 
 Exit 0 means the export succeeded, not that the policy passed. Neither advisory becomes an automatic upgrade: one has no fix, and Trivy's single fixed version cannot establish the release line ([worklist results](../reporting.md#dependency-remediation-worklist)). The worklist sorts packages by manifest and package, not by KEV or severity, so take the order of work from the prioritized table above.
