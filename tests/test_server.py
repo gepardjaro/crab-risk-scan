@@ -790,6 +790,8 @@ class FindingTests(ServerCase):
             self.assertEqual(self.call("GET", f"/scans/{self.scan}/report?format={fmt}").status_code, 200, fmt)
         html = self.call("GET", f"/scans/{self.scan}/report?format=html")
         self.assertEqual(html.status_code, 200)
+        scanned_at = self.ok("GET", f"/scans/{self.scan}")["scanned_at"]
+        self.assertIn(scanned_at, html.text)
         self.assertTrue(html.headers["content-security-policy"].startswith("sandbox"))
         docx = self.call("GET", f"/scans/{self.scan}/report?format=docx&template=executive")
         self.assertEqual(docx.status_code, 200, docx.text[:200])
