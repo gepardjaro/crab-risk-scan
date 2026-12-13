@@ -672,6 +672,14 @@ exec "$CRAB_TEST_PYTHON" -m crab_risk_scan "$@"
         result, _, _ = self.run_scan(self.init, scenario="image-cache")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
+    def test_empty_restored_cache_seeds_from_the_image(self):
+        def prepare(project):
+            self.init(project)
+            (project / ".crab-cache").mkdir()
+
+        result, _, _ = self.run_scan(prepare, scenario="image-cache")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
     def prepare_stale(self, project):
         self.init(project)
         old = project / "crab-results"

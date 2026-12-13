@@ -411,7 +411,7 @@ Set `CRAB_TOKEN` as a masked CI/CD variable and `CRAB_SERVER_URL` and `CRAB_PROJ
 
 On a cache miss, the GitLab job seeds its writable cache from the scanner image’s prepared databases in `/opt/crab/cache` when present. Build or supply a prefetched image for offline use.
 
-The cache key includes `CI_COMMIT_REF_PROTECTED`. Only branch pipelines on protected branches push the cache (`policy: pull-push`); merge request, unprotected and tag pipelines only pull. Unprotected refs do not read the protected key, and the template never pushes the unprotected key. On a cache miss the scan copies `/opt/crab/cache` from the image if present; without a prepared image or cache, fetch the databases before relying on an offline result. `crab-scan` refuses to run when `CRAB_CACHE_DIR` is a symlink, is tracked by git or is not a directory, because the scanned repository would then supply the vulnerability databases.
+The cache key includes `CI_COMMIT_REF_PROTECTED`. Only branch pipelines on protected branches push the cache (`policy: pull-push`); merge request, unprotected and tag pipelines only pull. Unprotected refs do not read the protected key, and the template never pushes the unprotected key. On unprotected refs, plan for a cold cache every time. Use a prefetched scanner image or set `CRAB_UPDATE_DB=true` on a connected runner. On a missing or empty cache the scan copies `/opt/crab/cache` from the image if present; without a prepared image or cache, fetch the databases before relying on an offline result. `crab-scan` refuses to run when `CRAB_CACHE_DIR` is a symlink, is tracked by git or is not a directory, because the scanned repository would then supply the vulnerability databases.
 
 ## Azure Pipelines
 
