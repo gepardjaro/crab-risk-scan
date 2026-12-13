@@ -516,6 +516,7 @@
         "reason": {"$ref": "#/$defs/identifier"},
         "producer_version": {"$ref": "#/$defs/nullableIdentifier"},
         "rule_pack": {"$ref": "#/$defs/nullableIdentifier"},
+        "unevaluated_manifests": {"type": "array", "items": {"type": "string", "maxLength": 4096}},
         "frameworks": {"type": "array", "items": {"$ref": "#/$defs/frameworkCoverage"}},
         "targets": {"type": ["integer", "null"], "minimum": 0}
       },

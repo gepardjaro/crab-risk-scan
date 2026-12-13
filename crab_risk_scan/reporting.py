@@ -220,6 +220,8 @@ def collect(local, *, root, inputs=(), run_manifest=None, revision=None, branch=
             version = batch.version or version
             entry.update(producer_version=version, targets=batch.targets,
                          status=status if status in {"complete", "partial"} else "imported")
+            if batch.unevaluated_manifests:
+                entry["unevaluated_manifests"] = batch.unevaluated_manifests
             if batch.partial or status == "partial":
                 reason = "inventory_truncated" if meta.get("reason") == "inventory_truncated" else (
                     batch.partial_reason or "producer_partial")
