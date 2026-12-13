@@ -4,7 +4,7 @@ from pathlib import Path
 from urllib.parse import urlsplit, urlunsplit
 
 from . import __version__, dockerfile_build
-from .adapters import ADAPTERS, trivy
+from .adapters import ADAPTERS, gitleaks, trivy
 from .jinja import MESSAGES as JINJA_CONTEXTS
 from .image_provenance import classify, merge_evidence
 from .evidence import (CATEGORIES, INVALID, LEVELS, SourceLines, array, assign_fingerprints,
@@ -210,6 +210,8 @@ def collect(local, *, root, inputs=(), run_manifest=None, revision=None, branch=
             doc = load_json(path)
             if name == "trivy-image" and entry["origin"] == "engine" and "archive" in meta:
                 batch = trivy(doc, root, image=True, archive=meta["archive"])
+            elif name == "gitleaks":
+                batch = gitleaks(doc, root, version=version)
             else:
                 batch = ADAPTERS[name](doc, root)
             missing = []

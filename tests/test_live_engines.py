@@ -154,6 +154,16 @@ class LiveEngineTests(unittest.TestCase):
             self.assertEqual(report["imports"][0]["producer_version"],
                              load_lock()["engines"]["psscriptanalyzer"]["version"])
 
+    def test_gitleaks_later_line_columns_match_first_line(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            line = "token = 'SYNTHETIC_" + "9f8X1zd6Pw202k4UeCBQ'"
+            (root / "synthetic.txt").write_text(line + "\n\n" + line + "\n", encoding="utf-8")
+            report = engine_run(self, root, "gitleaks", 1)
+            self.assertNotIn(line, json.dumps(report))
+            self.assertEqual([(h["line"], h["column"], h["end_column"]) for h in report["findings"]],
+                             [(1, 1, len(line) + 1), (3, 1, len(line) + 1)])
+
     def test_bandit_and_shellcheck(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
