@@ -5,6 +5,7 @@ the dependency test a CRAB_CACHE_DIR prepared with `crab-risk-scan db update`.
 """
 import json
 import os
+import shutil
 import tempfile
 import unittest
 from pathlib import Path
@@ -99,7 +100,25 @@ class InfrastructureTests(unittest.TestCase):
             producers = {f["producer"] for f in report["findings"]}
             self.assertEqual(producers, {"trivy", "osv"})
             self.assertTrue(all(f["package"]["name"] == "requests" for f in report["findings"]))
-            self.assertTrue(report["imports"][0]["rule_pack"].startswith("trivy-db"))
+            self.assertTrue(report["imports"][0]["rule_pack"].startswith("trivy-db-v2"))
+
+    @unittest.skipUnless(os.getenv("CRAB_CACHE_DIR"), "requires databases prepared with `db update`")
+    def test_ignored_dev_lockfile_and_clean_source(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            target = shutil.copytree(Path(__file__).resolve().parents[1] / "examples/inventory", Path(tmp) / "src")
+            tools = target / "tools"
+            tools.mkdir()
+            (target / ".gitignore").write_text("tools/package-lock.json\n")
+            manifest = {"name": "demo-tools", "version": "1.0.0", "devDependencies": {"lodash": "4.17.10"}}
+            (tools / "package.json").write_text(json.dumps(manifest))
+            packages = {"": manifest, "node_modules/lodash": {"version": "4.17.10", "dev": True}}
+            (tools / "package-lock.json").write_text(json.dumps({"lockfileVersion": 3, "packages": packages}))
+            report = engine_run(self, target, "trivy,osv-scanner", 1)
+            self.assertEqual({(f["producer"], f["path"], f["package"]["name"]) for f in report["findings"]},
+                             {("trivy", "tools/package-lock.json", "lodash"),
+                              ("osv", "tools/package-lock.json", "lodash")})
+            osv = next(row for row in report["imports"] if row["producer"] == "osv")
+            self.assertEqual((osv["targets"], osv["rule_pack"]), (2, "osv-offline-v2"))
 
     def test_sbom_formats_from_one_run(self):
         root = Path(__file__).resolve().parents[1] / "examples/inventory"

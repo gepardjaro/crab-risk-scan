@@ -72,6 +72,7 @@ For PostgreSQL, set `POSTGRES_PASSWORD` and `CRAB_DATABASE_URL=postgresql+psycop
 | Schedule loop | `--no-scheduler` | `CRAB_SCHEDULER=0` | enabled |
 | Schedule loop interval in seconds | | `CRAB_SCHEDULER_INTERVAL` | 30 |
 | Trusted reverse proxies | `--forwarded-allow-ips` | `FORWARDED_ALLOW_IPS` (read by uvicorn) | `127.0.0.1` |
+| Failed sign-ins per account from all client addresses per lockout window | | `CRAB_LOGIN_MAX_FAILURES_PER_ACCOUNT` | 20 |
 | Failed sign-ins per client address per lockout window | | `CRAB_LOGIN_MAX_FAILURES_PER_CLIENT` (0 disables) | 100 |
 | Concurrent password hash computations | | `CRAB_PASSWORD_HASH_CONCURRENCY` | 4 |
 | OpenAPI document and Swagger UI | | `CRAB_API_DOCS=1` | disabled |
@@ -104,8 +105,8 @@ Projects that a principal cannot see answer 404. Visible projects with an insuff
 | Command | Effect |
 |---|---|
 | `admin create-user NAME [--role admin\|member] [--password-stdin]` | Create a user. Prompts twice on a terminal. |
-| `admin set-password NAME [--password-stdin]` | Replace the password, revoke sessions and clear the sign-in lockout |
-| `admin unlock NAME` | Clear the account's failed sign-in counter and lockout |
+| `admin set-password NAME [--password-stdin]` | Replace the password, revoke sessions and clear the account's sign-in lockouts |
+| `admin unlock NAME` | Clear the account's failed sign-in counters and lockouts, from every client address. The limit of a client address across accounts stays. |
 | `admin create-token NAME --scope SCOPE [--scope ...] [--project KEY] --output-file FILE` | Write the token to a new file in a private directory. Existing files and a directory reached through a link inside the working directory are refused. If the token cannot be written or saved, the file is removed. On POSIX the file has mode 0600. On Windows it inherits the directory's ACL, so it is only as private as that directory: use a directory whose ACL admits only the operator. |
 | `admin list-tokens [--project KEY]` | List tokens with their 12-character prefix, never the secret |
 
@@ -135,7 +136,7 @@ The worker reads its token from the `CRAB_WORKER_TOKEN` environment variable, wh
 
 Set `CRAB_CACHE_DIR` in the worker process to the trusted, prepared Trivy and OSV database cache outside all checkouts. There is no `worker --cache-dir` flag. For credential triage, the worker also needs `CRAB_CREDENTIAL_KEY`, described below. Neither setting on the API process changes a separate worker container’s environment.
 
-`--server` must use https unless it is a loopback address (`localhost`, `127.0.0.1` or `::1`) and must not contain credentials; otherwise the worker exits 2 at startup without contacting the server. Other `*.localhost` names count as remote because the system resolver may send them to DNS, while bare `localhost` normally resolves from the hosts file. `ci --server` keeps its older rule and still accepts `*.localhost` names over plain http. `--allow-insecure-server` lifts the https rule for a trusted private network and prints a warning, but it does not bypass a network policy. The rule looks only at `--server`: without a network policy the worker honours `HTTP_PROXY`, so a loopback URL can still reach the server through a plain-http proxy. Clear the proxy variables or set `NO_PROXY` for the server host, or use a network policy, which disables proxies.
+`--server` must use https unless it is a loopback address (`localhost`, `127.0.0.1` or `::1`) and must not contain credentials; otherwise the worker exits 2 at startup without contacting the server. Other `*.localhost` names count as remote because the system resolver may send them to DNS, while bare `localhost` normally resolves from the hosts file. `ci --server` applies the same loopback rule. `--allow-insecure-server` lifts the https rule for a trusted private network and prints a warning, but it does not bypass a network policy. Workers and CI uploads connect directly over plain HTTP to loopback addresses, even when `HTTP_PROXY` is set. Other connections continue to use system proxy settings unless a network policy disables proxies.
 
 Under a [network policy](network.md), the server origin needs the `server` purpose and git sources need `git`. A refused server stops the worker at startup with exit 2, and a refused git source fails the job before name resolution. The worker passes its `--network-policy` files to each scan. The Compose worker reaches the API at `http://api:8080` on the internal `workers` network and passes `--allow-insecure-server` for it. A policy still refuses that URL: plain http is allowed only for numeric loopback addresses. Under a policy, give the worker an HTTPS endpoint.
 
@@ -175,7 +176,7 @@ Each run checks the stored source and options again. Job and schedule options ac
 
 ## Triage and reports
 
-Credential exceptions apply only to findings with [keyed source evidence](integrations.md#credential-identity). Saving an exception for a tracking-only credential does not suppress it, even if a summary count suggests otherwise ([#104](https://github.com/jarhu/crab-risk-scan/issues/104), [#161](https://github.com/jarhu/crab-risk-scan/issues/161)). If a project key is lost or rotated, review both occurrences: comparison and history can mislabel a still-present credential as fixed/resolved ([#195](https://github.com/jarhu/crab-risk-scan/issues/195)).
+Credential exceptions apply only to findings with [keyed source evidence](integrations.md#credential-identity). Saving an exception answers 422 when stored findings of the project carry its fingerprint and all of them are tracking-only credentials ([exceptions](api.md#exceptions)). If a project key is lost or rotated, review both occurrences: comparison and history can mislabel a still-present credential as fixed/resolved ([#195](https://github.com/jarhu/crab-risk-scan/issues/195)).
 
 Exceptions are stored per project and per fingerprint. A project exception overrides the exception embedded in an uploaded report for the same fingerprint. Embedded exceptions without a project counterpart still apply. Expired exceptions (on or after `expires`) never suppress. Summary counts, findings, dashboards and report downloads use the current exceptions. The stored `policy` section and scan status record the gate result at scan time. Re-gate in CI with the exported exceptions file:
 
@@ -193,6 +194,32 @@ The server tracks each finding's state across the scans of a stream: one project
 
 Reports produced with `--service-map` or `--codeowners` carry per-finding ownership. The server stores it with each finding for the `service`, `owner` and `ownership` filters. Report downloads recount the ownership summary under the current exceptions. Ownership never grants access: a user named in CODEOWNERS still needs a project role.
 
+## SQLite data directory
+
+The SQLite database holds users, password hashes, session and API token digests, stored reports, SBOMs, findings and job log tails. `serve` and `admin` prepare its location before they open it, whether it comes from `--data-dir`, `CRAB_DATA_DIR`, the platform default or a `sqlite:///` URL in `--database` or `CRAB_DATABASE_URL`.
+
+| | POSIX | Windows |
+|---|---|---|
+| Missing directories | Created with mode 0700, whatever the umask | Created with mode 0700: Python 3.13 (also 3.12.4 and 3.11.10) restricts access to the owner; older versions inherit the parent's ACL |
+| Existing directories | Unchanged | Unchanged, inherited ACL |
+| Missing `crab.db` | Created empty with mode 0600 (`O_CREAT \| O_EXCL \| O_NOFOLLOW`) before SQLite opens it | Created by SQLite; inherits the directory's ACL |
+| `crab.db-wal`, `crab.db-shm`, `crab.db-journal` | SQLite gives them the database file's permissions, so 0600 for a database CRAB created | Inherited ACL |
+| Existing `crab.db` and companions | Unchanged; each must be a regular file, not a link. A startup warning names those that group or other accounts can access. | Unchanged; each must not be a link, junction or other reparse point |
+
+Directory links follow the [output file rules](reporting.md#output-files-and-directories): the working directory is untrusted unless it is the filesystem root or your home directory, so a relative data directory such as `--data-dir .crab-dev` must not pass through a symbolic link, junction or reparse point inside it. Other links are followed, except a POSIX symbolic link owned by another user than root or you. On Linux the parents of the data directory need only search permission (mode 0711 is enough); on other POSIX systems each parent must also be readable by the account that runs CRAB.
+
+A companion file without `crab.db` is refused, because SQLite would replay a stale journal into the new database: remove `crab.db-wal`, `crab.db-shm` and `crab.db-journal` together with `crab.db`. A refused location stops the server with `Server start failed: cannot prepare the SQLite database: ...` and an `admin` command with `admin: cannot prepare the SQLite database: ...`, both with exit status 2. SQLite opens the database by name after this check, so keep the data directory's parents writable only by the account that runs CRAB.
+
+| Path form | Handling |
+|---|---|
+| POSIX `//dir/crab.db` | Checked as `/dir/crab.db` |
+| Windows `\\?\C:\dir\crab.db` | Checked as `C:\dir\crab.db` |
+| Windows UNC `\\server\share\dir\crab.db`, `\\?\UNC\server\share\...` | Missing directories created as above and the files checked, but links in the path are followed: the share is your own choice, and a checkout cannot name one. SQLite's locking is unreliable on many network file systems, so prefer a local disk or PostgreSQL. |
+| Windows device paths `\\.\...` and other `\\?\...` forms | Refused |
+| URLs whose `uri` query flag is true (`uri=true`, `1`, `yes`, `on`, `t` or `y`) and `:memory:` | Passed to SQLite unchanged |
+
+On Windows the database is only as private as the data directory's ACL. The default, `%LOCALAPPDATA%\crab-risk-scan`, lies in the user profile. For an existing directory or another location, choose one whose ACL admits only the account that runs CRAB. PostgreSQL storage is outside these rules.
+
 ## Backup and restore
 
 | Database | Backup | Restore |
@@ -208,7 +235,7 @@ In Compose, the SQLite file is `/var/lib/crab/crab.db` in the `crab-data` volume
 |---|---|
 | Passwords | scrypt (N=2^15, r=8, p=1) with a random salt, compared in constant time; 10 to 1024 characters |
 | Sessions | Random bearer tokens, stored as SHA-256 digests, expiring after `CRAB_SESSION_HOURS`. Password changes and deactivation revoke them. |
-| Sign-in throttling | Each attempt is counted before the password check, atomically, so concurrent requests cannot exceed the limit. Five failures within 15 minutes lock the account name for 15 minutes; `CRAB_LOGIN_MAX_FAILURES_PER_CLIENT` failures lock the client address (429 with Retry-After). Behind a reverse proxy, pass `--forwarded-allow-ips` with the proxy address, otherwise every client shares the proxy's bucket. This account-wide lockout can be triggered deliberately ([#111](https://github.com/jarhu/crab-risk-scan/issues/111)). Rate-limit sign-in at the reverse proxy and use `crab-risk-scan admin unlock NAME` to recover. The schedule loop prunes expired records. |
+| Sign-in throttling | Each attempt is counted in each of its limits before the password check, atomically, so no limit admits more checks in one window than it allows. A window lasts 15 minutes from its first attempt. Five failures for an account from one client address lock the account for that address only; other addresses can still sign in. `CRAB_LOGIN_MAX_FAILURES_PER_ACCOUNT` failures from all addresses lock the account for every address, and `CRAB_LOGIN_MAX_FAILURES_PER_CLIENT` failures lock the address for every account. A lock lasts 15 minutes from the failure that set it. Locked attempts receive 429 with Retry-After and are not counted. IPv6 addresses count per /64 network. A successful sign-in starts a new window for its account and address, which also drops the attempts from that address still being checked. The account-wide count and the count of the address across accounts stay: with the default of 20, the account limit admits at most 100 failed attempts per hour against one account, unless an administrator clears its failures. Existing sessions keep working. Behind a reverse proxy, trust the proxy's `X-Forwarded-For` by passing its address with `--forwarded-allow-ips` (uvicorn trusts only 127.0.0.1 by default), and keep clients from reaching the server directly. Do not pass `*`: uvicorn then takes the first address in the header, which a client can set unless the proxy replaces the header. Without a trusted proxy address, every client shares the proxy's address, and five failures lock an account for everyone. These limits make a deliberate lockout harder but do not prevent it ([#111](https://github.com/jarhu/crab-risk-scan/issues/111)). With the defaults and no earlier failures, failures from four IPv4 addresses or four IPv6 /64 networks are enough to lock an account for everyone, and an account limit of five or less lets one address do it, as before. Rate-limit sign-in at the reverse proxy and use `crab-risk-scan admin unlock NAME` to recover. An administrator name other than `admin` (`CRAB_ADMIN_USERNAME` at the first start, or a rename later) keeps untargeted attempts away, but user names are not secret. The schedule loop prunes expired records. |
 | Password hashing | At most `CRAB_PASSWORD_HASH_CONCURRENCY` scrypt computations run at once. A request that waits more than 5 seconds receives 503 with Retry-After. |
 | Request bodies | Authorization happens before an upload body is read. At most two large bodies are buffered and parsed at once, off the event loop. `NaN` and `Infinity` are rejected. |
 | Uploads | Schema-3 validation with jsonschema. Errors name the JSON path and failing keyword, never the value. |
@@ -216,5 +243,6 @@ In Compose, the SQLite file is `/var/lib/crab/crab.db` in the `crab-data` volume
 | HTML reports | Downloaded with a sandbox Content Security Policy |
 | Transport | The server speaks plain HTTP. Terminate TLS at a reverse proxy and set `FORWARDED_ALLOW_IPS` to its address. |
 | SQLite | Write transactions serialize. Use PostgreSQL for many concurrent users or several API instances. |
+| SQLite files | See [SQLite data directory](#sqlite-data-directory). |
 
 [API reference](api.md) · [WebUI](webui.md) · [CI runner](ci.md) · [Reporting](reporting.md) · [Architecture](architecture.md)

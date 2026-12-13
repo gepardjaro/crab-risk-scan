@@ -12,13 +12,15 @@ import unicodedata
 from pathlib import Path
 
 from .evidence import token
+from .reports.files import UnsafeOutputError, checked_parent, normalize, private_directory
 
 FILE_LIMIT = 64 * 1024 * 1024
 TOTAL_LIMIT = 1024 * 1024 * 1024
 MANIFEST = "run-manifest.json"
 _CHUNK = 1024 * 1024
 _READ = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)
-_WRITE = (os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0))
+# How an UnsafeOutputError reason is reported as a keep() token; any other reason is write_failed.
+_UNSAFE = {"link": "symlink", "changed": "symlink", "not_directory": "not_directory"}
 
 
 # Characters HFS+ ignores in names (Apple TN1150), plus the byte order mark.
@@ -87,8 +89,25 @@ def overlapping(folder, other):
         return True
 
 
-def validate(path, directory, *, output_dir=None, cache_dir=None, engines="auto"):
-    """Refuse a --keep-raw path that exists or overlaps a scanned, uploaded or cached folder. No side effects."""
+def _operator_folder(path):
+    """Whether `path` is the filesystem root or the home directory, which are never a checkout."""
+    path = os.path.normcase(os.path.abspath(path))
+    return path in (os.path.normcase(Path(path).anchor), os.path.normcase(os.path.expanduser("~")))
+
+
+def roots(directory, workspace=None):
+    """The untrusted directories of the keep-raw path checks: the scanned directory and the CI workspace,
+    unless the workspace is the filesystem root or the home directory, as for the working directory.
+
+    The working directory is always added by the checks themselves."""
+    if workspace is not None and _operator_folder(workspace):
+        workspace = None
+    return tuple(path for path in (directory, workspace) if path is not None)
+
+
+def validate(path, directory, *, output_dir=None, cache_dir=None, engines="auto", workspace=None):
+    """Refuse a --keep-raw path that exists, overlaps a scanned, uploaded or cached folder or the CI workspace,
+    or passes through a link the checkout could have planted. No side effects."""
     if engines == "none":
         raise ValueError("--keep-raw requires at least one engine")
     absolute = Path(os.path.abspath(path))
@@ -97,10 +116,28 @@ def validate(path, directory, *, output_dir=None, cache_dir=None, engines="auto"
         raise ValueError("--keep-raw must name a new directory")
     if not os.path.isdir(absolute.parent):
         raise ValueError("--keep-raw requires an existing parent directory")
+    if workspace is not None and _operator_folder(workspace):
+        workspace = None
+    untrusted = roots(directory, workspace)
     for base, label in ((directory, "the scanned directory"), (output_dir, "--output-dir"),
-                        (cache_dir, "the engine cache")):
+                        (cache_dir, "the engine cache"), (workspace, "the CI workspace")):
         if base is not None and _overlaps(absolute, base):
             raise ValueError(f"--keep-raw must not overlap {label}")
+    # The same path checks as report outputs, so a checkout cannot redirect the raw copy.
+    try:
+        target = normalize(absolute)
+    except UnsafeOutputError:
+        raise ValueError("--keep-raw must be a local path") from None
+    try:
+        with checked_parent(target, untrusted=untrusted, create=False) as parent:
+            exists = parent.lstat(target.name) is not None
+    except UnsafeOutputError:
+        raise ValueError("--keep-raw must not pass through a link or junction inside the scanned directory, the CI "
+                         "workspace or the working directory, or through a link owned by another user") from None
+    except OSError:
+        raise ValueError("--keep-raw parent directory cannot be checked") from None
+    if exists:
+        raise ValueError("--keep-raw must name a new directory")
     return absolute
 
 
@@ -140,7 +177,8 @@ def _open_source(path):
 
 
 def _copy(source, folder, stem, budget):
-    """Copy one file. Returns (name or None, truncated); raises _Refused with a token."""
+    """Copy one file into the checked directory `folder`. Returns (name or None, truncated); raises _Refused
+    with a token."""
     fd = _open_source(source)
     if fd is None:
         return None, False
@@ -155,12 +193,13 @@ def _copy(source, folder, stem, budget):
         if amount > budget[0]:
             raise _Refused("size_budget")
         name = stem + (".truncated" if truncated else "") + ".json"
-        target = folder / name
         try:
-            out = os.open(target, _WRITE, 0o600)
+            out = folder.create(name)
+        except UnsafeOutputError:
+            raise _Refused("symlink") from None
         except OSError:
-            target = None
             raise _Refused("write_failed") from None
+        target = name
         closing = False
         try:
             remaining = amount
@@ -187,7 +226,7 @@ def _copy(source, folder, stem, budget):
             os.close(fd)
         if target is not None:
             with contextlib.suppress(OSError):
-                os.unlink(target)
+                folder.unlink(target)
 
 
 def _entry(producer, meta, name):
@@ -212,23 +251,28 @@ def _entry(producer, meta, name):
     return entry
 
 
-def keep(folder, inputs, revision=None):
+def keep(folder, inputs, revision=None, *, untrusted=()):
     """Copy the raw reports that executed engines left in `inputs` into the new folder `folder`.
 
     `inputs` are collect() inputs; an executed engine's meta carries `raw_files`, a list of
     (suffix, path). File names are `NN-<producer><suffix>.json`, where NN is the report's
-    imports[].input. Returns None or the first error token; later files are still attempted."""
-    folder = Path(folder)
+    imports[].input. The folder's path is checked again as validate() checked it, with the untrusted
+    directories `untrusted` (see roots()), and every file is created in the folder that was made, not by
+    path. Returns None or the first error token; later files are still attempted."""
     try:
-        os.mkdir(folder, 0o700)
-        if not stat.S_ISDIR(os.lstat(folder).st_mode):
-            return "not_directory"
+        with private_directory(folder, untrusted=untrusted) as created:
+            return _fill(created, inputs, revision)
     except FileExistsError:
         return "exists"
+    except UnsafeOutputError as exc:
+        return _UNSAFE.get(exc.reason, "write_failed")
     except PermissionError:
         return "permission_denied"
-    except OSError:
+    except (OSError, ValueError):
         return "write_failed"
+
+
+def _fill(folder, inputs, revision):
     first = None
     budget = [TOTAL_LIMIT]
     entries = []
@@ -256,13 +300,21 @@ def keep(folder, inputs, revision=None):
     manifest = {"version": 1, "revision": revision, "reports": [e for e in entries if e is not None]}
     data = (json.dumps(manifest, indent=2) + "\n").encode("utf-8")
     try:
-        out = os.open(folder / MANIFEST, _WRITE, 0o600)
+        out = folder.create(MANIFEST)
+    except UnsafeOutputError:
+        return first or "symlink"
+    except OSError:
+        return first or "write_failed"
+    try:
         try:
             view = memoryview(data)
             while view:
                 view = view[os.write(out, view):]
         finally:
-            os.close(out)
+            os.close(out)  # A deferred write error (quota, network file system) can surface only here.
     except OSError:
+        # A truncated manifest would replay as a misleading partial list: leave none.
+        with contextlib.suppress(OSError):
+            folder.unlink(MANIFEST)
         first = first or "write_failed"
     return first

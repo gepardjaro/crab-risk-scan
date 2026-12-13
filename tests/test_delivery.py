@@ -482,6 +482,101 @@ class JenkinsTemplateTests(unittest.TestCase):
         self.assertRegex(scan, r"withCredentials\(bindings\) \{\s+status = sh\(script: command, returnStatus: true\)")
         self.assertEqual(scan.count("status = sh("), 1)
 
+    def results_guard(self):
+        text = read(TEMPLATES[3])
+        self.assertNotIn("deleteDir", text)
+        self.assertEqual(text.count("sh '''"), 1)
+        guard = block_after(text, r"^ {20}sh '''$", 24)
+        # A single-quoted Groovy string passes the shell text unchanged only without backslashes.
+        self.assertNotIn("\\", guard)
+        self.assertIn('rm -rf -- "$CRAB_RESULTS"', guard)
+        # The guard runs before the scanner and without returnStatus, so a refusal fails the stage.
+        self.assertLess(text.index("sh '''"), text.index("status = sh("))
+        return guard
+
+    def run_guard(self, workspace, results):
+        bash = posix_bash()
+        if not bash:
+            self.skipTest("POSIX bash not available")
+        env = dict(os.environ, CRAB_RESULTS=results)
+        return subprocess.run([bash, "-c", self.results_guard()], cwd=workspace, env=env, capture_output=True,
+                              text=True, timeout=60)
+
+    @staticmethod
+    def make_victim(root):
+        victim = root / "victim"
+        (victim / "results").mkdir(parents=True)
+        (victim / "results" / "keep.txt").write_text("outside data")
+        (victim / "keep.txt").write_text("outside data")
+        return victim
+
+    def assert_untouched(self, victim):
+        self.assertEqual(sorted(p.relative_to(victim).as_posix() for p in victim.rglob("*")),
+                         ["keep.txt", "results", "results/keep.txt"])
+
+    def test_results_guard_refuses_a_linked_parent_without_following_it(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            workspace = root / "workspace"
+            workspace.mkdir()
+            victim = self.make_victim(root)
+            for results in ("out/results", "out/nested/results"):
+                with self.subTest(results=results):
+                    try:
+                        os.symlink(Path("..") / "victim", workspace / "out", target_is_directory=True)
+                    except OSError as error:
+                        self.skipTest(f"symlinks unavailable: {error}")
+                    run = self.run_guard(workspace, results)
+                    self.assertEqual(run.returncode, 2, run.stdout + run.stderr)
+                    self.assertIn("symlink", run.stdout)
+                    # The link is moved out of the workspace, so archiving the results folder finds nothing.
+                    self.assertFalse(os.path.lexists(workspace / "out"))
+                    self.assert_untouched(victim)
+
+    def test_results_guard_refuses_paths_that_leave_the_workspace(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            workspace = root / "workspace"
+            (workspace / "a").mkdir(parents=True)
+            victim = self.make_victim(root)
+            for results in (shell_path(victim), shell_path(victim / "results"), "../victim", "a/../../victim",
+                            "", ".", "./crab-results", "a//results", "a/", ".git/results", "a/.GIT"):
+                with self.subTest(results=results):
+                    run = self.run_guard(workspace, results)
+                    self.assertEqual(run.returncode, 2, run.stdout + run.stderr)
+                    self.assertIn("relative artifact directory", run.stdout)
+                    self.assert_untouched(victim)
+
+    def test_results_guard_removes_a_stale_folder(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            workspace = Path(tmp)
+            for results in ("crab-results", "reports/crab"):
+                with self.subTest(results=results):
+                    stale = workspace / results
+                    (stale / "sub").mkdir(parents=True)
+                    (stale / "sub" / "report.json").write_text("stale")
+                    run = self.run_guard(workspace, results)
+                    self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+                    self.assertFalse(stale.exists())
+            run = self.run_guard(workspace, "crab-results")
+            self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+
+    def test_results_guard_removes_only_a_linked_results_folder(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            workspace = root / "workspace"
+            workspace.mkdir()
+            victim = self.make_victim(root)
+            try:
+                os.symlink(Path("..") / "victim", workspace / "crab-results", target_is_directory=True)
+            except OSError as error:
+                self.skipTest(f"symlinks unavailable: {error}")
+            run = self.run_guard(workspace, "crab-results")
+            self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+            self.assertFalse((workspace / "crab-results").is_symlink())
+            self.assertFalse((workspace / "crab-results").exists())
+            self.assert_untouched(victim)
+
 
 class GitLabCacheTests(unittest.TestCase):
     def setUp(self):
@@ -498,7 +593,7 @@ class GitLabCacheTests(unittest.TestCase):
             "$CI_COMMIT_TAG": "pull",
         })
 
-    def run_scan(self, prepare, *, scenario="clean", gate=False):
+    def run_scan(self, prepare, *, scenario="clean", gate=False, results="crab-results", inspect=None):
         bash = posix_bash()
         if not bash:
             self.skipTest("POSIX bash not available")
@@ -527,7 +622,7 @@ exec "$CRAB_TEST_PYTHON" -m crab_risk_scan "$@"
                 script = script.replace("/opt/crab/cache", shell_path(image_cache))
             env = dict(os.environ, PATH=str(bin_dir) + os.pathsep + os.environ["PATH"],
                        CI_PROJECT_DIR=project.as_posix(), CRAB_CACHE_DIR=".crab-cache",
-                       CRAB_WORK_CACHE=(tmp_path / "work-cache").as_posix(), CRAB_RESULTS="crab-results",
+                       CRAB_WORK_CACHE=(tmp_path / "work-cache").as_posix(), CRAB_RESULTS=results,
                        CRAB_SCAN_PATH=".", CRAB_ENGINES="auto", CRAB_UPDATE_DB="false", CRAB_POLICY="",
                        CRAB_EXCEPTIONS="", CRAB_FAIL_ON="", CRAB_SBOM="false", CRAB_SERVER_URL="",
                        CRAB_PROJECT="", CRAB_EXTRA_ARGS="", GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull)
@@ -540,13 +635,15 @@ exec "$CRAB_TEST_PYTHON" -m crab_risk_scan "$@"
                                     timeout=60)
             if scenario == "image-cache":
                 self.assertEqual((project / ".crab-cache/trusted-db").read_text(), "seed")
-            report = project / "crab-results" / "report.json"
+            report = project / results / "report.json"
             if gate:
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                 self.assertTrue(report.is_file())
                 script = block_after(self.text.split("\ncrab-gate:\n", 1)[1], r"^    - \|$", 6)
                 result = subprocess.run([bash, "-c", script], cwd=project, env=env, capture_output=True,
                                         text=True, timeout=60)
+            if inspect:
+                inspect(project)
             return result, (project / ".crab-cache").exists(), report.exists()
 
     @staticmethod
@@ -634,6 +731,38 @@ exec "$CRAB_TEST_PYTHON" -m crab_risk_scan "$@"
         self.assertTrue(cache_back)
         self.assertFalse(report)
 
+    def test_linked_results_parent_is_refused_without_following_it(self):
+        def prepare(project):
+            self.init(project)
+            victim = project.parent / "victim"
+            (victim / "results").mkdir(parents=True)
+            (victim / "results" / "keep.txt").write_text("outside data")
+            try:
+                os.symlink(Path("..") / "victim", project / "out", target_is_directory=True)
+            except OSError as error:
+                self.skipTest(f"symlinks unavailable: {error}")
+
+        def inspect(project):
+            victim = project.parent / "victim"
+            self.assertEqual(sorted(p.relative_to(victim).as_posix() for p in victim.rglob("*")),
+                             ["results", "results/keep.txt"])
+
+        result, _, report = self.run_scan(prepare, results="out/results", inspect=inspect)
+        self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+        self.assertIn("symlink in the artifact parent path", result.stdout)
+        self.assertFalse(report)
+
+    @unittest.skipIf(os.name == "nt", "POSIX permissions only")
+    def test_results_folder_is_private(self):
+        for results in ("crab-results", "reports/crab"):
+            with self.subTest(results=results):
+                def inspect(project):
+                    self.assertEqual((project / results).stat().st_mode & 0o777, 0o700)
+
+                result, _, report = self.run_scan(self.init, results=results, inspect=inspect)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertTrue(report)
+
 
 class IgnoreFileTests(unittest.TestCase):
     def test_dockerignore_excludes_secrets_and_local_data(self):
@@ -690,6 +819,46 @@ class ReleaseWorkflowTests(unittest.TestCase):
         self.assertIn('imagetools inspect --raw "$ref"', public)
         self.assertNotIn("login-action", public)
         self.assertNotIn("packages:", public)
+
+
+    def test_wheel_and_sdist_are_attested_before_upload_without_build_steps(self):
+        text = read(ROOT / ".github" / "workflows" / "release.yml")
+        attest = job_section(text, "attest-dist")
+        self.assertIn("needs: [build, controls]", attest)
+        self.assertIn("id-token: write", attest)
+        self.assertNotIn("contents: write", attest)
+        # Only the downloaded build output is signed: no checkout, script or package install holds the OIDC token.
+        self.assertNotIn("run:", attest)
+        self.assertEqual([re.sub(r"@.*", "", action) for action in re.findall(r"uses: (\S+)", attest)],
+                         ["actions/download-artifact", "actions/attest-build-provenance"])
+        needs = re.search(r"^    needs: \[(.+)\]$", job_section(text, "pypi"), re.MULTILINE)
+        self.assertIn("attest-dist", needs[1].split(", "))
+
+    def test_release_evidence_is_published_only_after_verification(self):
+        text = read(ROOT / ".github" / "workflows" / "release.yml")
+        evidence = job_section(text, "evidence")
+        self.assertIn("if: github.event_name == 'push' && github.ref_type == 'tag'", evidence)
+        self.assertIn("\n    environment:\n      name: release\n", evidence)
+        needs = re.search(r"^    needs: \[(.+)\]$", evidence, re.MULTILINE)
+        self.assertTrue({"build", "stage", "attest-dist", "verify-published"} <= set(needs[1].split(", ")))
+        self.assertNotIn("--clobber", evidence)
+        self.assertNotIn("gh release upload", evidence)
+        for option in ("--cert-identity", "--source-ref", "--source-digest", "--signer-digest", "--deny-self-hosted-runners"):
+            self.assertIn(option, evidence)
+        # Draft first, complete uploads checked, then publish, then an anonymous read-back.
+        order = ["-F draft=true", "--complete", "-F draft=false", "release_evidence.py verify"]
+        positions = [evidence.index(marker) for marker in order]
+        self.assertEqual(positions, sorted(positions))
+        self.assertIn("name: release-evidence-${{ github.run_attempt }}", evidence)
+
+    def test_documented_verification_pins_the_source_identity(self):
+        text = read(ROOT / "docs" / "ci.md")
+        section = text[text.index("### Verifying a release"):text.index("### Release settings")]
+        for option in ("--cert-identity", "--source-ref", "--source-digest", "--signer-digest", "--deny-self-hosted-runners"):
+            self.assertIn(option, section)
+        self.assertNotIn("--owner", section)
+        self.assertNotIn("--ignore-missing", section)
+        self.assertNotRegex(section, r"oci://ghcr\.io/\S+:\d")
 
 
 class RequirementTests(unittest.TestCase):

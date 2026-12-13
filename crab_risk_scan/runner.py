@@ -159,7 +159,7 @@ def path_prefix(directory, workspace):
         return ""
     try:
         relative = Path(directory).resolve().relative_to(Path(workspace).resolve())
-    except (ValueError, OSError):
+    except (ValueError, OSError, RuntimeError):
         return ""
     return "" if relative == Path(".") else relative.as_posix() + "/"
 
@@ -448,6 +448,12 @@ def summary_lines(report, *, exit_code, output_dir=None, upload=None):
             if base := image.get("base"):
                 lines.append(f"Base image {plain(base['expected_digest'])}: {plain(base['status'])}"
                              + (f" ({plain(base['reason'])})" if base.get("reason") else f"; {base['prefix_layers']} inherited layers"))
+            if trust := image.get("trust"):
+                # Fixed outcome and reason tokens only; never identities, builders or statements.
+                checks = [f"{name} {plain(trust[name]['outcome'])}"
+                          + (f" ({plain(trust[name]['reason'])})" if trust[name].get("reason") else "")
+                          for name in ("signature", "provenance") if name in trust]
+                lines.append(f"Image trust: {plain(trust['verdict'])}; " + ", ".join(checks))
     for row in report.get("image_inventories") or ():
         label = f"Image inventory {plain(row.get('image_digest'))} ({plain(row.get('platform'))}): "
         if row.get("status") == "complete":
@@ -898,7 +904,7 @@ def add_cli(subparsers):
 
 def run_ci(args):
     """`crab-risk-scan ci` handler."""
-    from . import pipeline, reachability
+    from . import engines, image_trust, pipeline, reachability
     from .integrity import IntegrityError
 
     for stream in (sys.stdout, sys.stderr):
@@ -924,16 +930,15 @@ def run_ci(args):
     args.revision = args.revision or platform.revision
     args.branch = args.branch or platform.branch
     args.repository = args.repository or platform.repository
-    if (args.ownership_root is None and (args.service_map or args.codeowners) and platform.workspace
-            and Path(args.directory).resolve().is_relative_to(Path(platform.workspace).resolve())):
-        # Monorepo jobs scan a subdirectory; CODEOWNERS and service paths are relative to the checkout.
-        args.ownership_root = Path(platform.workspace)
     symbols = getattr(args, "advisory_symbols", None)
     if symbols is not None and platform.workspace and reachability.inside(symbols, platform.workspace):
         # The whole checkout is untrusted in CI, not only the scanned subdirectory.
         parser.error(reachability.MESSAGE)
     try:
-        options = pipeline.options_from_args(args)
+        options = pipeline.options_from_args(args, workspace=platform.workspace)
+    except pipeline.ScanPathError as exc:
+        print(f"crab-risk-scan ci: error: {exc}", file=sys.stderr)
+        return 2
     except IntegrityError as exc:
         # Strict mode was requested but cannot be honoured: record why, like any scan without a report.
         print(f"error: {plain(str(exc))}", file=sys.stderr)
@@ -942,9 +947,13 @@ def run_ci(args):
         return 2
     except ValueError as exc:
         parser.error(str(exc))
+    trust = options.image_trust_policy
+    if trust is not None and platform.workspace and trust.inside(platform.workspace):
+        # The trust policy and the material it names are operator files; the whole checkout is untrusted in CI.
+        parser.error(image_trust.MESSAGE)
     try:
         result = pipeline.execute(options)
-    except (OSError, ValueError) as exc:
+    except (engines.EngineError, OSError, ValueError) as exc:
         reason = str(exc) if type(exc) is ValueError else type(exc).__name__
         print(f"error: scan failed: {plain(reason)}", file=sys.stderr)
         raw_error = getattr(exc, "raw_error", None)
