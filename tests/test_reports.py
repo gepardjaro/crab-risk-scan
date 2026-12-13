@@ -98,6 +98,12 @@ class ReportTests(unittest.TestCase):
                         self.assertEqual(result["errors"], [])
                         self.assertEqual(len(result["findings"]), code)
 
+    def test_osv_unversioned_source_is_visible(self):
+        doc = osv_doc("requirements.txt", [], version="")
+        with tempfile.TemporaryDirectory() as tmp:
+            result = self.scan(0, tmp, "--osv", save(tmp, "input.json", doc))
+            self.assertEqual(result["imports"][0]["unevaluated_manifests"], ["requirements.txt"])
+
     def test_duplicate_import_and_priority(self):
         args = ("examples/demo", "--trivy", REPORT, "--trivy", REPORT)
         data = self.scan(1, *args)
