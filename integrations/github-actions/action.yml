@@ -1,3 +1,6 @@
+# Offline Trivy and OSV scans need a trusted database cache outside the checkout.
+# On a cold runner, set update-db: true on a connected run.
+# The mounted cache starts empty even with a prefetched image. Missing databases cause exit 2.
 name: CRAB risk scan
 description: Scan the checkout with the CRAB scanner image, publish SARIF and enforce the CRAB policy.
 author: CRAB
