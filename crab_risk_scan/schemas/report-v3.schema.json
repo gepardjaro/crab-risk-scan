@@ -861,6 +861,7 @@
         "minimum_severity": {"anyOf": [{"$ref": "#/$defs/level"}, {"const": "none"}]},
         "new_only": {"type": "boolean"},
         "include_review": {"type": "boolean"},
+        "unknown_below_threshold": {"type": "integer", "minimum": 1},
         "actionable": {"type": "integer", "minimum": 0},
         "suppressed": {"type": "integer", "minimum": 0},
         "disabled_findings": {"type": "integer", "minimum": 0},

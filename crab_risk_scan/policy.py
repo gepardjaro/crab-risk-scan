@@ -703,6 +703,10 @@ def evaluate(report, *, policy=None, exceptions=None, fail_on=None, new_since=No
                         "disabled_findings": disabled, "violations": violations,
                         "expired_exceptions": [{"fingerprint": k, "expires": v} for k, v in sorted(expired.items())],
                         "stale_exceptions": stale}
+    if threshold is not None and rules.fail_on != "unknown":
+        unscored = sum(f["severity"] == "unknown" for f in considered)
+        if unscored:
+            report["policy"]["unknown_below_threshold"] = unscored
     if disabled_rules:
         report["policy"]["disabled_rules"] = sorted(disabled_rules)
     reordered = ordered(report, REPORT_ORDER)

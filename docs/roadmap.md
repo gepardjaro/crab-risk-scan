@@ -6,6 +6,8 @@ The [original phases 1–4](https://github.com/jarhu/crab-risk-scan/blob/c9aee35
 
 ## CLI migration
 
+Schema 3 adds optional `policy.unknown_below_threshold`. Update strict readers before ingesting reports with unscored findings and an explicit severity cutoff.
+
 `ci --server http://x.localhost` now exits 2 before scanning because a resolver may send subdomains of `localhost` to DNS. Use HTTPS for those names. For local plain HTTP use `localhost`, `127.0.0.1` or `[::1]`. CI uploads and worker requests to those plain HTTP endpoints now bypass proxies. An active network policy still requires an explicitly allowed numeric loopback origin. See [#197](https://github.com/jarhu/crab-risk-scan/issues/197) and [#198](https://github.com/jarhu/crab-risk-scan/issues/198).
 
 Dependency scans now cover [ignored lockfiles and development dependencies](integrations.md#engines) ([#148](https://github.com/jarhu/crab-risk-scan/issues/148), [#151](https://github.com/jarhu/crab-risk-scan/issues/151)). This can surface additional findings and change the policy result. OSV also counts lockfiles with versioned packages but no advisories in `targets` ([#130](https://github.com/jarhu/crab-risk-scan/issues/130)). For `--new-since`, generate a fresh baseline with the updated scanner. Findings missing across the change to `osv-offline-v2`, `osv-online-v2` or `trivy-db-v2` stay `unverified`. Trivy image scans and the report schema are unchanged.
