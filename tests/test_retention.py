@@ -269,12 +269,13 @@ class ScanRetentionTests(RetentionCase):
     def test_history_names_deleted_scans_and_keeps_their_owners(self):
         self.ok("PUT", "/projects/demo/remediation-policy",
                 json={"windows": {level: 1 for level in service.SEVERITIES}})
-        owned = self.send(owned_report(), at=moment(-60))["id"]
+        owned_at = moment(-60)
+        owned = self.send(owned_report(), at=owned_at)["id"]
         self.send(report("r2", drop={"B323"}, errors=[{"reason": "timeout", "producer": "bandit"}]), at=moment(1))
         self.assertEqual(self.prune(1), 1)
         entry = self.entry(B323)
         self.assertEqual((entry["status"], entry["last_seen"]), ("unverified", {
-            "scan_id": owned, "at": moment(-60), "available": False}))
+            "scan_id": owned, "at": owned_at, "available": False}))
         self.assertTrue(entry["stream"]["truncated"])
         self.assertTrue(entry["absent_since"]["available"])
         self.assertEqual([event["available"] for event in entry["events"]], [False, True])
