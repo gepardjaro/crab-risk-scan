@@ -525,6 +525,10 @@ class Worker:
             sbom = json.loads(sbom_path.read_text(encoding="utf-8")) if sbom_path.is_file() else None
         except (OSError, ValueError, RecursionError):
             raise JobError("scan produced an unreadable report", log) from None
+        if isinstance(report, dict) and isinstance(report.get("errors"), list) and isinstance(report.get("findings"), list):
+            status = "incomplete" if code == 2 or report["errors"] else "complete"
+            summary = f"Scan {status}, {len(report['findings'])} findings, {len(report['errors'])} errors (exit {code})"
+            log = tail(f"{log.rstrip()}\n{summary}" if log else summary)
         return report, sbom, log
 
     def send(self, path, body, attempts=3, check=None):

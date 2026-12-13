@@ -134,6 +134,8 @@ crab-risk-scan worker --server https://crab.example.com \
 
 The worker reads its token from the `CRAB_WORKER_TOKEN` environment variable, which keeps it out of process listings; `--token` exists but exposes the token on the command line. The startup line names only the server's scheme, host and port, never the path or query of `--server`.
 
+A successful job means the report was delivered. Check the last line of the job log for scan completeness, finding and error counts, and the scanner exit status.
+
 Set `CRAB_CACHE_DIR` in the worker process to the trusted, prepared Trivy and OSV database cache outside all checkouts. There is no `worker --cache-dir` flag. For credential triage, the worker also needs `CRAB_CREDENTIAL_KEY`, described below. Neither setting on the API process changes a separate worker container’s environment.
 
 `--server` must use https unless it is a loopback address (`localhost`, `127.0.0.1` or `::1`) and must not contain credentials; otherwise the worker exits 2 at startup without contacting the server. Other `*.localhost` names count as remote because the system resolver may send them to DNS, while bare `localhost` normally resolves from the hosts file. `ci --server` applies the same loopback rule. `--allow-insecure-server` lifts the https rule for a trusted private network and prints a warning, but it does not bypass a network policy. Workers and CI uploads connect directly over plain HTTP to loopback addresses, even when `HTTP_PROXY` is set. Other connections continue to use system proxy settings unless a network policy disables proxies.
