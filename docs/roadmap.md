@@ -133,6 +133,12 @@ Opt-in `--profile ID` on `scan`, `ci` and `gate`, and the optional policy v1 `pr
 
 `scan` becomes the full scan and absorbs `collect`. Pass `--engines none` to import saved reports without running engines. Reports move to schema 3. Fingerprints change, so regenerate suppressions as exceptions v2 files. Python 3.10 is no longer supported.
 
+### Upgrading to retention and scan deletion
+
+The server database moves to schema 5 on first start (#112). It adds `schedules.skipped_runs` and `schedules.last_skipped_at`, `history_streams.truncated` and `history_streams.applied_run`, `finding_history.owners`, filled from the first finding with the row's fingerprint in its last-seen scan, the `history_revisions` and `history_coverage` tables and the `ix_scans_project_branch` index. On SQLite it also adds `crab_sequences`, seeded with the highest scan and job ids. Stop every older API instance before starting this release: a release with schema 4 refuses to start on a schema-5 database.
+
+Retention stays off until `CRAB_RETAIN_SCANS` or `CRAB_RETAIN_JOB_DAYS` is set ([retention and deletion](server.md#retention-and-deletion)). A due schedule run that finds the project's queue full no longer records a failed job; it increments the schedule's `skipped_runs`. The API changes are additive: `DELETE /scans/{id}` for administrators, `skipped_runs` and `last_skipped_at` on schedules, and `stream.truncated` and `available` on finding history points and events. Remediation reads owners from each finding history row instead of the findings of its last-seen scan, with the same result for history written before the upgrade.
+
 ### Upgrading workers for project-confined path jobs
 
 Stop workers before upgrading the API, then restart them with the matching worker release.

@@ -11,12 +11,12 @@ The WebUI is a single-page application for the CRAB server. It lives in `web/` (
 | `/projects` | Projects | List with role, and the policy status (marked "coverage incomplete" when the scan skipped or partially evaluated an input) and open findings of each project's posture scan. A project whose newest scan did not replace it shows "Newer scan #N not counted". Administrators also see a create form. |
 | `/projects/:key` | Project overview | Severity cards, category bars, policy status, trend, top rules and packages, and recent scans, all from the posture scan. Scans are marked "coverage incomplete" in the same way. When the latest scan did not replace the posture scan, a notice names both scans and why, for example the producers the latest scan did not evaluate. Maintainers can use the latest scan for figures from that notice. |
 | `/projects/:key/scans` | Scan history | Scans from newest to oldest, with the same coverage marker. Select two scans, on one page or on different pages, to compare the newer one (head) with the older one (base). The selection count lists the selected scans, and "Clear selection" empties it. |
-| `/scans/:id` | Scan detail | Metadata, policy result and violations, a coverage marker and notice when coverage is incomplete without errors, expired and stale exceptions, coverage table from `imports` plus built-in scopes from `container_coverage` and `parser_coverage` that had something to evaluate, errors, embedded comparison, and report downloads. |
+| `/scans/:id` | Scan detail | Metadata, policy result and violations, a coverage marker and notice when coverage is incomplete without errors, expired and stale exceptions, coverage table from `imports` plus built-in scopes from `container_coverage` and `parser_coverage` that had something to evaluate, errors, embedded comparison, and report downloads. Administrators can delete the scan. |
 | `/scans/:id/findings` | Findings | Filters for severity, category, status, producer, kind, new and free text. When the scan has ownership data, filters for service, owner (with "Unowned" for findings without owners) and ownership state (one service, shared, no service, no path) and a Service column are added. Filters are kept in the URL. Opening a finding shows a detail drawer with the finding's service and owners, its dependency paths and Python reachability evidence when the scan recorded them, its history, and a triage form. |
 | `/scans/:id/compare?base=:id` | Compare | Lists new, fixed and unverified findings and counts unchanged ones. Marks a base or head scan with incomplete coverage. |
 | `/projects/:key/exceptions` | Exceptions | Lists, edits and deletes exceptions, and downloads the exceptions v2 export for CI. |
 | `/projects/:key/jobs` | Jobs | A run form for a server path or git source, with engines, SBOM and fail-on options, and the project's job list. The list refreshes every 3 seconds while a job is queued or running. |
-| `/projects/:key/schedules` | Schedules | Creates, edits, enables, disables and deletes cron schedules, with the next and last run in UTC. |
+| `/projects/:key/schedules` | Schedules | Creates, edits, enables, disables and deletes cron schedules, with the next and last run in UTC and the runs skipped because the job queue was full. |
 | `/projects/:key/settings` | Project settings | Project details, members and roles, and project tokens. The scan path is editable by administrators and shown read-only to maintainers. A new token's secret is shown once. |
 | `/admin/users` | Users | Creates, edits, deactivates and deletes users. |
 | `/admin/tokens` | Service tokens | Worker, upload and read tokens, either global or bound to a project. A new token's secret is shown once. |
@@ -47,7 +47,7 @@ The earlier credential stays unverified when the same producer still reports cre
 
 | Role | What the WebUI shows |
 |---|---|
-| Global `admin` | Every page and every control, including project create and delete, users, service tokens, workers and the global job queue. |
+| Global `admin` | Every page and every control, including project create and delete, scan delete, users, service tokens, workers and the global job queue. |
 | Project `maintainer` | The triage form, exception edit and delete, the run form, job cancel, schedule controls, project detail edits, member management and project tokens. |
 | Project `viewer` | Read-only access. Some Jobs, Schedules and Settings tabs may be visible even when the API refuses access ([#115](https://github.com/jarhu/crab-risk-scan/issues/115)). |
 | Global `member` without membership | An empty project list. |
