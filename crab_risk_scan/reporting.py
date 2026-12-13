@@ -184,7 +184,7 @@ def collect(local, *, root, inputs=(), run_manifest=None, revision=None, branch=
     imports = []
     report_version = __version__
     for index, (name, path, meta) in enumerate(inputs, 1):
-        meta = dict(meta or {})
+        meta = meta or {}
         version, rule_pack = (identifier(meta.get(k)) for k in ("version", "rule_pack"))
         status = meta.get("status")
         entry = {"input": index, "producer": name, "origin": meta.get("origin", "report"), "status": "failed",
@@ -212,6 +212,12 @@ def collect(local, *, root, inputs=(), run_manifest=None, revision=None, branch=
                 batch = trivy(doc, root, image=True, archive=meta["archive"])
             else:
                 batch = ADAPTERS[name](doc, root)
+            missing = []
+            if meta.get("expected_lockfiles") and name in {"trivy", "osv"}:
+                missing = missing_lockfiles(name, doc, root, meta["expected_lockfiles"])
+                if missing:
+                    batch.partial = True
+                    batch.partial_reason = "lockfile_not_reported"
             if batch.version and version and batch.version != version:
                 raise ValueError("version mismatch")
             if (name == "checkov" and "selected_frameworks" in meta
@@ -223,10 +229,20 @@ def collect(local, *, root, inputs=(), run_manifest=None, revision=None, branch=
             if batch.unevaluated_manifests:
                 entry["unevaluated_manifests"] = batch.unevaluated_manifests
             if batch.partial or status == "partial":
-                reason = "inventory_truncated" if meta.get("reason") == "inventory_truncated" else (
-                    batch.partial_reason or "producer_partial")
+                reason = meta.get("reason")
+                if reason != "inventory_truncated" and not (
+                        status == "partial" and name in {"trivy", "osv"} and reason == "lockfile_not_reported"):
+                    reason = batch.partial_reason or "producer_partial"
                 entry.update(status="partial", reason=reason)
-                errors.append({"input": index, "producer": name, "reason": reason})
+                if missing:
+                    # --keep-raw serializes this engine metadata after collection. Manifest v1
+                    # carries the coverage outcome without storing the checkout inventory.
+                    if meta.get("raw_files"):
+                        meta.update(status="partial", reason=reason)
+                    errors.extend({"input": index, "producer": name, "path": path, "reason": reason}
+                                  for path in missing)
+                else:
+                    errors.append({"input": index, "producer": name, "reason": reason})
             for hit in batch.findings:
                 hit.setdefault("producer_version", version)
                 hit.update(rule_pack=rule_pack, inputs=[index])
@@ -319,6 +335,15 @@ def collect(local, *, root, inputs=(), run_manifest=None, revision=None, branch=
         from .reachability import assess
         report["reachability"] = assess(report["findings"], root, advisory_symbols)
     return report
+
+
+def missing_lockfiles(name, doc, root, expected):
+    from .evidence import relative_path
+    if name == "trivy":
+        paths = (item["Target"] for item in doc.get("Results", []))
+    else:
+        paths = (item["source"]["path"] for item in doc["results"] if item["source"]["type"] == "lockfile")
+    return sorted(set(expected) - {relative_path(path, root) for path in paths})
 
 
 def identifier(value):

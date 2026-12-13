@@ -1223,6 +1223,13 @@ def run_engines(options, work_root, *, archive=None, omit_image=False, into=None
             status, reason = "failed", "execution_policy_unreadable"
         else:
             status, reason = run_engine(engine, ctx, options.engine_timeout)
+        if name in {"trivy", "osv-scanner"} and status in {"complete", "skipped"}:
+            # Start with lockfiles supported by both live scanners. Saved imports can cover a subset.
+            expected = [path for path in files.paths if PurePosixPath(path).name in {"uv.lock", "package-lock.json"}]
+            if expected and status == "skipped" and reason == "no_packages":
+                status, reason = "failed", "lockfile_not_reported"
+            elif expected:
+                meta["expected_lockfiles"] = expected
         if truncated and status in {"complete", "partial", "skipped"}:
             status, reason = ("partial" if ctx.report.is_file() else "failed"), "inventory_truncated"
         meta["status"] = status

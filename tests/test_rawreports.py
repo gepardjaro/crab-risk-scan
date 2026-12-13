@@ -269,6 +269,33 @@ class KeepTests(Folder):
                          [f["fingerprint"] for f in result.report["findings"]])
         self.assertEqual(replay.report["imports"][0]["origin"], "manifest")
 
+    def test_missing_lockfile_stays_partial_on_manifest_replay(self):
+        (self.target / "uv.lock").touch()
+        for db in (self.cache / "trivy/db/trivy.db", engines.osv_database_dir(self.cache) / "PyPI/all.zip"):
+            db.parent.mkdir(parents=True)
+            db.touch()
+        paths = {}
+        for tool, flag, doc in (
+            ("trivy", "--output", {"SchemaVersion": 2, "ArtifactType": "filesystem", "Results": []}),
+            ("osv-scanner", "--output-file", {"results": []}),
+        ):
+            body = ("if sys.argv[1] == 'version': print('{}'); sys.exit(0)\n"
+                    f"out = sys.argv[sys.argv.index({flag!r}) + 1]\n"
+                    f"open(out, 'w').write(json.dumps({doc!r}))\n")
+            paths[tool] = fake_engine(self.base / "bin" / tool, body, version="1.2.3")
+
+        live = pipeline.execute(self.options(engines="trivy,osv-scanner", engine_paths=paths))
+        self.assertIsNone(live.raw_error)
+        self.assertEqual([e["path"] for e in live.report["errors"]], ["uv.lock", "uv.lock"])
+        manifest = self.raw / "run-manifest.json"
+        replay = pipeline.execute(ScanOptions(self.target, engines="none", run_manifest=manifest))
+        for result in (live, replay):
+            self.assertEqual(result.exit_code, 2)
+            self.assertEqual([(i["producer"], i["status"], i.get("reason")) for i in result.report["imports"]],
+                             [("trivy", "partial", "lockfile_not_reported"), ("osv", "partial", "lockfile_not_reported")])
+            self.assertEqual([e["reason"] for e in result.report["errors"]], ["lockfile_not_reported"] * 2)
+        self.assertNotIn("uv.lock", manifest.read_text())
+
     def test_invalid_report_is_kept_and_replays_its_reason(self):
         body = "open(sys.argv[sys.argv.index('-o') + 1], 'w').write('{not json " + CANARY + "')\n"
         result = pipeline.execute(self.options(body))
