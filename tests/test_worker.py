@@ -149,6 +149,17 @@ class WorkerUnitTests(unittest.TestCase):
         command = self.worker.command(self.root, output, {"engines": "trivy,osv"})
         self.assertEqual(command[command.index("--engines") + 1], "trivy,osv-scanner")
 
+    def test_incomplete_report_is_visible_in_worker_log(self):
+        job = {"source": {"type": "path", "path": str(self.root / "demo"), "scope": "worker"}}
+        def incomplete(command, workdir, heartbeat):
+            (workdir / "out" / "report.json").write_text(json.dumps({"errors": [{}], "findings": []}))
+            return 2, ""
+
+        with mock.patch.object(self.worker, "run_scan", side_effect=incomplete):
+            _, _, log = self.worker.execute(job, Path(self.temp.name), None)
+        self.assertIn("Scan incomplete", log)
+        self.assertIn("exit 2", log)
+
     def test_scan_child_keeps_its_temporary_files_in_the_job_directory(self):
         workdir = Path(self.temp.name) / "job"
         workdir.mkdir()
