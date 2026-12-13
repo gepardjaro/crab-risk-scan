@@ -119,7 +119,11 @@ def clean_repository(value):
     if not host:
         raise ValueError("invalid repository URL")
     netloc = ("[" + host + "]" if ":" in host else host) + (f":{parts.port}" if parts.port else "")
-    return urlunsplit((parts.scheme, netloc, parts.path, "", ""))
+    # Lowercasing the host can lengthen it ("İ" becomes two characters): keep only a URL the schema accepts.
+    cleaned = urlunsplit((parts.scheme, netloc, parts.path, "", ""))
+    if http_uri(cleaned) is None:
+        raise ValueError("invalid repository URL")
+    return cleaned
 
 
 def snapshot(revision, branch, repository, errors):

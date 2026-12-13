@@ -113,10 +113,9 @@ class RenderedComposeTests(unittest.TestCase):
                 malformed["container_coverage"]["compose-rendered"] = value
                 baseline.write_text(json.dumps(malformed))
                 candidate, _ = self.scan("ci", 2, "--new-since", baseline, "--policy", policy)
-                self.assertEqual(candidate["comparison"]["rendered_compose"], "unverified")
-                self.assertIn({"reason": "rendered_compose_baseline_unverified"}, candidate["errors"])
-                self.assertEqual(candidate["comparison"]["fixed"], [])
-                self.assertTrue(candidate["comparison"]["unverified"])
+                # Issue #110: a baseline that does not match the report schema is refused as a whole.
+                self.assertIn({"reason": "invalid_comparison_base"}, candidate["errors"])
+                self.assertNotIn("comparison", candidate)
 
     def test_inside_checkout_input_refused(self):
         self.rendered = self.repo / "rendered.yaml"

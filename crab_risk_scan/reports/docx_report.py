@@ -547,8 +547,9 @@ def set_properties(document, report, template, generated_at):
     properties = document.core_properties
     when = summary.as_datetime(generated_at).replace(microsecond=0)
     kind = "Executive security summary" if template == "executive" else "Security assessment report"
-    properties.title = clean(f"{kind}: {report['target']}")
-    properties.subject = clean(report["target"])
+    # python-docx refuses core properties over 255 characters, quoting the value; the body keeps the full target.
+    properties.title = clean(f"{kind}: {report['target']}")[:255]
+    properties.subject = clean(report["target"])[:255]
     properties.author = "crab-risk-scan"
     properties.last_modified_by = "crab-risk-scan"
     properties.keywords = "security; CRAB"

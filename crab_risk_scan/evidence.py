@@ -185,7 +185,9 @@ def number(value, low, high):
 
 
 def http_uri(value):
-    """Return value when it is a usable http(s) URL, else None."""
+    """Return value when it is a usable http(s) URL, else None.
+
+    At most 2040 characters may follow `scheme://`, as the report schema's httpUri allows."""
     if (not isinstance(value, str) or len(value) > 2048
             or any(c.isspace() or ord(c) < 32 or ord(c) == 0x7f for c in value)):
         return None
@@ -193,7 +195,8 @@ def http_uri(value):
         parts = urlsplit(value)
     except ValueError:
         return None
-    if parts.scheme not in ("http", "https") or not parts.netloc or not value.startswith(parts.scheme + "://"):
+    if (parts.scheme not in ("http", "https") or not parts.netloc or not value.startswith(parts.scheme + "://")
+            or len(value) - len(parts.scheme) - 3 > 2040):
         return None
     return value
 

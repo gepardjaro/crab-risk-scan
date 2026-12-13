@@ -37,7 +37,8 @@ def groups(findings, revision):
             keys = [base + (a,) for a in [hit["rule"], *hit.get("aliases", [])]]
         else:
             equivalence = SOURCE_EQUIVALENTS.get((hit["producer"], hit["rule"]))
-            if equivalence and "byte_offset" in hit and "end_byte_offset" in hit:
+            # Correlate only a complete location: a saved report may carry the offsets without end_line.
+            if equivalence and hit.keys() >= {"byte_offset", "end_line", "end_byte_offset"}:
                 keys = [(equivalence, hit["path"], hit["line"], hit["byte_offset"],
                          hit["end_line"], hit["end_byte_offset"])]
         for key in keys:

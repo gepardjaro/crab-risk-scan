@@ -7,7 +7,7 @@ from datetime import date
 from pathlib import Path
 
 from . import __version__, enrich, image_comparison, ownership as owners
-from . import dockerfile_build, image_secrets, rendered_compose, runtime_bench
+from . import dockerfile_build, image_secrets, rendered_compose, report_schema, runtime_bench
 from .compose import unevaluated_rules
 from .image_provenance import ORIGINS
 from .evidence import CATEGORIES, INVALID, LEVELS, credential, exception_eligible, fingerprint, load_json, purl_key, text, token
@@ -324,17 +324,11 @@ def verified_absence(finding, covered, stable, disabled):
 
 
 def load_base(value):
-    """Return (base_revision, {fingerprint: fixed entry}) from a schema-3 base report."""
+    """Return (base_revision, {fingerprint: fixed entry}, document) from a schema-3 base report."""
     try:
         doc = read_document(value, BASE_LIMIT)
-        if doc["schema_version"] != 3 or not isinstance(doc["findings"], list):
-            raise ValueError("expected schema 3")
-        imports = doc.get("imports", [])
-        if not isinstance(imports, list) or any(not isinstance(i, dict) or not isinstance(i.get("producer"), str)
-                or i.get("origin") not in {"engine", "report", "manifest"}
-                or i.get("status") not in {"complete", "imported", "failed", "partial", "skipped"}
-                or not (i.get("targets") is None or type(i["targets"]) is int) for i in imports):
-            raise ValueError("invalid base coverage")
+        # The comparisons read the baseline's coverage, errors, policy and image evidence as the schema defines them.
+        report_schema.validate(doc)
         revision = nullable(doc.get("revision"), token)
         entries = {}
         for hit in doc["findings"]:

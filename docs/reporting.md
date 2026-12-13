@@ -2,6 +2,8 @@
 
 Use `scan`, `report` and `ci` to export a schema-3 scan in the formats below. Pick the report format with `--format` or the output file name. For a worklist grouped by dependency change rather than finding, use the separate [offline remediation command](#dependency-remediation-worklist).
 
+`report` and `gate` check a saved report against the bundled [report schema](../crab_risk_scan/schemas/report-v3.schema.json) before rendering or re-evaluating it, with the standard library only. They also refuse finding evidence that the schema leaves optional but the outputs read, such as an `image_secret` without `image_digest`, and saved exception `expires` values that are not calendar dates. A refused report exits 2 with one line on stderr that names the JSON path and the schema keyword or missing field, never a value, for example `crab-risk-scan report: error: cannot read report.json: report does not match schema 3 at /findings/0 (required)`. No output file is written or replaced.
+
 For a tested walkthrough from an incoming report to a reviewed disposition, with exception review, scan comparison and exports for engineers and management, follow the [security-team triage guide](guides/security-teams.md). This page is the reference for the formats and templates it uses.
 
 | Format | File name | Content | Template |
@@ -130,7 +132,7 @@ With [per-image `--image-sbom`](integrations.md#per-image-sbom-inventories-87), 
 - **Ambiguity.** A tie that remains is not linked: the finding's `inventory_components` stays empty, its fingerprint is listed in the row's `ambiguous_findings` and in `ambiguous_observations` of every candidate component, and it counts in `correlation.ambiguous`. `correlation` also counts `matched` and `unmatched` findings of that image; license findings are not counted.
 - **Licenses.** A policy with `licenses` produces license findings for each image inventory, with the image digest in the fingerprint as for the single-image SBOM, so existing exceptions keep matching. `gate` with the same policy recomputes the same findings and links.
 
-`remediation --images` groups image package advisories across images and shows each image's join status ([image packages](#image-packages)). `gate`, `report` and `remediation` refuse a saved report whose `image_inventories` rows are malformed, with `invalid image inventory` and exit 2. The technical Markdown, HTML, DOCX, CSV and SARIF reports do not list image inventories; the JSON report and the CI summary do.
+`remediation --images` groups image package advisories across images and shows each image's join status ([image packages](#image-packages)). `gate`, `report` and `remediation` refuse a saved report whose `image_inventories` rows are malformed, with exit 2. `gate` and `report` name `invalid image inventory` for a row that re-evaluation cannot read, such as a duplicate digest or a component without a version, and otherwise the JSON path of the first schema mismatch; `remediation` keeps its generic message. The technical Markdown, HTML, DOCX, CSV and SARIF reports do not list image inventories; the JSON report and the CI summary do.
 
 ## Image trust
 
