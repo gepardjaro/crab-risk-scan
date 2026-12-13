@@ -122,7 +122,7 @@ class PlaintextRemoteTests(unittest.TestCase):
         None: False, "": False,
         "https://crab.example.com": False, "https://10.0.0.5:8443": False,
         "http://127.0.0.1": False, "http://127.0.0.1:9/x": False, "http://localhost:8080": False,
-        "http://LOCALHOST": False, "http://[::1]:9": False, "http://ci.localhost": False, "http://a.b.localhost:1": False,
+        "http://LOCALHOST": False, "http://[::1]:9": False, "http://ci.localhost": True, "http://a.b.localhost:1": True,
         "http://crab.example.com": True, "HTTP://crab.example.com": True, "http://127.0.0.2": True,
         "http://[::2]": True, "http://10.0.0.5:8080": True, "http://api:8080": True, "http://localhost.": True,
         "http://localhostx": True, "http://notlocalhost": True, "http://0.0.0.0": True,
@@ -133,22 +133,11 @@ class PlaintextRemoteTests(unittest.TestCase):
             with self.subTest(url=url):
                 self.assertIs(netpolicy.plaintext_remote(url), expected)
                 self.assertIs(runner.base_is_insecure(url), expected)
-        for host in ("localhost", "127.0.0.1", "::1", "x.localhost"):
-            self.assertTrue(netpolicy.loopback_host(host))
-        for host in ("", "127.0.0.2", "localhost.", "example.com"):
-            self.assertFalse(netpolicy.loopback_host(host))
-
-    def test_worker_rule_does_not_trust_localhost_subdomains(self):
-        # A *.localhost name may be resolved through DNS: the worker treats it as remote.
-        for url, expected in self.CASES.items():
-            with self.subTest(url=url):
-                strict = expected or ".localhost" in (url or "").lower()
-                self.assertIs(netpolicy.plaintext_remote(url, localhost_names=False), strict)
-                self.assertIs(worker_module.plaintext_server(url), strict)
+                self.assertIs(worker_module.plaintext_server(url), expected)
         for host in ("localhost", "127.0.0.1", "::1"):
-            self.assertTrue(netpolicy.loopback_host(host, localhost_names=False))
-        for host in ("x.localhost", "evil.example.com.localhost", "127.0.0.2", "example.com"):
-            self.assertFalse(netpolicy.loopback_host(host, localhost_names=False))
+            self.assertTrue(netpolicy.loopback_host(host))
+        for host in ("", "127.0.0.2", "localhost.", "example.com", "x.localhost", "a.b.localhost"):
+            self.assertFalse(netpolicy.loopback_host(host))
 
 
 class OriginTests(unittest.TestCase):
@@ -370,14 +359,20 @@ class TransportTests(Folder):
                        "https_proxy": proxy.url, "ALL_PROXY": proxy.url, "all_proxy": proxy.url, "NO_PROXY": "",
                        "no_proxy": ""}
             with mock.patch.dict(os.environ, proxies):
-                # Positive control: without a policy the proxy variables route the request.
-                runner.upload(server.url, "demo", TOKEN, REPORT)
-                self.assertGreaterEqual(proxy.accepts, 1)
-                before = proxy.accepts
-                policy = self.policy(restricted((server.url, ["upload"])))
-                result = runner.upload(server.url, "demo", TOKEN, REPORT, policy=policy)
-        self.assertEqual(result["status"], "uploaded", result)
-        self.assertEqual((proxy.accepts, server.accepts), (before, 1))
+                # A non-local download still uses the configured proxy.
+                with self.assertRaises(urllib.error.HTTPError):
+                    netpolicy.NO_POLICY.open("http://example.invalid/file", "engines", timeout=5)
+                self.assertEqual(proxy.accepts, 1)
+                policy = self.policy(restricted((server.url, ["upload", "server"])))
+                for active in (netpolicy.NO_POLICY, policy):
+                    result = runner.upload(server.url, "demo", TOKEN, REPORT, policy=active)
+                    self.assertEqual(result["status"], "uploaded", result)
+                    client = worker_module.Client(server.url, TOKEN, policy=active)
+                    self.assertEqual(client.request("POST", "/workers/claim", {}), (201, {}))
+        self.assertEqual((proxy.accepts, server.accepts), (1, 4))
+        self.assertNotIn("Authorization", proxy.requests[0]["headers"])
+        for request in server.requests:
+            self.assertEqual(request["headers"]["Authorization"], f"Bearer {TOKEN}")
 
     def test_download_redirects_are_checked_hop_by_hop(self):
         with Listener(200, b"payload") as target, Listener() as forbidden:

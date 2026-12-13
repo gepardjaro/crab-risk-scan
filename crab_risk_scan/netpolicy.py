@@ -51,24 +51,18 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
-def loopback_host(host, *, localhost_names=True):
-    """True for a host that names the local machine: localhost, 127.0.0.1, ::1 and, with
-    `localhost_names`, any *.localhost name.
-
-    The default is the `ci --server` rule, kept for compatibility. Bare `localhost` normally
-    resolves from the hosts file, but many resolvers send other *.localhost names to DNS, so
-    `worker` passes localhost_names=False for its instance-wide token. Neither rule applies under
-    a network policy, which accepts plain http only for numeric loopback addresses."""
-    return host in ("localhost", "127.0.0.1", "::1") or (localhost_names and host.endswith(".localhost"))
+def loopback_host(host):
+    """Subdomains of localhost can resolve through external DNS."""
+    return host in ("localhost", "127.0.0.1", "::1")
 
 
-def plaintext_remote(url, *, localhost_names=True):
+def plaintext_remote(url):
     """True when `url` is plain http to a host that is not loopback: a bearer token sent there
     would cross a network unencrypted. Independent of any network policy."""
     if not url:
         return False
     parts = urllib.parse.urlsplit(url)
-    return parts.scheme == "http" and not loopback_host(parts.hostname or "", localhost_names=localhost_names)
+    return parts.scheme == "http" and not loopback_host(parts.hostname or "")
 
 
 def origin(url, *, entry=False):
@@ -213,7 +207,14 @@ class NetworkPolicy:
                 request.data is not None or request.has_header("Authorization")):
             raise ValueError("redirects are never followed for requests with credentials or a body")
         if not self.active:
-            return urllib.request.build_opener(*(() if follow else (NoRedirect,))).open(request, timeout=timeout)
+            handlers = [] if follow else [NoRedirect]
+            if purpose in ("upload", "server"):
+                url = request.full_url if isinstance(request, urllib.request.Request) else request
+                parts = urllib.parse.urlsplit(url)
+                # The HTTP exception for local tokens requires a direct connection.
+                if parts.scheme == "http" and loopback_host(parts.hostname):
+                    handlers.append(urllib.request.ProxyHandler({}))
+            return urllib.request.build_opener(*handlers).open(request, timeout=timeout)
         if isinstance(request, urllib.request.Request):
             request.full_url = self.check(request.full_url, purpose)
         else:
