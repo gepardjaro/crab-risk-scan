@@ -470,6 +470,7 @@ def inventory_summary(report):
         "components": len(components),
         "direct": sum(1 for c in components if c.get("direct") is True),
         "transitive": sum(1 for c in components if c.get("direct") is False),
+        "unknown": sum(1 for c in components if c.get("direct") is None),
         "with_findings": sum(1 for c in components if c.get("observations")),
         "licenses": sorted(licenses.items(), key=lambda item: (-item[1], item[0])),
     }

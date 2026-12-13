@@ -409,7 +409,7 @@ SCRIPT = r"""
     var inv = data.inventory;
     if (!inv) { para(s, "No software inventory was linked or generated."); return; }
     para(s, "Components: " + inv.components + " (" + inv.format + " " + inv.spec_version + "). Direct: " +
-      inv.direct + ". Transitive: " + inv.transitive + ". With findings: " + inv.with_findings + ".");
+      inv.direct + ". Transitive: " + inv.transitive + ". Unknown: " + inv.unknown + ". With findings: " + inv.with_findings + ".");
     add(s, table(["License", "Components"], inv.licenses.map(function (l) { return [l[0], String(l[1])]; })));
   }
 
