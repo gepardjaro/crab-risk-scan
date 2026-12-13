@@ -239,6 +239,10 @@ def package_url(ecosystem, name, version):
 CASELESS_PURL_TYPES = {"bitbucket", "composer", "github", "golang", "hex", "npm", "nuget", "pypi"}
 
 
+# Lone surrogates: JSON escapes and undecodable file names can produce them, but UTF-8 cannot encode them.
+_SURROGATES = re.compile("[\ud800-\udfff]")
+
+
 def purl_key(purl, version=None):
     """Canonical join key: lowercase type, normalized name, no qualifiers or subpath.
 
@@ -270,8 +274,8 @@ def purl_identity(purl, version):
     """(purl_key, sorted qualifier pairs, subpath) of a package URL, or None when it cannot be parsed.
 
     Unlike purl_key, qualifiers and the subpath are kept: two distributions with the same base PURL need not
-    be the same package."""
-    if not purl:
+    be the same package. A lone surrogate cannot be percent-decoded, so such a package URL is not parsed."""
+    if not purl or _SURROGATES.search(purl):
         return None
     base, _, suffix = purl.partition("#")
     base, _, qualifiers = base.partition("?")

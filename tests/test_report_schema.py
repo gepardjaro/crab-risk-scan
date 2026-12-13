@@ -223,10 +223,15 @@ class SchemaTests(unittest.TestCase):
             "oneOf twice": {"oneOf": [{"type": "integer"}, {"type": "number"}]},
             "if without else": {"if": {"type": "integer"}, "then": {"minimum": 3}},
             "else without then": {"if": {"type": "integer"}, "else": {"type": "string"}},
+            # Keywords in one subschema: each check must keep its own operand.
+            "anyOf with oneOf": {"anyOf": [{"type": "string"}], "oneOf": [{"type": "integer"}]},
+            "lengths with bounds": {"minLength": 2, "maxLength": 3, "minimum": 5, "maximum": 9},
+            "const with enum": {"const": 1, "enum": [1, 2]},
         }
         values = [1, 1.0, 1.5, True, False, 0, None, "1", "a", [1], [1.0], [True], [1, True], [1, 1.0],
                   [[1], [1.0]], [{"a": 1}, {"a": 1.0}], [{"a": 1}, {"a": True}], {"a": 1}, {"a": 1.0},
-                  {"a": [1, {"b": False}]}, {"a": [1.0, {"b": 0}]}, 3, 6, 2.0, {"yes": 1}, {"no": 1}]
+                  {"a": [1, {"b": False}]}, {"a": [1.0, {"b": 0}]}, 3, 6, 2.0, {"yes": 1}, {"no": 1},
+                  2, 4, 10, "ab", "abcd"]
         for name, schema in schemas.items():
             check = report_schema.Compiler(schema).compile(schema)
             for value in values:
@@ -237,6 +242,19 @@ class SchemaTests(unittest.TestCase):
                     except report_schema.Mismatch:
                         valid = False
                     self.assertEqual(valid, jsonschema.Draft202012Validator(schema).is_valid(value))
+
+    def test_scalar_enum_and_const_do_not_walk_containers(self):
+        # Hashing this value for a JSON comparison would exceed the recursion limit.
+        deep = []
+        for _ in range(100_000):
+            deep = [deep]
+        for name, value in (("list", deep), ("object", {"a": deep})):
+            report = copy.deepcopy(FIXTURE)
+            report["schema_version"] = report["findings"][0]["severity"] = value
+            with self.subTest(name):
+                self.assertEqual(report_schema.mismatch(report), ("/schema_version", "const"))
+                report["schema_version"] = 3
+                self.assertEqual(report_schema.mismatch(report), ("/findings/0/severity", "enum"))
 
     def test_uniqueness_is_linear(self):
         # A pairwise comparison of 200,000 strings would not finish.

@@ -62,11 +62,24 @@ def _fail(keyword):
     raise Mismatch(keyword)
 
 
+def _membership(keyword, values):
+    """The const or enum check. Unless a permitted value is a container, a container fails without being walked."""
+    keys = frozenset(map(_key, values))
+    containers = any(type(value) in (dict, list) for value in values)
+
+    def check(value):
+        if (not containers and type(value) in (dict, list)) or _key(value) not in keys:
+            _fail(keyword)
+
+    return check
+
+
 class Compiler:
     """Compile each subschema once into a check that raises Mismatch at the first failing keyword.
 
     Keywords run in a fixed order: `type` before the keywords that inspect values, `items` before
-    `uniqueItems`. Only declared properties are descended into, so recursion follows the schema."""
+    `uniqueItems`. Only declared properties are descended into, so recursion follows the schema.
+    The steps of one subschema share a generator scope: each closes over a name of its own."""
 
     def __init__(self, root):
         self.root = root
@@ -104,11 +117,9 @@ class Compiler:
             allowed = frozenset([schema["type"]] if isinstance(schema["type"], str) else schema["type"])
             yield lambda value: allowed.isdisjoint(_types(value)) and _fail("type")
         if "const" in schema:
-            const = _key(schema["const"])
-            yield lambda value: _key(value) != const and _fail("const")
+            yield _membership("const", [schema["const"]])
         if "enum" in schema:
-            members = frozenset(map(_key, schema["enum"]))
-            yield lambda value: _key(value) not in members and _fail("enum")
+            yield _membership("enum", schema["enum"])
         yield from self.object_steps(schema)
         yield from self.array_steps(schema)
         yield from self.scalar_steps(schema)
@@ -142,19 +153,19 @@ class Compiler:
 
     def array_steps(self, schema):
         if "minItems" in schema:
-            low = schema["minItems"]
-            yield lambda value: type(value) is list and len(value) < low and _fail("minItems")
+            min_items = schema["minItems"]
+            yield lambda value: type(value) is list and len(value) < min_items and _fail("minItems")
         if "maxItems" in schema:
-            high = schema["maxItems"]
-            yield lambda value: type(value) is list and len(value) > high and _fail("maxItems")
+            max_items = schema["maxItems"]
+            yield lambda value: type(value) is list and len(value) > max_items and _fail("maxItems")
         if "items" in schema:
-            check = self.compile(schema["items"])
+            item_check = self.compile(schema["items"])
 
             def items(value):
                 if type(value) is list:
                     for index, item in enumerate(value):
                         try:
-                            check(item)
+                            item_check(item)
                         except Mismatch as exc:
                             exc.path.append(index)
                             raise
@@ -166,30 +177,30 @@ class Compiler:
 
     def scalar_steps(self, schema):
         if "minLength" in schema:
-            low = schema["minLength"]
-            yield lambda value: type(value) is str and len(value) < low and _fail("minLength")
+            min_length = schema["minLength"]
+            yield lambda value: type(value) is str and len(value) < min_length and _fail("minLength")
         if "maxLength" in schema:
-            high = schema["maxLength"]
-            yield lambda value: type(value) is str and len(value) > high and _fail("maxLength")
+            max_length = schema["maxLength"]
+            yield lambda value: type(value) is str and len(value) > max_length and _fail("maxLength")
         if "pattern" in schema:
             search = re.compile(schema["pattern"]).search
             yield lambda value: type(value) is str and search(value) is None and _fail("pattern")
         if "minimum" in schema:
-            low = schema["minimum"]
-            yield lambda value: type(value) in _NUMBERS and value < low and _fail("minimum")
+            minimum = schema["minimum"]
+            yield lambda value: type(value) in _NUMBERS and value < minimum and _fail("minimum")
         if "maximum" in schema:
-            high = schema["maximum"]
-            yield lambda value: type(value) in _NUMBERS and value > high and _fail("maximum")
+            maximum = schema["maximum"]
+            yield lambda value: type(value) in _NUMBERS and value > maximum and _fail("maximum")
 
     def applicator_steps(self, schema):
         for sub in schema.get("allOf", ()):
             yield self.compile(sub)
         if "anyOf" in schema:
-            options = [self.compile(sub) for sub in schema["anyOf"]]
-            yield lambda value: not any(_valid(option, value) for option in options) and _fail("anyOf")
+            any_of = [self.compile(sub) for sub in schema["anyOf"]]
+            yield lambda value: not any(_valid(option, value) for option in any_of) and _fail("anyOf")
         if "oneOf" in schema:
-            options = [self.compile(sub) for sub in schema["oneOf"]]
-            yield lambda value: sum(_valid(option, value) for option in options) != 1 and _fail("oneOf")
+            one_of = [self.compile(sub) for sub in schema["oneOf"]]
+            yield lambda value: sum(_valid(option, value) for option in one_of) != 1 and _fail("oneOf")
         if "not" in schema:
             negated = self.compile(schema["not"])
             yield lambda value: _valid(negated, value) and _fail("not")
