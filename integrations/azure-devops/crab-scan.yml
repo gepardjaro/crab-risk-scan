@@ -1,3 +1,6 @@
+# Offline Trivy and OSV scans need a trusted database cache outside the checkout.
+# On a cold runner, set updateDb: true on a connected run.
+# The mounted cache starts empty even with a prefetched image. Missing databases cause exit 2.
 # CRAB steps template for Azure Pipelines (Linux agents with Docker).
 #
 #   resources:
