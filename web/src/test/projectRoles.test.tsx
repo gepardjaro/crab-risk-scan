@@ -1,6 +1,6 @@
 import { act, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { MemoryRouter } from "react-router";
+import { MemoryRouter, useNavigate, type NavigateFunction } from "react-router";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { ApiClient } from "../api/client";
 import type { Finding, Job, Project, User } from "../api/types";
@@ -28,13 +28,26 @@ const RUNNING: Job = {
 };
 
 /** A fake API for project "demo" that answers like the server for the caller's role, which a test can
- * change between requests, as an administrator would. User 3 (MAINTAINER) may change their own role. */
+ * change between requests, as an administrator would; null removes the caller from the project.
+ * The signed-in user may change their own membership (MAINTAINER, user 3). */
 function fakeServer(role: Role, jobs: Job[] = []) {
-  const state = { role };
+  const state: { role: Role | null; held: Promise<void> | null } = { role, held: null };
   const maintainer = () => state.role === "admin" || state.role === "maintainer";
   const forbidden = () => jsonResponse({ detail: "this action requires the maintainer role on the project" }, 403);
-  const { client, fetchSpy } = fakeClient((url, init) => {
-    switch (`${init.method} ${url.pathname}`) {
+  const { client, fetchSpy } = fakeClient(async (url, init) => {
+    const request = `${init.method} ${url.pathname}`;
+    if (request === "GET /api/v1/projects/demo" && state.held) await state.held;
+    if (state.role === null) return jsonResponse({ detail: "project not found" }, 404);
+    const member = /^PUT \/api\/v1\/projects\/demo\/members\/(\d+)$/.exec(request);
+    if (member) {
+      if (!maintainer()) return forbidden();
+      // The server parses the ID, so "003" is user 3, and answers with the member as stored.
+      const userId = Number(member[1]);
+      const next: Role = JSON.parse(String(init.body)).role;
+      if (userId === MAINTAINER.id) state.role = next;
+      return jsonResponse({ user_id: userId, username: `user-${userId}`, role: next });
+    }
+    switch (request) {
       case "GET /api/v1/projects/demo":
         return jsonResponse({ key: "demo", name: "Demo", repository_url: null, default_branch: "main", scan_path: "/srv/repos/demo", role: state.role });
       case "GET /api/v1/projects/demo/remediation-policy":
@@ -47,11 +60,6 @@ function fakeServer(role: Role, jobs: Job[] = []) {
         return maintainer()
           ? jsonResponse({ items: [{ user_id: 3, username: "lead", role: "maintainer" }, { user_id: 2, username: "dev", role: "viewer" }], total: 2 })
           : forbidden();
-      case "PUT /api/v1/projects/demo/members/3": {
-        if (!maintainer()) return forbidden();
-        state.role = JSON.parse(String(init.body)).role;
-        return jsonResponse({ user_id: 3, username: "lead", role: state.role });
-      }
       case "GET /api/v1/tokens":
         return maintainer() ? jsonResponse({ items: [], total: 0 }) : forbidden();
       case "GET /api/v1/users":
@@ -62,17 +70,43 @@ function fakeServer(role: Role, jobs: Job[] = []) {
   });
   /** `METHOD /path` of every request so far. */
   const requests = () => fetchSpy.mock.calls.map(([input, init]) => `${init?.method} ${new URL(String(input), "http://localhost").pathname}`);
-  return { client, state, requests };
+  /** Hold back the answers to `GET /projects/demo` until the returned function is awaited. */
+  const hold = () => {
+    // Executor form: the ES2023 lib of tsconfig has no Promise.withResolvers.
+    let release: () => void = () => undefined;
+    state.held = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    return () =>
+      act(async () => {
+        state.held = null;
+        release();
+      });
+  };
+  return { client, state, requests, hold };
 }
 
+/** The whole WebUI at `url`; `back()` goes back in its history, like the browser's Back button. */
 function renderApp(url: string, user: User, client: ApiClient) {
-  return render(
+  const router: { navigate?: NavigateFunction } = {};
+  function History() {
+    router.navigate = useNavigate();
+    return null;
+  }
+  render(
     <MemoryRouter initialEntries={[url]}>
       <AuthProvider client={client} initialUser={user}>
+        <History />
         <App />
       </AuthProvider>
     </MemoryRouter>,
   );
+  return {
+    back: () =>
+      act(async () => {
+        await router.navigate?.(-1);
+      }),
+  };
 }
 
 const tabs = () => within(screen.getByRole("navigation", { name: "Project" })).getAllByRole("link").map((link) => link.textContent);
@@ -164,6 +198,23 @@ describe("the project role", () => {
     expect(count(api.requests(), "GET /api/v1/projects/demo")).toBe(2);
   });
 
+  it("is not taken from an earlier visit when browser history returns to a page", async () => {
+    const api = fakeServer("maintainer");
+    const app = renderApp("/projects/demo/settings", MAINTAINER, api.client);
+    expect(await screen.findByRole("heading", { name: "Members" })).toBeInTheDocument();
+    api.state.role = "viewer";
+    const release = api.hold();
+    await userEvent.click(screen.getByRole("link", { name: "Scans" }));
+    await app.back();
+    expect(screen.queryByRole("heading", { name: "Members" })).not.toBeInTheDocument();
+    await release();
+    expect(await screen.findByLabelText("critical")).toBeDisabled();
+    expect(screen.queryByRole("heading", { name: "Members" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    expect(count(api.requests(), "GET /api/v1/projects/demo/members")).toBe(1);
+    expect(count(api.requests(), "GET /api/v1/tokens")).toBe(1);
+  });
+
   it("is read again, instead of the member list, after maintainers make themselves viewers", async () => {
     const api = fakeServer("maintainer");
     renderApp("/projects/demo/settings", MAINTAINER, api.client);
@@ -175,6 +226,22 @@ describe("the project role", () => {
     expect(count(api.requests(), "GET /api/v1/projects/demo/members")).toBe(1);
     expect(count(api.requests(), "GET /api/v1/projects/demo")).toBe(2);
   });
+
+  it("is read again when maintainers add themselves as viewers by a padded ID, and unsaved edits go", async () => {
+    const api = fakeServer("maintainer");
+    renderApp("/projects/demo/settings", MAINTAINER, api.client);
+    const critical = await screen.findByLabelText("critical");
+    await userEvent.clear(critical);
+    await userEvent.type(critical, "99");
+    await userEvent.type(screen.getByLabelText("User ID"), "003");
+    await userEvent.click(screen.getByRole("button", { name: "Add member" }));
+    await waitFor(() => expect(screen.queryByRole("heading", { name: "Members" })).not.toBeInTheDocument());
+    await waitFor(() => expect(screen.getByLabelText("critical")).toHaveValue(7));
+    expect(screen.getByLabelText("critical")).toBeDisabled();
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    expect(count(api.requests(), "PUT /api/v1/projects/demo/members/003")).toBe(1);
+    expect(count(api.requests(), "GET /api/v1/projects/demo/members")).toBe(1);
+  });
 });
 
 describe("the jobs page", () => {
@@ -182,16 +249,26 @@ describe("the jobs page", () => {
     vi.useRealTimers();
   });
 
-  it("gives way to the notice when the server refuses the job list while it polls", async () => {
+  it.each([
+    ["made a viewer", "viewer" as const, NOTICE],
+    ["removed from the project", null, /project not found/],
+  ])("closes and stops polling at once when the caller is %s, then shows what the server says", async (_, role, outcome) => {
     vi.useFakeTimers({ shouldAdvanceTime: true });
     const api = fakeServer("maintainer", [RUNNING]);
     renderApp("/projects/demo/jobs", MAINTAINER, api.client);
     expect(await screen.findByText(/^Refreshing every few seconds/)).toBeInTheDocument();
-    api.state.role = "viewer";
+    api.state.role = role;
+    const release = api.hold();
     await act(() => vi.advanceTimersByTimeAsync(3000));
-    expect(await screen.findByText(NOTICE)).toBeInTheDocument();
+    await waitFor(() => expect(count(api.requests(), "GET /api/v1/projects/demo")).toBe(2));
+    const polls = count(api.requests(), "GET /api/v1/projects/demo/jobs");
+    await act(() => vi.advanceTimersByTimeAsync(9000));
+    expect(count(api.requests(), "GET /api/v1/projects/demo/jobs")).toBe(polls);
     expect(screen.queryByRole("alert")).not.toBeInTheDocument();
-    expect(count(api.requests(), "GET /api/v1/projects/demo")).toBe(2);
+    expect(screen.queryByRole("button", { name: "Queue scan" })).not.toBeInTheDocument();
+    expect(screen.queryByText("#5")).not.toBeInTheDocument();
+    await release();
+    expect(await screen.findByText(outcome)).toBeInTheDocument();
   });
 });
 
@@ -254,5 +331,16 @@ describe("the findings triage controls", () => {
     await page.answer(role);
     expect(drawer.queryByRole("button", { name: "Save exception" }) !== null).toBe(offered);
     expect(drawer.queryByRole("button", { name: "Remove exception" }) !== null).toBe(offered);
+  });
+
+  it("appear without taking the focus from the drawer's controls", async () => {
+    const page = renderFindings(MEMBER);
+    await userEvent.click(await screen.findByRole("button", { name: finding.rule }));
+    await waitFor(() => expect(page.lookups).toHaveBeenCalledWith("demo"));
+    const close = screen.getByRole("button", { name: "Close" });
+    close.focus();
+    await page.answer("maintainer");
+    expect(screen.getByRole("button", { name: "Save exception" })).toBeInTheDocument();
+    expect(close).toHaveFocus();
   });
 });

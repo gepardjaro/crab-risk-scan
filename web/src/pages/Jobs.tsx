@@ -42,15 +42,16 @@ export default function Jobs() {
   const [page, setPage] = useState(1);
   const [notice, setNotice] = useState("");
   const { data, error, loading, reload } = useAsync(() => api.projectJobs(project.key, { page, page_size: PAGE_SIZE }), [project.key, page]);
-  // A 403 means the caller lost the maintainer role while the page was open: stop polling and re-read
-  // the role, so the page gives way to the maintainers-only notice.
-  const forbidden = error instanceof ApiError && error.status === 403;
+  // A 403 or 404 means the caller lost the maintainer role or the membership while the page was open: close
+  // the page and read the role again, so the maintainers-only notice or the project's error takes its place.
+  const lost = error instanceof ApiError && (error.status === 403 || error.status === 404);
   useEffect(() => {
-    if (forbidden) reloadProject();
-  }, [forbidden, reloadProject]);
+    if (lost) reloadProject({ reopen: true });
+  }, [lost, reloadProject]);
   const cancel = useAction();
-  const polling = !forbidden && (data?.items ?? []).some(isActiveJob);
-  useInterval(reload, POLL_MS, polling);
+  const polling = (data?.items ?? []).some(isActiveJob);
+  useInterval(reload, POLL_MS, polling && !lost);
+  if (lost) return <Loading />;
 
   return (
     <div>

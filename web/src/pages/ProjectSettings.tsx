@@ -118,18 +118,17 @@ function Members() {
   const [role, setRole] = useState<ProjectRole>("viewer");
   const action = useAction();
 
-  /** Change the membership of `target` to `next`, or remove it when `next` is null. */
-  async function mutate(target: number | string, next: ProjectRole | null, work: () => Promise<unknown>) {
-    const done = await action.run(async () => {
-      await work();
-      return true;
-    });
-    if (!done) return done;
-    // Maintainers who demote or remove themselves can no longer read the member list: re-read their role instead.
+  /** Give a member the role `next`, or remove them when it is null. `work` resolves to the member's user ID
+   * as the server has it, which an ID typed into the form need not match character for character. */
+  async function change(next: ProjectRole | null, work: () => Promise<number | string>) {
+    const target = await action.run(work);
+    if (target === undefined) return false;
+    // Maintainers who demote or remove themselves can no longer read the member list: reopen the page with
+    // the role read again, which also drops unsaved edits shown in its fields, or leave the project.
     if (isAdmin || String(target) !== String(user?.id) || next === "maintainer") reload();
     else if (next === null) navigate("/projects", { replace: true });
-    else reloadProject();
-    return done;
+    else reloadProject({ reopen: true });
+    return true;
   }
 
   const memberIds = new Set((data?.items ?? []).map((m) => String(m.user_id)));
@@ -167,7 +166,7 @@ function Members() {
                       disabled={action.busy}
                       onChange={(e) => {
                         const next = e.target.value === "maintainer" ? "maintainer" : "viewer";
-                        void mutate(member.user_id, next, () => api.setMember(project.key, member.user_id, next));
+                        void change(next, async () => (await api.setMember(project.key, member.user_id, next)).user_id);
                       }}
                     >
                       <option value="viewer">viewer</option>
@@ -180,7 +179,11 @@ function Members() {
                       className="btn btn-danger"
                       disabled={action.busy}
                       onClick={() => {
-                        if (confirmAction(`Remove ${member.username} from ${project.key}?`)) void mutate(member.user_id, null, () => api.removeMember(project.key, member.user_id));
+                        if (!confirmAction(`Remove ${member.username} from ${project.key}?`)) return;
+                        void change(null, async () => {
+                          await api.removeMember(project.key, member.user_id);
+                          return member.user_id;
+                        });
                       }}
                     >
                       Remove
@@ -198,7 +201,7 @@ function Members() {
           event.preventDefault();
           const target = userId.trim();
           if (!target) return;
-          if (await mutate(target, role, () => api.setMember(project.key, target, role))) setUserId("");
+          if (await change(role, async () => (await api.setMember(project.key, target, role)).user_id)) setUserId("");
         }}
       >
         {isAdmin ? (

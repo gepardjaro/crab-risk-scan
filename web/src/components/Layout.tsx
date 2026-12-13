@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import { Link, NavLink, Navigate, Outlet, useLocation, useNavigate, useOutletContext, useParams } from "react-router";
 import type { Project } from "../api/types";
 import { maintains, useAuth } from "../auth/AuthContext";
@@ -110,7 +110,9 @@ export function AppLayout() {
 export interface ProjectContext {
   project: Project;
   canMaintain: boolean;
-  reloadProject: () => void;
+  /** Read the project again. With `reopen`, the page also closes until the answer arrives: for a change that
+   * can take the caller's access, so the page does not go on with the controls and requests of the old role. */
+  reloadProject: (options?: { reopen?: boolean }) => void;
 }
 
 export function useProject(): ProjectContext {
@@ -134,15 +136,31 @@ export function ProjectLayout() {
   const { key = "" } = useParams();
   const { pathname } = useLocation();
   const { api } = useAuth();
-  // Tabs and controls follow the role the server reports, which an administrator can change at any time,
-  // so the project is read again each time a page of it opens.
-  const { data, error, reload } = useAsync(async () => ({ key, pathname, project: await api.project(key) }), [key, pathname]);
-  if (error) return <ErrorMessage error={error} />;
-  if (!data || data.key !== key) return <Loading />;
-  const { project } = data;
+  // Tabs and controls follow the caller's role, which an administrator can change at any time. Every page
+  // opened is a visit of its own, also one that browser history returns to: the project is read again for
+  // each visit, and the page mounts only with its own visit's answer, never with an earlier role or error.
+  const [visit, setVisit] = useState({ key, pathname, id: 0 });
+  if (visit.key !== key || visit.pathname !== pathname) setVisit({ key, pathname, id: visit.id + 1 });
+  const { data, reload } = useAsync(
+    () =>
+      api.project(key).then(
+        (project) => ({ visit: visit.id, project, error: null }),
+        (error: unknown) => ({ visit: visit.id, project: null, error }),
+      ),
+    [visit.id],
+  );
+  const reloadProject = useCallback(
+    (options?: { reopen?: boolean }) => (options?.reopen ? setVisit((current) => ({ ...current, id: current.id + 1 })) : reload()),
+    [reload],
+  );
+  const current = data?.visit === visit.id ? data : undefined;
+  if (current?.error) return <ErrorMessage error={current.error} />;
+  // Until the visit's answer arrives, the header shows the project as last read.
+  const project = current?.project ?? (data?.project?.key === key ? data.project : null);
+  if (!project) return <Loading />;
   const maintain = maintains(project.role);
   const base = `/projects/${encodeURIComponent(key)}`;
-  const context: ProjectContext = { project, canMaintain: maintain, reloadProject: reload };
+  const context: ProjectContext = { project, canMaintain: maintain, reloadProject };
   return (
     <div>
       <div className="page-header">
@@ -165,8 +183,7 @@ export function ProjectLayout() {
         ) : null}
         <NavLink to={`${base}/settings`}>Settings</NavLink>
       </nav>
-      {/* A page mounts only with the role read for it, so it never sends a request its role cannot make. */}
-      {data.pathname === pathname ? <Outlet context={context} /> : <Loading />}
+      {current ? <Outlet context={context} /> : <Loading />}
     </div>
   );
 }

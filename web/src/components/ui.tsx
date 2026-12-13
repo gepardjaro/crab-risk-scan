@@ -87,8 +87,12 @@ export function Pagination({ page, pageSize, total, onPage }: { page: number; pa
 export function Drawer({ title, onClose, children }: { title: string; onClose: () => void; children: ReactNode }) {
   const titleId = useId();
   const panel = useRef<HTMLDivElement>(null);
+  // Focus moves into the drawer once, when it opens: a parent that renders again with a new `onClose` must
+  // not pull the focus back from the control the user is on.
   useEffect(() => {
     panel.current?.focus();
+  }, []);
+  useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
       if (event.key === "Escape") onClose();
     };
