@@ -176,6 +176,15 @@ class EvaluationTests(unittest.TestCase):
         self.assertEqual(exit_status(report), 1)
         self.assertEqual(sum(len(g["observations"]) for g in report["groups"]), len(report["findings"]))
 
+    def test_unknown_below_threshold(self):
+        report = self.run_collect()
+        report["findings"][0]["severity"] = "unknown"
+        strict = validate(reevaluate(report, fail_on="info"))
+        expected = sum(f["severity"] == "unknown" for f in report["findings"])
+        self.assertEqual(strict["policy"]["unknown_below_threshold"], expected)
+        for level in ("unknown", "none"):
+            self.assertNotIn("unknown_below_threshold", reevaluate(report, fail_on=level)["policy"])
+
     def test_rules_licenses_and_gates(self):
         policy = self.save("policy.json", POLICY)
         report = self.run_collect(policy=policy, inventory=self.inventory)
