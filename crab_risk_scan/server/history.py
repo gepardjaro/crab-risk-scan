@@ -21,7 +21,7 @@ from sqlalchemy import and_, bindparam, delete, func, or_, select, update
 from .. import dockerfile_build
 from ..compose import unevaluated_rules
 from ..evidence import credential
-from ..policy import LICENSE_RULE, comparable_scopes, verified_absence
+from ..policy import LICENSE_RULE, comparable_scopes, credential_producers, verified_absence
 from .db import Finding, FindingHistory, HistoryStream, Scan
 from .service import chunks, iso, lock_project, unpack
 
@@ -49,6 +49,8 @@ def coverage_subset(report):
     return {
         "tool": report.get("tool"), "target": report.get("target"), "repository": report.get("repository"),
         "files_scanned": report.get("files_scanned"),
+        "credential_key_id": report.get("credential_key_id"),
+        "credential_producers": credential_producers(report),
         "errors": [{key: error[key] for key in COVERAGE_ERROR_KEYS if key in error}
                    for error in report.get("errors") or []],
         "imports": report.get("imports") or [],

@@ -332,7 +332,7 @@ exit 0
 `<fingerprint>` differs on every run, because the keyed fingerprint is an HMAC over the flagged line with the generated key. The scan still exits 1 because it ran without the exception; the gate with the exception passes. A keyed fingerprint changes with the key, so:
 
 - Use one key for every scanner of a project and keep it in a secret store ([CI usage](../ci.md#usage)). Never commit it or reuse a published one. On the self-hosted server, all workers of a deployment share one key and apply it to every project they serve, so every CI runner that uploads to any project on that server needs that key too. Separate keys per project need separate server deployments ([workers](../server.md#workers)).
-- After a key is lost or rotated, review the credential exceptions again and take a new baseline. A comparison between scans with different keys can list a credential that is still present as fixed ([#195](https://github.com/jarhu/crab-risk-scan/issues/195)).
+- After a key is lost or rotated, review the credential exceptions again and take a new baseline. When the same producer still reports credentials, a key change leaves earlier occurrences unverified ([#195](https://github.com/jarhu/crab-risk-scan/issues/195)).
 - A placeholder or test value needs the same review as a real credential: a pattern match does not validate a credential, and an exception does not rotate one.
 
 ### 9. Apply the fix and compare scans
@@ -506,7 +506,7 @@ The server keeps each project's scans, findings, exceptions and history. Maintai
 
 ### Compare scans and read history
 
-- `GET /scans/{id}/compare?base={id}` and the WebUI Compare page list new, fixed and unverified findings and count unchanged ones. Uploading this guide's r1 and r2 reports gives the same fixed and unverified findings as step 9. Select both scans on the same Scan history page ([#113](https://github.com/jarhu/crab-risk-scan/issues/113)).
+- `GET /scans/{id}/compare?base={id}` and the WebUI Compare page list new, fixed and unverified findings and count unchanged ones. Uploading this guide's r1 and r2 reports gives the same fixed and unverified findings as step 9. In the WebUI, select both scans on the Scan history page, from one page or from different pages; the newer scan is the head.
 - Both scans must belong to one project, and the server does not require a repository URL: two scans without one match, unlike the CLI. Give every scan a repository URL so that both comparisons agree.
 - Finding history marks a finding `open`, `unverified` or `resolved` per stream; only a scan without errors and with comparable coverage resolves it ([finding history](../api.md#finding-history)). A changed credential key can resolve a credential that is still present ([#195](https://github.com/jarhu/crab-risk-scan/issues/195)).
 

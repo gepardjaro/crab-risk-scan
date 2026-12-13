@@ -40,6 +40,7 @@ class ImportResult:
     targets: int | None = None
     frameworks: dict | None = None
     partial_reason: str | None = None
+    unevaluated_manifests: list = field(default_factory=list)
 
 
 def secret_severity(rule):
@@ -143,6 +144,16 @@ def _opengrep_flow(trace, root):
 def opengrep(doc, root):
     errors = array(doc["errors"])
     result = ImportResult(version=token(doc["version"]), partial=bool(errors))
+    skipped = array(mapping(doc.get("paths", {})).get("skipped", []))
+    if skipped:
+        from .engines import rule_pack_suffixes
+        suffixes = rule_pack_suffixes()
+        for row in skipped:
+            path = Path(mapping(row)["path"])
+            if path.suffix.lower() in suffixes or path.name in suffixes:
+                result.partial = True
+                result.partial_reason = "opengrep_skipped_target"
+                break
     # Only export the known diagnostic from the bundled interfile rules. Producer
     # messages can contain arbitrary repository text, even in a saved report.
     for error in errors:
@@ -561,12 +572,15 @@ def osv(doc, root):
         raise ValueError("expected OSV lockfile")
     result = ImportResult()
     paths = set()
+    manifests = set()
     for group in groups:
         kind = group["source"]["type"]
         # --all-packages can also emit clean SBOMs and other sources alongside lockfiles.
         if kind not in ("lockfile", "sbom", "git", "artifact", "os"):
             raise ValueError("expected OSV lockfile")
         path = relative_path(group["source"]["path"], root)
+        if kind == "lockfile":
+            manifests.add(path)
         for row in array(group["packages"]):
             pkg = mapping(row["package"])
             # OSV reattaches unscannable rows (e.g. unpinned requirements) with --all-packages.
@@ -591,6 +605,7 @@ def osv(doc, root):
                 if fixed:
                     hit["fixed_version"] = fixed
                 result.findings.append(hit)
+    result.unevaluated_manifests = sorted(manifests - paths)
     result.targets = len(paths)
     return result
 

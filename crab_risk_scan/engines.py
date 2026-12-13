@@ -851,7 +851,7 @@ def build_opengrep(ctx):
     return [Command([str(ctx.executable), "scan", "--config", RULE_PACK.name, "--json",
                      "--enable-interfile", "--project-root", str(ctx.target),
                      "--output", str(ctx.report), "--no-git-ignore", "--disable-nosem",
-                     "--x-ignore-semgrepignore-files", "--quiet", str(ctx.target)])]
+                     "--x-ignore-semgrepignore-files", "--verbose", str(ctx.target)])]
 
 
 def build_bandit(ctx):

@@ -1,5 +1,12 @@
 """Lexical path checks and address classification shared by the server and the worker. Standard library only."""
 import os
+import re
+
+
+def valid_snapshot_label(field, value):
+    """Bound user-supplied path job labels before storing or passing them as CLI arguments."""
+    pattern = r"[A-Za-z0-9_][A-Za-z0-9_./-]{0,255}" if field == "branch" else r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,255}"
+    return isinstance(value, str) and re.fullmatch(pattern, value) is not None
 
 
 def unc_or_device(path):
