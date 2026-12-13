@@ -678,10 +678,8 @@ def default_name():
 
 
 def plaintext_server(url):
-    """True when the worker would send its token to `url` in clear text: plain http to a host that
-    is not localhost, 127.0.0.1 or ::1. Worker tokens are instance-wide, so unlike `ci` the worker
-    treats other *.localhost names as remote: the system resolver may send them to DNS."""
-    return netpolicy.plaintext_remote(url, localhost_names=False)
+    """Apply the same plain HTTP restrictions as connected CI."""
+    return netpolicy.plaintext_remote(url)
 
 
 def add_arguments(parser):

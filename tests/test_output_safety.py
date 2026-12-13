@@ -14,7 +14,7 @@ from unittest.mock import patch
 from crab_risk_scan import __main__ as cli
 from crab_risk_scan import runner
 from crab_risk_scan.pipeline import ScanResult
-from crab_risk_scan.reports.files import UnsafeOutputError, atomic_write, exclusive_file
+from crab_risk_scan.reports.files import UnsafeOutputError, atomic_write, exclusive_file, private_directory
 
 POSIX = os.name != "nt"
 REPORT = Path(__file__).resolve().parent / "fixtures" / "report-v3.json"
@@ -192,9 +192,15 @@ class RedirectTests(Fixture):
     def test_another_users_link_outside_the_scan_is_refused(self):
         operator = self.outside.parent / "operator-link"
         symlink(self.outside, operator, directory=True)
-        with patch.object(os, "geteuid", return_value=os.lstat(operator).st_uid + 1), \
-                self.assertRaisesRegex(UnsafeOutputError, "owned by another user"):
+        if os.geteuid() == 0:
+            # Links owned by root are always trusted, so as root give the link to another account instead.
+            os.lchown(operator, 65534, -1)
+            refusal = contextlib.nullcontext()
+        else:
+            refusal = patch.object(os, "geteuid", return_value=os.lstat(operator).st_uid + 1)
+        with refusal, self.assertRaisesRegex(UnsafeOutputError, "owned by another user") as caught:
             atomic_write(operator / "report.json", b"x", untrusted=(self.root,))
+        self.assertEqual(caught.exception.reason, "link")
         self.assert_untouched()
 
     def test_home_directory_as_working_directory_is_not_untrusted(self):
@@ -214,6 +220,40 @@ class RedirectTests(Fixture):
                     patch.object(os, "stat", side_effect=AssertionError("touched")), \
                     self.assertRaises(UnsafeOutputError):
                 atomic_write(name, b"x")
+
+
+class InputTests(Fixture):
+    def test_an_input_named_through_a_link_is_never_replaced(self):
+        report = self.root / "report.json"
+        report.write_bytes(b"input")
+        alias = self.outside.parent / "alias.json"
+        try:
+            os.symlink(report, alias)
+        except (OSError, NotImplementedError) as exc:
+            self.skipTest(f"cannot create symbolic links here: {exc}")
+        for preserve in ((report,), (alias,)):
+            with self.subTest(preserve=preserve[0].name), \
+                    self.assertRaisesRegex(UnsafeOutputError, "replace an input") as caught:
+                atomic_write(report, b"output", preserve=preserve)
+            self.assertEqual(caught.exception.reason, "input")
+        self.assertEqual(report.read_bytes(), b"input")
+        # An input that is gone protects nothing, and does not stop the write.
+        atomic_write(report, b"output", preserve=(self.root / "deleted.json",))
+        self.assertEqual(report.read_bytes(), b"output")
+
+    def test_mode_and_missing_parent(self):
+        target = self.root / "shared.json"
+        previous = os.umask(0o077)
+        try:
+            atomic_write(target, b"x", mode=0o644)
+        finally:
+            os.umask(previous)
+        if POSIX:
+            self.assertEqual(mode(target), 0o644)
+        with self.assertRaises(FileNotFoundError):
+            atomic_write(self.root / "missing" / "x.json", b"x", create=False)
+        self.assertFalse((self.root / "missing").exists())
+        self.assert_no_temp(self.root)
 
 
 class InterruptionTests(Fixture):
@@ -272,6 +312,61 @@ class ExclusiveFileTests(Fixture):
         os.chdir(self.root)
         with self.assertRaisesRegex(UnsafeOutputError, "link"), exclusive_file(Path("secrets") / "token"):
             pass
+        self.assert_untouched()
+
+    def test_an_existing_link_at_the_name_is_never_followed(self):
+        for name, source in (("dangling", self.outside / "created"), ("existing", self.outside / "kept")):
+            with self.subTest(link=name):
+                if name == "existing":
+                    source.write_bytes(b"kept")
+                link = self.root / name
+                try:
+                    os.symlink(source, link)
+                except (OSError, NotImplementedError) as exc:
+                    self.skipTest(f"cannot create symbolic links here: {exc}")
+                with self.assertRaises(FileExistsError), exclusive_file(link) as stream:
+                    stream.write(b"secret")
+                self.assertTrue(os.path.islink(link))
+        self.assertEqual(sorted(p.name for p in self.outside.iterdir()), ["kept"])
+        self.assertEqual((self.outside / "kept").read_bytes(), b"kept")
+
+
+class PrivateDirectoryTests(Fixture):
+    def test_new_private_directory_holds_new_files(self):
+        folder = self.root / "raw"
+        with private_directory(folder, untrusted=(self.root,)) as created:
+            os.close(created.create("a.json"))
+            os.close(created.create("b.json", 0o644))
+            with self.assertRaises(FileExistsError):
+                created.create("a.json")
+            created.unlink("b.json")
+        self.assertEqual(sorted(p.name for p in folder.iterdir()), ["a.json"])
+        if POSIX:
+            self.assertEqual((mode(folder), mode(folder / "a.json")), (0o700, 0o600))
+        with self.assertRaises(FileExistsError), private_directory(folder):
+            pass
+        with self.assertRaises(FileNotFoundError), private_directory(self.root / "missing" / "raw"):
+            pass
+        self.assertFalse((self.root / "missing").exists())
+
+    def test_a_linked_parent_inside_an_untrusted_directory_is_refused(self):
+        symlink(self.outside, self.root / "debug", directory=True)
+        os.chdir(self.root)
+        for path in (Path("debug") / "raw", self.root / "debug" / "raw"):
+            with self.subTest(path=str(path)), self.assertRaisesRegex(UnsafeOutputError, "link") as caught, \
+                    private_directory(path, untrusted=(self.root,)):
+                pass
+            self.assertEqual(caught.exception.reason, "link")
+        self.assert_untouched()
+
+    @unittest.skipUnless(POSIX, "directory descriptors are POSIX")
+    def test_files_follow_the_directory_that_was_created_not_its_name(self):
+        folder, moved = self.root / "raw", self.root / "moved"
+        with private_directory(folder, untrusted=(self.root,)) as created:
+            folder.rename(moved)
+            symlink(self.outside, folder, directory=True)
+            os.close(created.create("a.json"))
+        self.assertTrue((moved / "a.json").is_file())
         self.assert_untouched()
 
 

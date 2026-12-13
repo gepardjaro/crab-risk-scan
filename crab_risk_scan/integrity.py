@@ -10,7 +10,6 @@ import hashlib
 import json
 import os
 import stat
-import tempfile
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 
@@ -480,13 +479,8 @@ def write(path, document):
     data = (json.dumps(document, indent=1, sort_keys=True) + "\n").encode("utf-8")
     if len(data) > MANIFEST_LIMIT:
         raise ValueError("the manifest exceeds the size limit")
-    folder = os.path.dirname(os.path.abspath(path))
-    handle, temp = tempfile.mkstemp(dir=folder, prefix=".crab-manifest-")
-    try:
-        with os.fdopen(handle, "wb") as stream:
-            stream.write(data)
-        os.chmod(temp, 0o644)
-        os.replace(temp, path)
-    except BaseException:
-        Path(temp).unlink(missing_ok=True)
-        raise
+    from .reports.files import atomic_write  # Lazy: the reports package imports every renderer.
+
+    # Like a report, the manifest never passes through a link inside the working directory, and its folder
+    # must already exist.
+    atomic_write(path, data, mode=0o644, create=False)

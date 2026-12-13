@@ -35,6 +35,7 @@
         "runtime-bench": {"$ref": "#/$defs/containerScope"},
         "image-references": {"$ref": "#/$defs/containerScope"},
         "dockerfile-build": {"$ref": "#/$defs/containerScope"},
+        "image-trust": {"$ref": "#/$defs/imageTrustScope"},
         "image-config": {"$ref": "#/$defs/containerScope"}
       }
     },
@@ -301,7 +302,68 @@
         "os_lifecycle": {"$ref": "#/$defs/osLifecycle"},
         "secrets": {"enum": ["unsupported", "complete", "partial"]},
         "secret_coverage": {"$ref": "#/$defs/imageSecretCoverage"},
-        "sbom": {"enum": ["skipped", "complete", "failed"]}
+        "sbom": {"enum": ["skipped", "complete", "failed"]},
+        "trust": {"$ref": "#/$defs/imageTrust"}
+      }
+    },
+    "imageTrust": {
+      "type": "object", "additionalProperties": false, "required": ["verdict", "policy_sha256", "evidence"],
+      "anyOf": [{"required": ["signature"]}, {"required": ["provenance"]}],
+      "properties": {
+        "verdict": {"enum": ["satisfied", "not_satisfied", "undetermined"]},
+        "policy_sha256": {"$ref": "#/$defs/sha256"},
+        "signature": {"$ref": "#/$defs/imageTrustCheck"},
+        "provenance": {"$ref": "#/$defs/imageTrustCheck"},
+        "evidence": {"type": "array", "maxItems": 160, "items": {"$ref": "#/$defs/imageTrustEvidence"}}
+      }
+    },
+    "imageTrustCheck": {
+      "type": "object", "additionalProperties": false, "required": ["required", "outcome"],
+      "properties": {
+        "required": {"type": "boolean"},
+        "outcome": {"enum": ["verified", "not_satisfied", "undetermined"]},
+        "reason": {"$ref": "#/$defs/imageTrustReason"}
+      },
+      "allOf": [{"if": {"properties": {"outcome": {"const": "verified"}}},
+                 "then": {"not": {"required": ["reason"]}}, "else": {"required": ["reason"]}}]
+    },
+    "imageTrustEvidence": {
+      "type": "object", "additionalProperties": false,
+      "required": ["source", "kind", "status", "reason", "predicate", "signer", "bound"],
+      "properties": {
+        "source": {"type": "string", "pattern": "^(archive|bundle-([1-9]|[12][0-9]|3[0-2]))(?!\\n)$"},
+        "kind": {"enum": ["dsse", "message", "statement"]},
+        "status": {"enum": ["verified", "invalid", "unsigned", "unverifiable"]},
+        "reason": {"anyOf": [{"$ref": "#/$defs/imageTrustReason"}, {"type": "null"}]},
+        "predicate": {"enum": ["cosign-sign-v1", "message-signature", "slsa-v1", "slsa-v0.2", null]},
+        "signer": {"anyOf": [
+          {"type": "null"},
+          {"type": "object", "additionalProperties": false, "required": ["policy_index"],
+           "properties": {"policy_index": {"type": "integer", "minimum": 0, "maximum": 15}}},
+          {"type": "object", "additionalProperties": false, "required": ["key_sha256"],
+           "properties": {"key_sha256": {"$ref": "#/$defs/sha256"}}}]},
+        "bound": {"enum": ["manifest", "index"]},
+        "subject": {"enum": ["matched", "mismatch"]},
+        "builder": {"enum": ["allowed", "denied", "unconstrained"]}
+      },
+      "allOf": [{"if": {"properties": {"status": {"enum": ["verified", "unsigned"]}}},
+                 "then": {"properties": {"reason": {"type": "null"}}},
+                 "else": {"properties": {"reason": {"$ref": "#/$defs/imageTrustReason"}}}}]
+    },
+    "imageTrustReason": {"enum": [
+      "missing", "unsigned_only", "signature_invalid", "verification_failed", "signer_not_allowed",
+      "builder_denied", "bundle_invalid", "statement_invalid", "trusted_root_missing", "trust_material_missing",
+      "bundle_version_unsupported", "algorithm_unsupported", "tlog_kind_unsupported", "payload_type_unsupported",
+      "attestation_unreadable", "attestation_limit", "manifest_digest_unavailable"]},
+    "imageTrustScope": {
+      "type": "object", "additionalProperties": false,
+      "required": ["status", "targets", "findings", "reasons", "unbound"],
+      "properties": {
+        "status": {"enum": ["complete", "skipped", "partial"]},
+        "targets": {"type": "integer", "minimum": 0},
+        "findings": {"type": "integer", "minimum": 0},
+        "reasons": {"type": "array", "uniqueItems": true, "items": {"$ref": "#/$defs/identifier"}},
+        "unbound": {"type": "integer", "minimum": 0, "maximum": 32}
       }
     },
     "imagePlatform": {
@@ -536,6 +598,9 @@
                          "reason": {"enum": ["unresolved", "unpinned", "unapproved_registries", "unapproved_namespaces", "unapproved_images"]},
                          "related_checkov": {"type": "array", "uniqueItems": true, "items": {"$ref": "#/$defs/fingerprint"}}}},
         "dockerfile_build": {"$ref": "#/$defs/dockerfileBuild"},
+        "image_trust": {"type": "object", "additionalProperties": false, "required": ["check", "outcome", "reason"],
+          "properties": {"check": {"enum": ["signature", "provenance"]}, "outcome": {"const": "not_satisfied"},
+                         "reason": {"$ref": "#/$defs/imageTrustReason"}}},
         "resource": {"type": "string", "maxLength": 512},
         "rendered_compose": {
           "type": "object", "additionalProperties": false, "required": ["deployment", "line"],
@@ -807,7 +872,7 @@
             "additionalProperties": false,
             "required": ["gate", "count"],
             "properties": {
-              "gate": {"type": "string", "pattern": "^(severity|secrets|malicious|kev|epss|licenses|image_eol|image_secrets|image_origin:(inherited|build_changed|application|unknown)|max:(critical|high|medium|low|info|unknown))(?!\\n)$"},
+              "gate": {"type": "string", "pattern": "^(severity|secrets|malicious|kev|epss|licenses|image_eol|image_secrets|image_trust|image_origin:(inherited|build_changed|application|unknown)|max:(critical|high|medium|low|info|unknown))(?!\\n)$"},
               "count": {"type": "integer", "minimum": 0},
               "limit": {"type": "integer", "minimum": 0}
             }

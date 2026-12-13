@@ -10,6 +10,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import time
 from email.parser import BytesParser
 from pathlib import Path
 from urllib.error import HTTPError
@@ -19,6 +20,9 @@ from urllib.request import urlopen
 ROOT = Path(__file__).resolve().parents[2]
 PACKAGE = ROOT / "crab_risk_scan"
 PROJECT = "crab-risk-scan"
+# PyPI's JSON API can answer 404 or list only some files for minutes after an upload. Wait about 9 minutes in
+# total before treating the release as absent or incomplete; a differing hash never waits.
+PUBLISH_DELAYS = (5, 10, 20, 30, 45, 60, 60, 60, 60, 60, 60, 60)
 
 
 def require(condition, message):
@@ -31,24 +35,34 @@ def sha256(path):
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
-def published(version, hashes, directory, urls, *, allow_partial=False):
-    try:
-        response = urlopen(f"https://pypi.org/pypi/{PROJECT}/{version}/json", timeout=60)
-    except HTTPError as exc:
-        if allow_partial and exc.code == 404:
-            return
-        raise
-    with response:
-        release = json.load(response)
-    require(release["info"]["version"] == version and release["info"]["name"] == PROJECT,
-            "PyPI returned a different project or version")
-    names = [item["filename"] for item in release["urls"]]
-    require(len(names) == len(set(names)) and set(names) <= hashes.keys(), "unexpected PyPI files")
-    require(allow_partial or set(names) == hashes.keys(), "PyPI release is incomplete")
+def published(version, hashes, directory, urls, *, allow_partial=False, delays=()):
+    for delay in (*delays, None):
+        try:
+            response = urlopen(f"https://pypi.org/pypi/{PROJECT}/{version}/json", timeout=60)
+        except HTTPError as exc:
+            exc.close()
+            if exc.code != 404:
+                raise
+            if allow_partial:
+                return
+            require(delay is not None, f"PyPI has no release {version}")
+            time.sleep(delay)
+            continue
+        with response:
+            release = json.load(response)
+        require(release["info"]["version"] == version and release["info"]["name"] == PROJECT,
+                "PyPI returned a different project or version")
+        names = [item["filename"] for item in release["urls"]]
+        require(len(names) == len(set(names)) and set(names) <= hashes.keys(), "unexpected PyPI files")
+        for item in release["urls"]:
+            require(not item["yanked"] and item["digests"]["sha256"] == hashes[item["filename"]],
+                    f"PyPI file yanked or SHA-256 differs from build: {item['filename']}")
+        if allow_partial or set(names) == hashes.keys():
+            break
+        require(delay is not None, "PyPI release is incomplete")
+        time.sleep(delay)
     for item in release["urls"]:
         name, url = item["filename"], item["url"]
-        require(not item["yanked"] and item["digests"]["sha256"] == hashes[name],
-                f"PyPI file yanked or SHA-256 differs from build: {name}")
         require(url.startswith("https://files.pythonhosted.org/"), f"not a public PyPI download: {url}")
         with urlopen(url, timeout=60) as response, (directory / name).open("xb") as stream:
             shutil.copyfileobj(response, stream)
@@ -145,7 +159,8 @@ def main():
             work = Path(temp).resolve()
             require(not work.is_relative_to(ROOT), "temporary install must be outside checkout")
             if args.published or args.preflight:
-                published(version, hashes, work, record.setdefault("download_urls", {}), allow_partial=args.preflight)
+                published(version, hashes, work, record.setdefault("download_urls", {}), allow_partial=args.preflight,
+                          delays=PUBLISH_DELAYS if args.published else ())
                 dist = work
             if not args.preflight:
                 smoke(work, dist / wheel, dist / sdist, version, evidence)

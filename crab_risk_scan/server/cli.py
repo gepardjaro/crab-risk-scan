@@ -136,7 +136,8 @@ def add_cli(subparsers):
     set_password = actions.add_parser("set-password", help="set a user's password and revoke their sessions")
     set_password.add_argument("username")
     set_password.add_argument("--password-stdin", action="store_true", help="read the password from standard input")
-    unlock = actions.add_parser("unlock", help="clear a user's failed sign-in counter and lockout")
+    unlock = actions.add_parser("unlock", help="clear a user's failed sign-in counters and lockouts from every "
+                                               "client address")
     unlock.add_argument("username")
     create_token = actions.add_parser("create-token", help="create an API token and write it to a new file")
     create_token.add_argument("name")

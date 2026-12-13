@@ -128,7 +128,7 @@ medium,CRAB-PY-001,client.py,4,1fa5a64d0eca8a0447b10388e384d006823f4c3cf7d7ac189
 |---|---|
 | `path`, `line` | Relative to the scanned folder, here `app`. SARIF (Static Analysis Results Interchange Format, the report format GitHub code scanning reads) uses the same base in `artifactLocation.uri`, and the CSV and Markdown reports show the same location. |
 | `byte_offset`, `end_byte_offset` | The span of the flagged code in UTF-8 bytes, counted from the start of the reported line (`end_byte_offset` from the start of `end_line` when the code spans lines). Here bytes 10 to 42 of line 4 are `ssl._create_unverified_context()`. |
-| `producer`, `rule_pack`, `rule` | Who reported it, and with which rules. `rule_pack` names the rule set behind the finding: `crab` with `pinch-v1` is a built-in check; engine findings name the engine, such as `bandit`, and its rule pack. For Trivy the rule pack is the advisory database date, such as `trivy-db@2026-12-09` (step 6). Look the rule up in the [rule catalog](../detection-rules.md#crab-native-source-checks), which also says what the rule cannot establish: `CRAB-PY-001` matches the call by name and does not prove that the context is used for a connection. |
+| `producer`, `rule_pack`, `rule` | Who reported it, and with which rules. `rule_pack` names the rule set behind the finding: `crab` with `pinch-v1` is a built-in check; engine findings name the engine, such as `bandit`, and its rule pack. For Trivy the rule pack includes the advisory database date when available (step 6). Look the rule up in the [rule catalog](../detection-rules.md#crab-native-source-checks), which also says what the rule cannot establish: `CRAB-PY-001` matches the call by name and does not prove that the context is used for a connection. |
 | `kind` | `review` asks a person to look at the code; `vulnerability` comes from advisories and engine rules |
 | `category`, `cwe` | The area (`sast`, `secrets`, `iac`, `sca`, `container`) and the weakness as a CWE (Common Weakness Enumeration) ID |
 | `fingerprint` | The finding's identity across scans. It survives unrelated line changes. SARIF carries it as `partialFingerprints["crab/v2"]`; exceptions and comparisons use it. |
@@ -164,13 +164,13 @@ A rescan is **comparable** when both scans agree on the following points. CRAB c
 
 - the `--repository` URL and the folder name;
 - the CRAB version string recorded in the report. It gains `+osvfix.1` when OSV results were imported, so running OSV in only one of the two scans makes the built-in findings `unverified` too;
-- for each engine, the same engine having run and completed, with the same version and the same rule pack. For Trivy the rule pack includes the database date, to the day;
+- for each engine, the same engine having run and completed, with the same version and the same rule pack. For Trivy the rule pack includes the database date, to the day. When the baseline records a target count, the rescan must cover at least as many targets.
 - no scan error from that engine, and for the built-in checks, no parser that was missing or only partly used.
 
 Keep these equal yourself, because CRAB cannot detect a difference:
 
-- the CRAB commit or scanner image digest. Every commit since v0.3.2 reports 0.3.2, and the rule packs that ship with CRAB do not change their name;
-- the OSV database contents, because the rule pack is only `osv-offline` or `osv-online`;
+- the CRAB commit or scanner image digest. Different commits can report the same version and rule pack.
+- the OSV database contents. The rule pack identifies the scan mode and coverage revision.
 - a Trivy database updated on the same day.
 
 A rescan with a different CRAB commit or OSV database can still list a finding as `fixed` that was not corrected.
@@ -346,6 +346,8 @@ trivy	complete	trivy-db@2026-12-09
 osv	complete	osv-offline
 ```
 
+The example above shows the output at the revision tested for this guide. Current filesystem scans use [updated rule packs](../integrations.md#engines) such as `trivy-db-v2@2026-12-09` and `osv-offline-v2`.
+
 The scan completes and exits 1, because the advisory databases list vulnerabilities for this version of `requests`; the number changes as the advisories change, and the Trivy rule pack records the database date. The cache held 3.4 GB afterwards. Keep it outside the repository: CRAB refuses a cache inside the scanned folder. Pass the same `--cache-dir` to every scan, and refresh it with `db update` as often as your policy requires. See [offline databases in CI](../ci.md#offline-databases-in-ci) and [offline databases](../integrations.md#offline-databases).
 
 ## Scan every pull request
@@ -506,7 +508,7 @@ How the job ends:
 
 #### Use a published image instead
 
-Building takes time and needs network access to Docker Hub, Debian, PyPI and GitHub. When a release image is published, use it instead: remove the build step, verify the image as described in [verifying published images](../ci.md#verifying-published-images), and pass its digest, for example `image-tag: 0.3.2@sha256:DIGEST`, with the default `image`. On 9 December 2026 `ghcr.io/jarhu/crab-risk-scan:0.3.2`, the action's default, could not be pulled (`not found`); check before you switch.
+Building takes time and needs network access to Docker Hub, Debian, PyPI and GitHub. When a release image is published, use it instead: remove the build step, verify the image as described in [verifying a release](../ci.md#verifying-a-release), and pass its digest, for example `image-tag: 0.3.2@sha256:DIGEST`, with the default `image`. On 9 December 2026 `ghcr.io/jarhu/crab-risk-scan:0.3.2`, the action's default, could not be pulled (`not found`); check before you switch.
 
 ### 9. Review a finding in a pull request
 
@@ -694,7 +696,7 @@ Do not make a check pass by other means: raising the threshold with `--fail-on`,
 | Exit 2 with `producer_failed` lines for engines | `--engines all` or a named engine that is not installed. Install it, or use `auto` and read the coverage table. |
 | Exit 2 with `producer_failed` for `trivy` or `osv`, and `database_missing` as the import's reason in the report or the CI summary | A manifest or lockfile is present and the databases are missing. Locally, run `db update` with the same `--cache-dir`. In CI, keep `update-db: "true"` and the cache, or provide a trusted cache. |
 | Engines show `not_installed` although you installed them, or a local rescan lacks engine findings such as `B323` | `CRAB_ENGINE_DIR` is not set in this shell (for example a new terminal), is relative, or does not point at the `bin` folder. Set it to the absolute `.../engines/bin`, then check with `crab-risk-scan engines`. |
-| An engine fails with `cache_inside_target` | The database cache is inside the scanned folder. Move it outside. |
+| An engine fails with `cache_inside_target` | The database cache is inside the scanned folder, or its path passes through a link inside the checkout or the working directory. Move it outside and spell it without such a link. |
 | `--output-dir` or `output-dir` refused | The results folder passes through a link inside the checkout, or in CI is not new and empty. Use a folder outside the checkout ([output files and directories](../reporting.md#output-files-and-directories)). |
 | The push in step 7 works, but the push in step 8 is rejected because of the `workflow` scope | Over HTTPS, a classic or OAuth token may add or change files in `.github/workflows/` only with the `workflow` scope ([GitHub's scope documentation](https://github.com/github/docs/blob/main/content/apps/oauth-apps/building-oauth-apps/scopes-for-oauth-apps.md)), and a fine-grained token only with write access to the Workflows permission. Run `gh auth refresh -h github.com -s workflow` when gh is your git credential helper, use a token with that scope or permission, push over SSH, or create the same file with the same content in GitHub's web interface and then run `git -C app pull --no-rebase`. This advice comes from GitHub's documentation and gh's help; no push or pull was tested for this guide. |
 | The job stops at the image build step | The build needs network access to Docker Hub, Debian, PyPI and GitHub. Read the build step's log. |

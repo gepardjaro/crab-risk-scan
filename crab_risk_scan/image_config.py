@@ -144,6 +144,67 @@ _MAX_CHILDREN = 64  # entries of one image index
 # however many children share a layer blob.
 _MAX_INDEX_BYTES = 2 * _MAX_BYTES
 _MAX_INDEX_ENTRIES = 2 * _MAX_ENTRIES
+# BuildKit provenance attestations, read only on request: in-toto layers with these predicate types.
+_INTOTO = "application/vnd.in-toto+json"
+SLSA = {"https://slsa.dev/provenance/v1": "slsa-v1", "https://slsa.dev/provenance/v0.2": "slsa-v0.2"}
+_STATEMENT_TYPES = ("https://in-toto.io/Statement/v0.1", "https://in-toto.io/Statement/v1")
+_MAX_STATEMENTS = 8  # per image
+_MAX_STATEMENT = 4 * 1024 * 1024
+_MAX_STATEMENT_BYTES = 16 * 1024 * 1024  # per image
+
+
+@dataclass(frozen=True)
+class Statement:
+    """What trust evaluation needs from one in-toto SLSA provenance statement. Never reported as such."""
+    predicate: str  # a SLSA token
+    subjects: frozenset  # claimed sha256:<hex> subject digests
+    builder_id: str | None
+    build_type: str | None
+
+
+def statement(doc):
+    """Parse an in-toto v0.1/v1 statement with a SLSA v1 or v0.2 predicate. Raises ValueError otherwise."""
+    doc = mapping(doc)
+    if doc.get("_type") not in _STATEMENT_TYPES or doc.get("predicateType") not in SLSA:
+        raise ValueError("unsupported statement")
+    entries = array(doc.get("subject"))
+    if not entries:
+        raise ValueError("missing subject")
+    subjects = set()
+    for subject in entries:
+        value = mapping(mapping(subject).get("digest")).get("sha256")
+        if value is not None:
+            if not isinstance(value, str) or not re.fullmatch("[0-9a-f]{64}", value):
+                raise ValueError("invalid subject digest")
+            subjects.add("sha256:" + value)
+    predicate = mapping(doc.get("predicate"))
+
+    def text(*keys):
+        value = predicate
+        for key in keys:
+            value = value.get(key) if isinstance(value, dict) else None
+        return value if isinstance(value, str) else None
+    v1 = SLSA[doc["predicateType"]] == "slsa-v1"
+    return Statement(SLSA[doc["predicateType"]], frozenset(subjects),
+                     text("runDetails", "builder", "id") if v1 else text("builder", "id"),
+                     text("buildDefinition", "buildType") if v1 else text("buildType"))
+
+
+@dataclass
+class Attestations:
+    """BuildKit provenance listed for one selected manifest by the index (or indexes, after a merge) that
+    listed it. `parents` holds each listing index's digest, None for an OCI root `index.json`; `statements`
+    holds (layer or manifest digest, Statement or the fixed reason it could not be read)."""
+    parents: list
+    statements: list = field(default_factory=list)
+    incomplete: str | None = None  # attestation_limit: the bounds left statements unread
+
+    def merge(self, other):
+        """Add the evidence another occurrence of the same manifest carried."""
+        self.parents.extend(parent for parent in other.parents if parent not in self.parents)
+        known = {key for key, _ in self.statements}
+        self.statements.extend(row for row in other.statements if row[0] not in known)
+        self.incomplete = self.incomplete or other.incomplete
 
 
 @dataclass
@@ -158,6 +219,7 @@ class Image:
     archive: Path | None
     layers: tuple = ()  # Populated only after verification of the original layer bytes and DiffIDs.
     index_digest: str | None = None  # The image index this child was selected from, when there is one.
+    attestations: Attestations | None = None  # Collected on request, for manifest identities only.
 
 
 @contextmanager
@@ -646,11 +708,15 @@ def _open_reader(path):
         yield _Reader(path, stream, size)
 
 
-def prepare_image(path, *, selector=None, output=None, verify=True, observer=None):
-    """Read one target. Never give an engine the original path or unselected members."""
+def prepare_image(path, *, selector=None, output=None, verify=True, observer=None, attestations=False):
+    """Read one target. Never give an engine the original path or unselected members. With `attestations`,
+    also collect the BuildKit provenance `index.json` lists for a selected manifest."""
     try:
         with _open_reader(path) as reader:
-            return _inspect(reader, selector, output, verify or observer is not None, observer), None
+            image = _inspect(reader, selector, output, verify or observer is not None, observer)
+            if attestations and image.kind == "manifest":
+                image.attestations = _attestations(reader, array(_oci_root(reader)), image.digest, None)
+            return image, None
     except (*_INVALID, OSError) as exc:
         return None, _archive_reason(exc)
 
@@ -761,6 +827,59 @@ def _attestation(desc):
             and annotations.get("vnd.docker.reference.type") == "attestation-manifest")
 
 
+def _attestations(reader, listed, digest, parent):
+    """Read the BuildKit provenance statements that one index's entries `listed` attach to the manifest
+    `digest`: attestation manifests whose reference annotation names it, and their in-toto layers with a SLSA
+    predicate type, each digest- and size-verified. At most _MAX_STATEMENTS rows (statements or unreadable
+    attestation manifests) and _MAX_STATEMENT_BYTES are read; past that, `incomplete` says so. Never raises
+    for bad archive content."""
+    found, budget, done = Attestations([parent]), _MAX_STATEMENT_BYTES, set()
+    rows = found.statements
+    for desc in listed:
+        if (not isinstance(desc, dict) or not _attestation(desc)
+                or desc["annotations"].get("vnd.docker.reference.digest") != digest):
+            continue
+        key = desc.get("digest") if isinstance(desc.get("digest"), str) else None
+        if key in done:
+            continue
+        done.add(key)
+        if len(rows) == _MAX_STATEMENTS:
+            found.incomplete = "attestation_limit"
+            break
+        try:
+            name, key, _ = reader.descriptor(desc, _MANIFESTS)
+            manifest = _struct(reader.metadata(name, key)[0])
+            _schema(manifest, desc["mediaType"])
+            layers = [_struct(layer) for layer in array(manifest.get("layers"))]
+            types = [mapping(layer.get("annotations", {})).get("in-toto.io/predicate-type") for layer in layers]
+        except (*_INVALID, OSError):
+            rows.append((key, "attestation_unreadable"))
+            continue
+        for layer, predicate in zip(layers, types):
+            if layer.get("mediaType") != _INTOTO or not isinstance(predicate, str) or predicate not in SLSA:
+                continue  # SBOM and other attestations are never read
+            size = layer.get("size")
+            if len(rows) == _MAX_STATEMENTS or (type(size) is int and size > min(_MAX_STATEMENT, budget)):
+                found.incomplete = "attestation_limit"
+                continue
+            key = layer.get("digest") if isinstance(layer.get("digest"), str) else None
+            try:
+                name, key, size = reader.descriptor(layer, (_INTOTO,))
+                budget -= size
+                with reader.member(name) as (stream, _):
+                    raw = _exact(stream.read, size)
+                if _hash(raw) != key:
+                    raise ValueError("statement integrity mismatch")
+                claims = statement(json.loads(raw.decode("utf-8"), object_pairs_hook=_unique_object,
+                                              parse_constant=reject_constant))
+                if claims.predicate != SLSA[predicate]:
+                    raise ValueError("predicate type mismatch")
+            except (*_INVALID, OSError):
+                claims = "attestation_unreadable"
+            rows.append((key, claims))
+    return found
+
+
 def _classify(reader, raw, tags, index_digest):
     desc = _struct(raw)
     if not isinstance(desc.get("digest"), str) or not _DIGEST.fullmatch(desc["digest"]):
@@ -841,7 +960,7 @@ def _match(children, platforms):
     return requests
 
 
-def iter_platforms(path, platforms, *, selector=None, limit=16, child=None):
+def iter_platforms(path, platforms, *, selector=None, limit=16, child=None, attestations=False):
     """Yield one PlatformEntry per index entry, in index order, then one per request that selected nothing.
 
     Raises ImageArchiveError before the first yield when the archive as a whole cannot be used. Requests
@@ -849,11 +968,13 @@ def iter_platforms(path, platforms, *, selector=None, limit=16, child=None):
     `child(k)` returns `(output path or None, observer or None)` for the k-th selected child. A scanned
     entry carries its verified `image`; the caller must finish with its private export and remove it before
     asking for the next entry, so at most one export and one set of probes exist at a time. At most `limit`
-    children are verified, and they share the input's total budget."""
+    children are verified, and they share the input's total budget. With `attestations`, a scanned manifest
+    also carries the BuildKit provenance its own index lists for it."""
     platforms = list(platforms)
     with ExitStack() as stack:
         try:
             reader = stack.enter_context(_open_reader(path))
+            listed = None
             if _is_oci(reader):
                 index_digest, descriptors = _index_children(reader, selector)
                 children, seen = [], set()
@@ -863,6 +984,8 @@ def iter_platforms(path, platforms, *, selector=None, limit=16, child=None):
                     if key not in seen:  # an index that lists the same child twice
                         seen.add(key)
                         children.append(item)
+                if attestations:
+                    listed = [raw for raw, _ in descriptors]
             else:
                 index_digest, children = None, [_docker_child(reader, selector)]
             requests = _match(children, platforms)
@@ -877,6 +1000,8 @@ def iter_platforms(path, platforms, *, selector=None, limit=16, child=None):
                 else:
                     count += 1
                     _scan_child(reader, item, index_digest, *(child(count) if child else (None, None)))
+                    if listed is not None and entry.status == "scanned":
+                        entry.image.attestations = _attestations(reader, listed, entry.image.digest, index_digest)
             yield entry
         for entry in requests:
             entry.index_digest = index_digest

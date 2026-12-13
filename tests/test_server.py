@@ -3,11 +3,14 @@ import copy
 import io
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
 import threading
 import unittest
+import uuid
+from concurrent.futures import ThreadPoolExecutor
 from datetime import timedelta
 from pathlib import Path
 from unittest import mock
@@ -1458,7 +1461,8 @@ class LoginThrottleTests(ServerCase):
         self.login("admin", ADMIN_PASSWORD)
         with self.app.state.sessions() as db:
             rows = {(row.kind, row.key): row.failures for row in db.scalars(select(LoginFailure))}
-        self.assertEqual(rows, {("user", "testclient"): 5, ("client", "testclient"): 5})
+        self.assertEqual(rows, {("user", "testclient"): 5, ("pair", service.pair_key("testclient", "testclient")): 5,
+                                ("client", "testclient"): 5})
 
     def test_admin_update_clears_the_lockout(self):
         user_id, _ = self.user("heidi")
@@ -1477,7 +1481,7 @@ class LoginThrottleTests(ServerCase):
         self.assertEqual((busy.status_code, busy.headers["retry-after"]), (503, "0.05"))
         self.assertEqual(created.status_code, 503)
         with self.app.state.sessions() as db:
-            self.assertEqual({row.failures for row in db.scalars(select(LoginFailure))}, {0})
+            self.assertEqual(db.scalars(select(LoginFailure)).all(), [])
         self.app.state.hash_slots.release()
         self.login("admin", ADMIN_PASSWORD)
 
@@ -1492,12 +1496,199 @@ class ClientBucketTests(ServerCase):
         locked = self.client.post("/api/v1/auth/login", json={"username": "admin", "password": ADMIN_PASSWORD})
         self.assertEqual(locked.status_code, 429)
         self.assertGreater(int(locked.headers["retry-after"]), 0)
+        with self.app.state.sessions() as db:  # the refused attempt is not counted for the account either
+            self.assertIsNone(db.get(LoginFailure, ("user", "admin")))
+            self.assertIsNone(db.get(LoginFailure, ("pair", service.pair_key("admin", "testclient"))))
 
     def test_zero_disables_the_client_bucket(self):
         self.settings.login_max_failures_per_client = 0
         for name in ("u1", "u2", "u3", "u4"):
-            self.client.post("/api/v1/auth/login", json={"username": name, "password": "nope-nope-1"})
+            response = self.client.post("/api/v1/auth/login", json={"username": name, "password": "nope-nope-1"})
+            self.assertEqual(response.status_code, 401)
         self.login("admin", ADMIN_PASSWORD)
+        for _ in range(self.settings.login_max_failures):  # the account's limit at this address still applies
+            response = self.client.post("/api/v1/auth/login", json={"username": "admin", "password": "nope-nope-1"})
+            self.assertEqual(response.status_code, 401)
+        locked = self.client.post("/api/v1/auth/login", json={"username": "admin", "password": ADMIN_PASSWORD})
+        self.assertEqual(locked.status_code, 429)
+
+
+class AddressThrottleTests(ServerCase):
+    """#111: failures lock an account for the client address they come from, and the account-wide limit counts every
+    address. User names and bucket keys are unique per test and addresses are random per test, so the PostgreSQL
+    subclass can share one database."""
+
+    def setUp(self):
+        super().setUp()
+        unique = uuid.uuid4().bytes
+        self.net, self.net6 = f"10.{unique[0]}.{unique[1]}", f"2001:db8:{unique[2]:02x}{unique[3]:02x}"
+
+    def address(self, host):
+        return f"{self.net}.{host}"
+
+    def attempt(self, address, username, password="wrong-password-1"):
+        client = TestClient(self.app, client=(address, 50000))
+        try:
+            return client.post("/api/v1/auth/login", json={"username": username, "password": password})
+        finally:
+            client.close()
+
+    def fresh_user(self):
+        name = f"user-{uuid.uuid4().hex[:12]}"
+        return self.user(name)[0], name
+
+    def lock(self, address, username):
+        for _ in range(self.settings.login_max_failures):
+            self.assertEqual(self.attempt(address, username).status_code, 401)
+
+    def test_failures_from_one_address_do_not_lock_out_another(self):
+        _, name = self.fresh_user()
+        self.lock(self.address(1), name)
+        self.assertEqual(self.attempt(self.address(1), name).status_code, 429)
+        self.assertEqual(self.attempt(self.address(1), name, PASSWORD).status_code, 429)
+        self.assertEqual(self.attempt(self.address(2), name, PASSWORD).status_code, 200)
+
+    def test_account_limit_counts_failures_from_every_address(self):
+        self.settings.login_max_failures, self.settings.login_max_failures_per_account = 2, 6
+        _, name = self.fresh_user()
+        first, second = self.address(1), self.address(2)
+        self.assertEqual([self.attempt(first, name).status_code for _ in range(4)], [401, 401, 429, 429])
+        self.assertEqual(self.attempt(second, name).status_code, 401)
+        self.assertEqual(self.attempt(second, name, PASSWORD).status_code, 200)
+        # The success started its own address afresh, but neither the other address nor the account.
+        self.assertEqual([self.attempt(second, name).status_code for _ in range(3)], [401, 401, 429])
+        self.assertEqual(self.attempt(first, name, PASSWORD).status_code, 429)
+        self.assertEqual(self.attempt(self.address(3), name).status_code, 401)  # the account's sixth failure
+        locked = self.attempt(self.address(4), name, PASSWORD)
+        self.assertEqual(locked.status_code, 429)
+        self.assertGreater(int(locked.headers["retry-after"]), 0)
+
+    def test_concurrent_failures_from_many_addresses_never_exceed_the_account_limit(self):
+        self.settings.login_max_failures_per_account = 4
+        _, name = self.fresh_user()
+        addresses = [self.address(host) for host in range(10, 14)] * 2
+        barrier = threading.Barrier(len(addresses), timeout=60)
+
+        def attempt(address):
+            barrier.wait()
+            return self.attempt(address, name).status_code
+        with ThreadPoolExecutor(len(addresses)) as pool:
+            codes = list(pool.map(attempt, addresses, timeout=120))
+        self.assertEqual(sorted(codes), [401] * 4 + [429] * 4)
+        self.assertEqual(self.attempt(self.address(20), name, PASSWORD).status_code, 429)
+
+    def test_ipv6_addresses_count_per_64_network(self):
+        _, name = self.fresh_user()
+        self.lock(f"{self.net6}:1::1", name)
+        self.assertEqual(self.attempt(f"{self.net6}:1::ffff:2", name, PASSWORD).status_code, 429)
+        self.assertEqual(self.attempt(f"{self.net6}:2::1", name, PASSWORD).status_code, 200)
+        _, other = self.fresh_user()
+        self.lock(self.address(7), other)
+        self.assertEqual(self.attempt(f"::ffff:{self.address(7)}", other, PASSWORD).status_code, 429)
+        forms = ("fe80::%eth0", "fe80::1%eth0", "fe80::2%" + "x" * 80, "FE80:0:0:0:0:0:0:3")
+        self.assertEqual({api_auth.client_key(form) for form in forms}, {api_auth.client_key("fe80::")})
+
+    def test_recovery_clears_every_address_of_the_account_only(self):
+        user_id, name = self.fresh_user()
+        _, other = self.fresh_user()
+        for host in (1, 2):
+            self.lock(self.address(host), name)
+        self.lock(self.address(1), other)
+        self.ok("PATCH", f"/users/{user_id}", json={})
+        for host in (1, 2):
+            self.assertEqual(self.attempt(self.address(host), name, PASSWORD).status_code, 200, host)
+        self.assertEqual(self.attempt(self.address(1), other, PASSWORD).status_code, 429)
+        renamed = f"renamed-{uuid.uuid4().hex[:12]}"
+        self.lock(self.address(3), name)
+        self.lock(self.address(3), renamed)  # failures for a name before anyone holds it
+        self.ok("PATCH", f"/users/{user_id}", json={"username": renamed})
+        self.assertEqual(self.attempt(self.address(3), renamed, PASSWORD).status_code, 200)
+        self.assertEqual(self.attempt(self.address(3), name).status_code, 401)  # the old name's lock is gone too
+
+    def test_a_check_in_flight_cannot_leave_a_lock_behind(self):
+        """Counts include checks in flight. When one of them succeeds or is released, a lock that another failure
+        reached with its help is lifted, and that failure stays counted."""
+        window = timedelta(minutes=15)
+        for outcome in ("success", "release"):
+            with self.subTest(outcome=outcome), self.app.state.sessions() as db:
+                key = uuid.uuid4().hex
+                buckets = [("user", key, 2), ("pair", key, 2), ("client", key, 2)]
+                failing = api_auth.reserve_attempt(db, buckets, utcnow(), window)
+                passing = api_auth.reserve_attempt(db, buckets, utcnow(), window)
+                api_auth.settle_attempt(db, buckets, failing, utcnow(), window, "failure")
+                db.commit()
+                self.assertTrue(all(db.get(LoginFailure, (kind, key)).locked_until for kind, _, _ in buckets))
+                api_auth.settle_attempt(db, buckets, passing, utcnow(), window, outcome)
+                db.commit()
+                states = {kind: db.execute(select(LoginFailure.failures, LoginFailure.locked_until)
+                                           .where(LoginFailure.kind == kind, LoginFailure.key == key)).one_or_none()
+                          for kind, _, _ in buckets}
+                self.assertEqual({kind: state and tuple(state) for kind, state in states.items()},
+                                 {"user": (1, None), "pair": None if outcome == "success" else (1, None),
+                                  "client": (1, None)})
+                api_auth.reserve_attempt(db, buckets, utcnow(), window)  # refused if a lock had stayed
+                with self.assertRaises(service.ApiError) as refused:
+                    api_auth.reserve_attempt(db, buckets, utcnow(), window)
+                self.assertEqual(refused.exception.status, 429)
+
+    def test_a_settlement_finds_its_bucket_whatever_the_instance_clock(self):
+        """API instances can have skewed clocks: a check counted in a bucket that an instance with a clock ahead
+        started still returns its reservation."""
+        window, name = timedelta(minutes=15), uuid.uuid4().hex
+        buckets = [("user", name, 5)]
+        with self.app.state.sessions() as db:
+            api_auth.reserve_attempt(db, buckets, utcnow(), window)
+            behind = api_auth.reserve_attempt(db, buckets, utcnow() - timedelta(seconds=5), window)
+            api_auth.settle_attempt(db, buckets, behind, utcnow(), window, "release")
+            db.commit()
+            self.assertEqual(db.scalar(select(LoginFailure.failures).where(LoginFailure.key == name)), 1)
+
+    def test_a_settlement_leaves_a_bucket_started_again_within_the_second_alone(self):
+        """Buckets keep the microseconds of their start, so one deleted by recovery and started again within the same
+        second is a new generation for every check counted in the old one."""
+        window, name = timedelta(minutes=15), uuid.uuid4().hex
+        buckets = [("user", name, 2)]
+        started = api_auth.bucket_clock().replace(microsecond=100)
+        again = started.replace(microsecond=200)
+        with self.app.state.sessions() as checking:
+            stale = [api_auth.reserve_attempt(checking, buckets, started, window) for _ in range(2)]
+            with self.app.state.sessions() as db:
+                service.clear_login_failures(db, name)
+                db.commit()
+                for _ in range(2):  # the new bucket reaches its limit and locks
+                    generations = api_auth.reserve_attempt(db, buckets, again, window)
+                    api_auth.settle_attempt(db, buckets, generations, again, window, "failure")
+                    db.commit()
+            for generations, outcome in zip(stale, ("release", "failure")):
+                api_auth.settle_attempt(checking, buckets, generations, utcnow(), window, outcome)
+                checking.commit()
+            state = checking.execute(select(LoginFailure.failures, LoginFailure.locked_until)
+                                     .where(LoginFailure.key == name)).one()
+            self.assertEqual(tuple(state), (2, again + window))
+
+    def test_a_settlement_leaves_a_later_bucket_alone(self):
+        """A bucket reset for a new window, or deleted by recovery and started again, is not the one a check still
+        running was counted in."""
+        window = timedelta(minutes=15)
+        for change, started in (("new window", utcnow() - window - timedelta(seconds=5)),
+                                ("recovery", utcnow() - timedelta(seconds=5))):
+            with self.subTest(change=change), self.app.state.sessions() as checking:
+                name = uuid.uuid4().hex
+                buckets = [("user", name, 5)]
+                generations = api_auth.reserve_attempt(checking, buckets, started, window)
+                with self.app.state.sessions() as db:
+                    if change == "recovery":
+                        service.clear_login_failures(db, name)
+                        db.commit()
+                    api_auth.reserve_attempt(db, buckets, utcnow(), window)
+                api_auth.settle_attempt(checking, buckets, generations, utcnow(), window, "release")
+                checking.commit()
+                self.assertEqual(checking.scalar(select(LoginFailure.failures).where(LoginFailure.key == name)), 1)
+
+
+@unittest.skipUnless(os.environ.get("CRAB_TEST_POSTGRES"), "requires a disposable PostgreSQL database")
+class PostgresAddressThrottleTests(AddressThrottleTests):
+    settings_overrides = {"database_url": os.environ.get("CRAB_TEST_POSTGRES")}
 
 
 class GitHostPolicyTests(ServerCase):
@@ -1788,6 +1979,139 @@ class PathSourceTests(ServerCase):
             self.assertFalse(safety.contained(os.path.normpath("/elsewhere/demo"), [alias]))
 
 
+class UnidentifiedCredentialTests(ServerCase):
+    """#104: no exception applies to a credential finding without a credential identity, so every summary counts it
+    as open, as the findings list and report downloads do. Project keys are unique per test, so the PostgreSQL
+    subclass can share one database."""
+
+    def setUp(self):
+        super().setUp()
+        self.key = self.unique_project("other")
+
+    def unique_project(self, prefix):
+        key = f"{prefix}-{uuid.uuid4().hex[:12]}"
+        self.project(key, prefix.title())
+        return key
+
+    @staticmethod
+    def keyless(branch="main"):
+        """The fixture with the credential identity of its Gitleaks finding removed, and that finding's fingerprint."""
+        report = fixture()
+        report["branch"] = branch
+        secret = next(f for f in report["findings"] if f["category"] == "secrets")
+        secret.pop("credential_identity")
+        return report, secret["fingerprint"]
+
+    def tallies(self, scan):
+        """Counts, categories, open total and suppressed total of a scan, taken from its findings list."""
+        listed = self.ok("GET", f"/scans/{scan}/findings?status=open&page_size=100")
+        counts, categories = service.zero_counts()
+        for item in listed["items"]:
+            counts[item["severity"]] += 1
+            categories[item["category"]] += 1
+        suppressed = self.ok("GET", f"/scans/{scan}/findings?status=suppressed")["total"]
+        return counts, categories, listed["total"], suppressed
+
+    @staticmethod
+    def summary(item):
+        return item["counts"], item["categories"], item["total"], item["suppressed"]
+
+    def test_summaries_count_unidentified_credentials_as_open(self):
+        report, secret = self.keyless()
+        bandit = next(f for f in report["findings"] if f["producer"] == "bandit")
+        embedded = {"status": "accepted", "reason": "Synthetic placeholder.", "reviewer": "dev"}
+        for fp, identity in (("d" * 64, {}), ("e" * 64, {"credential_identity": "hmac-sha256-v1"})):
+            # Bandit B105 is a credential rule outside `secrets`; the report embeds its own exception.
+            password = dict(bandit, rule="B105", cwe=["CWE-259"], fingerprint=fp, suppressed=True,
+                            exception=embedded, **identity)
+            password.pop("help_uri", None)
+            report["findings"].append(password)
+        # Recorded before any scan of the project carried the fingerprint, so the API accepted it.
+        self.ok("PUT", f"/projects/{self.key}/exceptions/{secret}", json={"status": "accepted", "reason": "Rotated"})
+        self.ok("PATCH", f"/projects/{self.key}", json={"default_branch": "main"})
+        main = self.upload(self.key, report=report)
+        listed = {item["fingerprint"]: item for item in self.ok("GET", f"/scans/{main['id']}/findings")["items"]}
+        self.assertEqual([(listed[fp]["suppressed"], listed[fp]["exception"]) for fp in (secret, "d" * 64)],
+                         [(False, None)] * 2)
+        downloaded = self.call("GET", f"/scans/{main['id']}/report?format=json").json()
+        flags = {f["fingerprint"]: f["suppressed"] for f in downloaded["findings"]}
+        self.assertEqual([flags[fp] for fp in (secret, "d" * 64, "e" * 64)], [False, False, True])
+        # A later scan of another branch, without one critical finding, is the latest scan but not the posture scan.
+        cve = next(f["fingerprint"] for f in report["findings"] if f["rule"] == "CVE-2099-0001")
+        feature = self.upload(self.key, report=dict(report, branch="feature",
+                                                    findings=[f for f in report["findings"] if f["fingerprint"] != cve]))
+        expected = {scan["id"]: self.tallies(scan["id"]) for scan in (main, feature)}
+        self.assertEqual([expected[scan["id"]][0]["critical"] for scan in (main, feature)], [3, 2])
+        for scan in (main, feature):
+            self.assertEqual(self.summary(scan), expected[scan["id"]])
+            self.assertEqual(self.summary(self.ok("GET", f"/scans/{scan['id']}")), expected[scan["id"]])
+        dashboard = self.ok("GET", f"/projects/{self.key}/dashboard")
+        for view in (self.ok("GET", f"/projects/{self.key}"), dashboard):
+            self.assertEqual((view["latest_scan"]["id"], view["posture_scan"]["id"]), (feature["id"], main["id"]))
+            self.assertEqual((self.summary(view["latest_scan"]), self.summary(view["posture_scan"])),
+                             (expected[feature["id"]], expected[main["id"]]))
+        # Dashboard counts and the trend follow the posture scan.
+        counts, categories = expected[main["id"]][:2]
+        self.assertEqual((dashboard["counts"], dashboard["categories"], dashboard["trend"][-1]["counts"]),
+                         (counts, categories, counts))
+        self.assertEqual({scan["id"]: self.summary(scan) for scan in dashboard["recent_scans"]}, expected)
+        compared = self.ok("GET", f"/scans/{feature['id']}/compare?base={main['id']}")
+        self.assertEqual((self.summary(compared["base"]), self.summary(compared["head"])),
+                         (expected[main["id"]], expected[feature["id"]]))
+
+    def test_exception_put_rejects_unidentified_credentials(self):
+        # The keyed fixture in another project does not let the exception apply here.
+        self.upload(self.unique_project("demo"))
+        report, secret = self.keyless()
+        path, body = f"/projects/{self.key}/exceptions/{secret}", {"status": "accepted", "reason": "Rotated"}
+        self.ok("PUT", path, json=body)
+        self.upload(self.key, report=report)
+        # Every finding of the project with the fingerprint lacks an identity.
+        # The stored exception can no longer be changed, but stays listed, exported and deletable.
+        response = self.call("PUT", path, json=dict(body, expires="2999-01-01"))
+        self.assertEqual(response.status_code, 422, response.text)
+        self.assertEqual(response.json()["detail"],
+                         "exceptions do not apply to credential findings without a credential identity")
+        listed = self.ok("GET", f"/projects/{self.key}/exceptions")["items"]
+        self.assertEqual([(e["fingerprint"], e["expires"]) for e in listed], [(secret, None)])
+        exported = self.ok("GET", f"/projects/{self.key}/exceptions/export")["exceptions"]
+        self.assertEqual([e["fingerprint"] for e in exported], [secret])
+        self.assertEqual(self.call("DELETE", path).status_code, 204)
+        self.assertEqual(self.call("PUT", path, json=body).status_code, 422)
+        self.assertEqual(self.ok("GET", f"/projects/{self.key}/exceptions")["total"], 0)
+        # One keyed occurrence in any scan of the project, here on another branch, lets the exception apply.
+        keyed = fixture()
+        keyed["branch"] = "feature"
+        self.upload(self.key, report=keyed)
+        self.assertEqual(self.ok("PUT", path, json=body)["fingerprint"], secret)
+
+    def test_history_review_is_the_project_exception_on_tracking_entries(self):
+        # Normal scans derive keyed and keyless fingerprints differently; reusing an uploaded fingerprint stores both
+        # identities under one, keyed on `main` and keyless on `feature`.
+        keyed = self.upload(self.key)["id"]
+        report, secret = self.keyless(branch="feature")
+        keyless = self.upload(self.key, report=report)["id"]
+        self.ok("PUT", f"/projects/{self.key}/remediation-policy", json={"windows": {"critical": 30}})
+        self.ok("PUT", f"/projects/{self.key}/exceptions/{secret}", json={"status": "accepted", "reason": "Rotated"})
+        history = self.ok("GET", f"/projects/{self.key}/findings/{secret}")
+        review = history["review"]
+        self.assertEqual((review["status"], review["reason"]), ("accepted", "Rotated"))
+        # Both entries show the project exception, but only the stable one is suppressed and counts as reviewed.
+        self.assertEqual(sorted((e["stream"]["branch"], e["identity"], e["review"]) for e in history["streams"]),
+                         [("feature", "tracking", review), ("main", "stable", review)])
+        items = [self.ok("GET", f"/scans/{scan}/findings?category=secrets")["items"] for scan in (keyed, keyless)]
+        self.assertEqual([[(i["fingerprint"], i["status"], i["exception"] is not None) for i in rows] for rows in items],
+                         [[(secret, "suppressed", True)], [(secret, "open", False)]])
+        deadlines = {row["stream"]["branch"]: row["remediation"]["state"]
+                     for row in self.ok("GET", f"/projects/{self.key}/remediation")["items"] if row["fingerprint"] == secret}
+        self.assertEqual(deadlines, {"main": "reviewed", "feature": "insufficient_history"})
+
+
+@unittest.skipUnless(os.environ.get("CRAB_TEST_POSTGRES"), "requires a disposable PostgreSQL database")
+class PostgresUnidentifiedCredentialTests(UnidentifiedCredentialTests):
+    settings_overrides = {"database_url": os.environ.get("CRAB_TEST_POSTGRES")}
+
+
 @unittest.skipUnless(os.environ.get("CRAB_TEST_POSTGRES"), "requires a disposable PostgreSQL database")
 class ConcurrentCompletionTests(ServerCase):
     settings_overrides = {"database_url": os.environ.get("CRAB_TEST_POSTGRES")}
@@ -1904,6 +2228,14 @@ class CliTests(unittest.TestCase):
         return subprocess.run([sys.executable, "-m", "crab_risk_scan", *args], cwd=ROOT, input=stdin,
                               capture_output=True, text=True, timeout=120, env=env)
 
+    @staticmethod
+    def admin_env():
+        """The environment of admin commands on a temporary data directory, which an inherited CRAB_DATABASE_URL
+        would override."""
+        env = dict(os.environ, CRAB_ADMIN_PASSWORD=ADMIN_PASSWORD)
+        env.pop("CRAB_DATABASE_URL", None)
+        return env
+
     def test_cli_import_loads_only_the_standard_library(self):
         code = ("import sys, crab_risk_scan.__main__ as m; m.build_parser(); "
                 "print(sorted(n for n in ('fastapi', 'sqlalchemy', 'uvicorn', 'jsonschema') if n in sys.modules))")
@@ -1912,7 +2244,7 @@ class CliTests(unittest.TestCase):
 
     def test_admin_commands(self):
         with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as temp:
-            env = dict(os.environ, CRAB_ADMIN_PASSWORD=ADMIN_PASSWORD)
+            env = self.admin_env()
             common = ("--data-dir", temp)
             created = self.run_cli("admin", "create-user", "frank", "--role", "admin", "--password-stdin", *common,
                                    stdin=PASSWORD + "\n", env=env)
@@ -1952,25 +2284,40 @@ class CliTests(unittest.TestCase):
             finally:
                 app.state.engine.dispose()
 
-    def test_admin_unlock_clears_the_lockout(self):
+    def test_admin_unlock_and_set_password_clear_the_lockout(self):
         with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as temp:
-            env = dict(os.environ, CRAB_ADMIN_PASSWORD=ADMIN_PASSWORD)
+            env = self.admin_env()
             settings = Settings.from_env(data_dir=temp, environ={"CRAB_ADMIN_PASSWORD": ADMIN_PASSWORD})
             app = create_app(settings)
             try:
+                elsewhere = service.pair_key("other", "198.51.100.1")
                 with app.state.sessions() as db:
                     db.add(LoginFailure(kind="user", key="admin", failures=5, first_failure_at=utcnow(),
                                         locked_until=utcnow() + timedelta(minutes=15)))
                     db.add(LoginFailure(kind="client", key="admin", failures=5, first_failure_at=utcnow()))
+                    for address in ("198.51.100.1", "2001:db8::/64"):
+                        db.add(LoginFailure(kind="pair", key=service.pair_key("admin", address), failures=5,
+                                            first_failure_at=utcnow(), locked_until=utcnow() + timedelta(minutes=15)))
+                    db.add(LoginFailure(kind="pair", key=elsewhere, failures=5, first_failure_at=utcnow()))
                     db.commit()
                 unlocked = self.run_cli("admin", "unlock", "Admin", "--data-dir", temp, env=env)
                 self.assertEqual(unlocked.returncode, 0, unlocked.stderr)
                 self.assertIn("cleared for admin", unlocked.stdout)
                 with app.state.sessions() as db:
-                    self.assertEqual([(row.kind, row.key) for row in db.scalars(select(LoginFailure))],
-                                     [("client", "admin")])
+                    self.assertEqual(sorted((row.kind, row.key) for row in db.scalars(select(LoginFailure))),
+                                     [("client", "admin"), ("pair", elsewhere)])
                 again = self.run_cli("admin", "unlock", "admin", "--data-dir", temp, env=env)
                 self.assertIn("no recorded", again.stdout)
+                with app.state.sessions() as db:
+                    db.add(LoginFailure(kind="pair", key=service.pair_key("admin", "198.51.100.1"), failures=5,
+                                        first_failure_at=utcnow(), locked_until=utcnow() + timedelta(minutes=15)))
+                    db.commit()
+                changed = self.run_cli("admin", "set-password", "admin", "--password-stdin", "--data-dir", temp,
+                                       stdin="another-password-1\n", env=env)
+                self.assertEqual(changed.returncode, 0, changed.stderr)
+                with app.state.sessions() as db:
+                    self.assertEqual(sorted((row.kind, row.key) for row in db.scalars(select(LoginFailure))),
+                                     [("client", "admin"), ("pair", elsewhere)])
             finally:
                 app.state.engine.dispose()
 
@@ -2043,6 +2390,170 @@ class TokenFileTests(ServerCase):
             admin.create_token(self.settings, "uncommitted", ["worker"], output_file=target)
         self.assertFalse(target.exists())
         self.assertEqual([name for name in self.token_names() if name in {"linked", "unwritten", "uncommitted"}], [])
+
+
+class SqliteStorageTests(unittest.TestCase):
+    """The SQLite data directory and database files are private and are not reached through planted links."""
+
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        self.addCleanup(temp.cleanup)
+        # The real path, so that a symbolic link in the temporary directory's own ancestors does not count.
+        self.base = Path(os.path.realpath(temp.name))
+        self.addCleanup(os.chdir, os.getcwd())
+        os.chdir(self.base)
+
+    def open_database(self, url):
+        from crab_risk_scan.server.db import initialize, make_engine
+
+        engine = make_engine(url)
+        self.addCleanup(engine.dispose)
+        initialize(engine)
+        return engine
+
+    def outside(self):
+        """A directory beside the working directory: the test that plants a link must not write into it."""
+        outside = self.base.parent / f"{self.base.name}-outside"
+        outside.mkdir()
+        self.addCleanup(shutil.rmtree, outside, ignore_errors=True)
+        return outside
+
+    def link(self, target, link):
+        try:
+            os.symlink(target, link, target_is_directory=True)
+        except OSError:
+            self.skipTest("cannot create symbolic links here")
+
+    @unittest.skipIf(os.name == "nt", "POSIX permissions")
+    def test_new_data_directory_and_database_files_are_private(self):
+        previous = os.umask(0o022)
+        self.addCleanup(os.umask, previous)
+        (self.base / "d").mkdir(mode=0o755)
+        os.chmod(self.base / "d", 0o755)
+        engine = self.open_database("sqlite:///d/sub/crab.db")
+        with engine.begin() as connection:
+            connection.exec_driver_sql("SELECT COUNT(*) FROM users")
+        modes = {name: os.stat(self.base / name).st_mode & 0o777
+                 for name in ("d", "d/sub", "d/sub/crab.db", "d/sub/crab.db-wal", "d/sub/crab.db-shm")}
+        self.assertEqual(modes, {"d": 0o755, "d/sub": 0o700, "d/sub/crab.db": 0o600,
+                                 "d/sub/crab.db-wal": 0o600, "d/sub/crab.db-shm": 0o600})
+
+    @unittest.skipIf(os.name == "nt", "POSIX permissions")
+    def test_existing_database_keeps_its_permissions(self):
+        database = self.base / "crab.db"
+        database.touch()
+        os.chmod(database, 0o640)
+        with self.assertLogs("crab_risk_scan.server", "WARNING") as logs:
+            self.open_database(f"sqlite:///{database.as_posix()}")
+        self.assertEqual(os.stat(database).st_mode & 0o777, 0o640)
+        self.assertIn("accessible to other accounts: crab.db", logs.output[0])
+        self.assertIn("chmod 600", logs.output[0])
+
+    @unittest.skipIf(os.name == "nt", "POSIX permissions")
+    def test_private_database_starts_without_a_warning(self):
+        database = self.base / "crab.db"
+        database.touch()
+        os.chmod(database, 0o600)
+        with self.assertNoLogs("crab_risk_scan.server", "WARNING"):
+            self.open_database(f"sqlite:///{database.as_posix()}")
+
+    @unittest.skipUnless(hasattr(os, "O_PATH"), "parents need read permission without O_PATH")
+    def test_parents_need_only_search_permission(self):
+        # Meaningful only for a non-root account: root bypasses directory permissions.
+        locked = self.base / "locked"
+        (locked / "open").mkdir(parents=True)
+        os.chmod(locked, 0o300)
+        self.addCleanup(os.chmod, locked, 0o700)
+        self.open_database("sqlite:///locked/open/data/crab.db")
+        self.assertTrue((locked / "open" / "data" / "crab.db").exists())
+
+    def test_links_and_non_files_are_refused(self):
+        outside = self.outside()
+        self.link(outside, self.base / "data")
+        (self.base / "real").mkdir()
+        (self.base / "real" / "crab.db").mkdir()
+        for url in ("sqlite:///data/crab.db", "sqlite:///data/sub/crab.db", "sqlite:///real/crab.db"):
+            with self.subTest(url=url), self.assertRaisesRegex(RuntimeError, "cannot prepare the SQLite database"):
+                self.open_database(url)
+        with self.assertRaisesRegex(RuntimeError, "inside the working directory"):
+            self.open_database("sqlite:///data/crab.db")
+        if os.name != "nt":
+            os.symlink(outside / "crab.db", self.base / "real" / "linked.db")
+            with self.assertRaisesRegex(RuntimeError, "not a regular file"):
+                self.open_database("sqlite:///real/linked.db")
+            for suffix in ("-wal", "-shm", "-journal"):
+                with self.subTest(suffix=suffix):
+                    os.symlink(outside / "victim", self.base / "real" / f"companion.db{suffix}")
+                    with self.assertRaisesRegex(RuntimeError, f"companion.db{suffix}: exists and is not a regular"):
+                        self.open_database("sqlite:///real/companion.db")
+                    os.unlink(self.base / "real" / f"companion.db{suffix}")
+        self.assertEqual(list(outside.iterdir()), [])
+
+    def test_companions_without_their_database_are_refused(self):
+        (self.base / "data").mkdir()
+        (self.base / "data" / "crab.db-wal").write_bytes(b"stale")
+        with self.assertRaisesRegex(RuntimeError, "crab.db-wal exist without crab.db; remove them"):
+            self.open_database("sqlite:///data/crab.db")
+        self.assertFalse((self.base / "data" / "crab.db").exists())
+        (self.base / "data" / "crab.db-wal").unlink()
+        self.open_database("sqlite:///data/crab.db")
+
+    def test_uri_databases_are_left_to_sqlite(self):
+        from crab_risk_scan.server import db
+
+        for value, expected in ((None, False), ("0", False), ("false", False), ("t", True), ("Y", True),
+                                ("1", True), (("0", "1"), True), ("maybe", True)):
+            with self.subTest(value=value):
+                self.assertIs(db._uri_mode(value), expected)
+        target = self.base / "uri" / "crab.db"
+        target.parent.mkdir()
+        self.open_database(f"sqlite:///file:{target.as_posix()}?uri=t")
+        self.assertTrue(target.exists())
+        self.assertEqual(sorted(path.name for path in self.base.iterdir()), ["uri"])
+
+    def test_database_locations(self):
+        from crab_risk_scan.reports.files import UnsafeOutputError
+        from crab_risk_scan.server.db import _sqlite_location
+
+        cases = [("//srv/crab/crab.db", False, ("/srv/crab/crab.db", True)),
+                 ("data/crab.db", False, ("data/crab.db", True)),
+                 ("C:/crab/crab.db", True, ("C:\\crab\\crab.db", True)),
+                 ("\\\\?\\C:\\crab\\crab.db", True, ("C:\\crab\\crab.db", True)),
+                 ("\\\\?\\UNC\\nas\\share\\crab.db", True, ("\\\\nas\\share\\crab.db", False)),
+                 ("//nas/share/crab.db", True, ("\\\\nas\\share\\crab.db", False))]
+        for database, windows, expected in cases:
+            with self.subTest(database=database):
+                self.assertEqual(_sqlite_location(database, windows), expected)
+        for database in ("\\\\.\\pipe\\crab.db", "\\\\?\\Volume{0}\\crab.db"):
+            with self.subTest(database=database), self.assertRaisesRegex(UnsafeOutputError, "device path"):
+                _sqlite_location(database, True)
+
+    def test_network_data_directory_is_created_without_link_checks(self):
+        from crab_risk_scan.server import db
+
+        target = self.base / "share" / "crab" / "crab.db"
+        with mock.patch.object(db, "_sqlite_location", return_value=(str(target), False)), \
+                mock.patch.object(db, "checked_parent", side_effect=AssertionError("link checks ran")):
+            self.open_database(f"sqlite:///{target.as_posix()}")
+        self.assertTrue(target.exists())
+        if os.name != "nt":
+            self.assertEqual(os.stat(target.parent).st_mode & 0o777, 0o700)
+        (self.base / "other").mkdir()
+        (self.base / "other" / "crab.db").mkdir()
+        other = self.base / "other" / "crab.db"
+        with mock.patch.object(db, "_sqlite_location", return_value=(str(other), False)), \
+                self.assertRaisesRegex(RuntimeError, "not a regular file"):
+            self.open_database(f"sqlite:///{other.as_posix()}")
+
+    def test_admin_reports_an_unsafe_database_path(self):
+        from crab_risk_scan.server import admin
+
+        outside = self.outside()
+        self.link(outside, self.base / "data")
+        settings = Settings(database_url="sqlite:///data/x/crab.db", data_dir=Path("data/x"))
+        with self.assertRaisesRegex(admin.AdminError, "link"):
+            admin.list_tokens(settings)
+        self.assertEqual(list(outside.iterdir()), [])
 
 
 if __name__ == "__main__":

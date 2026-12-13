@@ -17,3 +17,7 @@ If CRAB finds a vulnerability in a repository you scanned, follow that repositor
 CRAB is maintained by volunteers. We review reports as time permits and follow up in the private GitHub thread. For confirmed vulnerabilities, we coordinate disclosure with the reporter and publish an advisory when a fix or workaround is available. If you have a disclosure date in mind, include it in your report.
 
 Security fixes target the latest release. If you found the issue on an older version, you’re still welcome to report it.
+
+## Assessing CRAB before you deploy it
+
+The [security assessment](docs/security-assessment.md) helps you decide whether and how to run CRAB in your organization. It compares the deployment models by privileges, data flows, trust boundaries and residual risks, explains why CRAB starts processes, runs PowerShell, writes files and opens connections, shows how to verify who published a release, separates released controls from proposed ones and ends with a review checklist.

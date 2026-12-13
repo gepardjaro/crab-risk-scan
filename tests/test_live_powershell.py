@@ -71,11 +71,91 @@ class PowerShellPolicyLiveTests(unittest.TestCase):
     def hits(self, report):
         return {(f["rule"], f["path"]) for f in report["findings"] if f["producer"] == "psscriptanalyzer"}
 
+    def standalone(self, *rules):
+        """Exercise the documented exporter without CRAB's engine launcher."""
+        output = self.base / "export.json"
+        selection = [",".join(rules)] if rules else []
+        run = subprocess.run(["pwsh", "-NoProfile", "-NonInteractive", "-File", str(engines.PSSA_SCRIPT),
+                              str(self.target), str(output), *selection, "-ModuleManifest", str(self.manifest)],
+                             env=self.environment(), cwd=self.base, capture_output=True, text=True, timeout=120)
+        self.assertEqual(run.returncode, 0, run.stderr)
+        raw = output.read_text(encoding="utf-8")
+        self.assertNotIn("private_canary", raw + run.stdout + run.stderr)
+        return [(row["RuleName"], self.target / row["ScriptPath"]) for row in json.loads(raw)]
+
     def test_clean_script_completes(self):
         (self.target / "hello.ps1").write_text("Write-Output 'hello'\n")
         _, report, entry = self.scan(0)
         self.assertEqual(entry["status"], "complete")
         self.assertEqual(report["errors"], [])
+
+    def test_literal_target_and_script_names(self):
+        # A wildcard search for checkout[12] would scan checkout1, outside the target.
+        self.target = self.target.rename(self.base / "checkout[12]")
+        sibling = self.base / "checkout1"
+        sibling.mkdir()
+        (sibling / "outside.ps1").write_text(PLAIN)
+        script = self.target / "nested[1]" / "plain[2].ps1"
+        script.parent.mkdir()
+        script.write_text(PLAIN)
+        _, report, entry = self.scan(1)
+        self.assertEqual(entry["status"], "complete")
+        self.assertEqual(self.hits(report), {("PSAvoidUsingPlainTextForPassword", "nested[1]/plain[2].ps1")})
+        self.assertEqual(self.standalone(), [("PSAvoidUsingPlainTextForPassword", script)])
+
+    def test_only_regular_powershell_inputs_outside_version_control_metadata(self):
+        for name in (".git/config.ps1", ".hg/sub/ignored.ps1", ".svn/ignored.ps1", "other.txt"):
+            path = self.target / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(PLAIN)
+        if hasattr(os, "mkfifo"):
+            os.mkfifo(self.target / "pipe.ps1")
+        for name in ("script.PS1", "module.psm1", "data.psd1"):
+            (self.target / name).write_text(PLAIN)
+        self.assertCountEqual(self.standalone(), [("PSAvoidUsingPlainTextForPassword", self.target / name)
+                                                  for name in ("script.PS1", "module.psm1", "data.psd1")])
+
+    @unittest.skipIf(WINDOWS, "backslash is a directory separator on Windows")
+    def test_unix_backslash_cannot_select_another_file(self):
+        (self.target / r"sub\plain.ps1").write_text(SECURE)
+        (self.target / "sub").mkdir()
+        (self.target / "sub/plain.ps1").write_text(PLAIN)
+        _, report, entry = self.scan(2)
+        self.assertEqual((entry["status"], entry["reason"]), ("failed", "exit_status"))
+        self.assertFalse(self.hits(report))
+
+    def test_file_and_directory_links_and_loops_are_skipped(self):
+        script = self.target / "scripts" / "real.ps1"
+        script.parent.mkdir()
+        script.write_text(PLAIN)
+        outside = self.base / "outside"
+        outside.mkdir()
+        (outside / "other.ps1").write_text(PLAIN)
+        try:
+            (self.target / "linked.ps1").symlink_to(outside / "other.ps1")
+            (self.target / "linked").symlink_to(outside, target_is_directory=True)
+            (script.parent / "loop").symlink_to(script.parent, target_is_directory=True)
+        except (OSError, NotImplementedError):
+            self.skipTest("symbolic links are not available")
+        _, report, entry = self.scan(1)
+        self.assertEqual(entry["status"], "complete")
+        self.assertEqual(self.hits(report), {("PSAvoidUsingPlainTextForPassword", "scripts/real.ps1")})
+        self.assertEqual(len(report["findings"]), 1)
+        self.assertEqual(self.standalone(), [("PSAvoidUsingPlainTextForPassword", script)])
+
+    def test_in_script_suppression_does_not_hide_findings(self):
+        rule = "PSAvoidUsingInvokeExpression"
+        source = "param()\nInvoke-Expression $private_canary\n"
+        (self.target / "plain.ps1").write_text(source)
+        (self.target / "suppressed.ps1").write_text(
+            f"[Diagnostics.CodeAnalysis.SuppressMessageAttribute('{rule}', '')]\n" + source)
+        run, report, entry = self.scan(1)
+        self.assertEqual(entry["status"], "complete")
+        self.assertEqual(self.hits(report), {(rule, "plain.ps1"), (rule, "suppressed.ps1")})
+        self.assertEqual((report["policy"]["actionable"], report["policy"]["suppressed"]), (2, 0))
+        self.assertNotIn("private_canary", run.stdout + run.stderr)
+        self.assertCountEqual(self.standalone(rule), [(rule, self.target / "plain.ps1"),
+                                                      (rule, self.target / "suppressed.ps1")])
 
     def test_target_cannot_replace_the_trusted_analyzer(self):
         (self.target / "plain.ps1").write_text(PLAIN)

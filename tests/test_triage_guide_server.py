@@ -98,9 +98,11 @@ class TriageGuideServerTests(ServerCase):
     def test_downloads_use_current_exceptions_but_stored_policy_stays(self):
         scan = self.upload(report=self.r2)["id"]
         fingerprint = next(f["fingerprint"] for f in self.r2["findings"] if f["rule"] == "CVE-2099-0001")
-        self.ok("PUT", f"/projects/demo/exceptions/{fingerprint}",
-                json={"status": "not_affected", "justification": "code_not_reachable",
-                      "reason": "Synthetic example.", "expires": "2099-12-31"})
+        item = self.ok("PUT", f"/projects/demo/exceptions/{fingerprint}",
+                       json={"status": "not_affected", "justification": "code_not_reachable",
+                             "reason": "Synthetic example.", "expires": "2099-12-31"})
+        # The server records the signed-in maintainer as the reviewer.
+        self.assertEqual((item["fingerprint"], item["reviewer"]), (fingerprint, "admin"))
         # The server never re-gates the stored policy.
         self.assertEqual(self.ok("GET", f"/scans/{scan}")["policy"]["actionable"], 3)
         summary = self.ok("GET", f"/scans/{scan}/report?format=markdown&template=executive").text
@@ -113,24 +115,23 @@ class TriageGuideServerTests(ServerCase):
             self.assertTrue(response.content.startswith(b"PK"))
 
     def test_keyless_credential_not_exception_eligible(self):
-        scan = self.upload(report=self.keyless)["id"]
         fingerprint = self.keyless["findings"][0]["fingerprint"]
-        # The API accepts the exception, which still never applies to a finding without a credential identity.
-        item = self.ok("PUT", f"/projects/demo/exceptions/{fingerprint}",
-                       json={"status": "accepted", "reason": "Synthetic example: placeholder value.",
-                             "expires": "2099-12-31"})
-        # The server records the signed-in maintainer as the reviewer.
-        self.assertEqual((item["fingerprint"], item["reviewer"]), (fingerprint, "admin"))
-        stored = self.ok("GET", "/projects/demo/exceptions")["items"]
-        self.assertEqual([e["fingerprint"] for e in stored], [fingerprint])
+        path = f"/projects/demo/exceptions/{fingerprint}"
+        body = {"status": "accepted", "reason": "Synthetic example: placeholder value.", "expires": "2099-12-31"}
+        # Recorded before any scan carries the fingerprint, the exception is stored but never applies to the finding.
+        self.ok("PUT", path, json=body)
+        scan = self.upload(report=self.keyless)["id"]
         rows = self.ok("GET", f"/scans/{scan}/findings?category=secrets")["items"]
         self.assertEqual([(r["fingerprint"], r["exception_eligible"], r["suppressed"]) for r in rows],
                          [(fingerprint, False, False)])
-        # Known issue #104: the scan summary still counts the finding as suppressed. The guide warns about this;
-        # when #104 is fixed, update the guide's caveat together with this assertion.
         summary = self.ok("GET", f"/scans/{scan}")
-        self.assertEqual((summary["suppressed"], sum(summary["counts"].values())), (1, 0))
+        self.assertEqual((summary["suppressed"], summary["total"]), (0, 1))
         self.assertEqual((summary["policy"]["actionable"], summary["policy"]["suppressed"]), (1, 0))
+        # The only stored finding with this fingerprint has no credential identity, so the API now rejects changes.
+        response = self.call("PUT", path, json=body)
+        self.assertEqual(response.status_code, 422, response.text)
+        self.assertEqual(response.json()["detail"],
+                         "exceptions do not apply to credential findings without a credential identity")
 
 
 if __name__ == "__main__":
