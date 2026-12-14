@@ -7,7 +7,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 from sqlalchemy import (JSON, Boolean, DateTime, ForeignKey, Index, Integer, LargeBinary, String, Text,
-                        UniqueConstraint, create_engine, event, inspect, select)
+                        UniqueConstraint, create_engine, event, false, func, inspect, select, update)
 from sqlalchemy.engine import make_url
 from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, sessionmaker
@@ -16,7 +16,7 @@ from sqlalchemy.util import asbool
 
 from ..reports.files import UnsafeOutputError, checked_parent, existing_file, normalize
 
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 5
 
 
 def utcnow():
@@ -112,7 +112,9 @@ class Scan(Base):
     __table_args__ = (Index("uq_scans_job", "job_id", unique=True),
                       Index("uq_scans_upload", "project_id", "upload_id", unique=True),
                       # Schema 4: posture lookups read this index only, never the rows behind the report blobs.
-                      Index("ix_scans_project_posture", "project_id", "posture", "id"))
+                      Index("ix_scans_project_posture", "project_id", "posture", "id"),
+                      # Schema 5: retention ranks the scans of each project branch in scan-list order.
+                      Index("ix_scans_project_branch", "project_id", "branch", "created_at", "id"))
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
     project_id: Mapped[int] = mapped_column(ForeignKey("projects.id", ondelete="CASCADE"), index=True)
     revision: Mapped[str | None] = mapped_column(String(256), nullable=True)
@@ -187,6 +189,11 @@ class HistoryStream(Base):
     scan_root: Mapped[str | None] = mapped_column(Text, nullable=True)
     stale: Mapped[bool] = mapped_column(Boolean, default=False)
     latest_key: Mapped[list | None] = mapped_column(JSON, nullable=True)
+    # Schema 5: retention deleted scans of this stream, so it is never rebuilt from its stored scans. A truncated
+    # stream applies a scan only when it ran after `applied_run` ([time, id] of the newest run the stream
+    # accounted for) and sorts after `latest_key`; revision epochs come from history_revisions.
+    truncated: Mapped[bool] = mapped_column(Boolean, default=False, server_default=false())
+    applied_run: Mapped[list | None] = mapped_column(JSON, nullable=True)
 
 
 class FindingHistory(Base):
@@ -220,6 +227,27 @@ class FindingHistory(Base):
     reopened_count: Mapped[int] = mapped_column(Integer, default=0)
     events: Mapped[list] = mapped_column(JSON)
     events_truncated: Mapped[bool] = mapped_column(Boolean, default=False)
+    # Schema 5: owners of the finding in the last scan that had it ("\n"-wrapped, as in findings.owners).
+    owners: Mapped[str | None] = mapped_column(Text, nullable=True)
+
+
+class HistoryRevision(Base):
+    """Schema 5: the first run of each revision of a truncated stream, which ordering keys need after retention
+    deleted that run (see history.ordering_keys)."""
+    __tablename__ = "history_revisions"
+    stream_id: Mapped[int] = mapped_column(ForeignKey("history_streams.id", ondelete="CASCADE"), primary_key=True)
+    revision: Mapped[str] = mapped_column(String(256), primary_key=True)
+    first_at: Mapped[datetime] = mapped_column(DateTime)
+    first_scan_id: Mapped[int] = mapped_column(Integer)
+
+
+class HistoryCoverage(Base):
+    """Schema 5: the stored coverage of a scan that retention deleted while finding history still verifies
+    absences against it (`baseline_scan_id`, or `last_seen_scan_id` without a baseline)."""
+    __tablename__ = "history_coverage"
+    scan_id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=False)
+    stream_id: Mapped[int] = mapped_column(ForeignKey("history_streams.id", ondelete="CASCADE"), index=True)
+    coverage: Mapped[dict] = mapped_column(JSON)
 
 
 class ProjectException(Base):
@@ -284,8 +312,34 @@ class Schedule(Base):
     next_run_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True, index=True)
     last_run_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     last_job_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    # Schema 5: due runs skipped because the project's queue was full; they create no job.
+    skipped_runs: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
+    last_skipped_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
     updated_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, onupdate=utcnow)
+
+
+class IdSequence(Base):
+    """Schema 5, SQLite only: the highest id given to a scan or job. SQLite reuses the largest id once its row is
+    deleted; finding history and retention keep ids of deleted scans, so new rows take ids above this mark."""
+    __tablename__ = "crab_sequences"
+    name: Mapped[str] = mapped_column(String(32), primary_key=True)
+    last_id: Mapped[int] = mapped_column(Integer)
+
+
+def new_id(db, model):
+    """The id for a new `model` row: on SQLite one above both the highest id ever given and the current maximum,
+    read and raised in the caller's immediate transaction; None elsewhere, where sequences never reuse ids."""
+    if db.get_bind().dialect.name != "sqlite":
+        return None
+    name = model.__tablename__
+    last = db.scalar(select(IdSequence.last_id).where(IdSequence.name == name))
+    value = max(db.scalar(select(func.max(model.id))) or 0, last or 0) + 1
+    if last is None:
+        db.execute(IdSequence.__table__.insert().values(name=name, last_id=value))
+    else:
+        db.execute(update(IdSequence).where(IdSequence.name == name).values(last_id=value))
+    return value
 
 
 class StorageError(RuntimeError):
@@ -494,6 +548,9 @@ def initialize(engine):
         if info is not None and info.version < 4:
             migrate_v4(session.connection())
             info.version = 4
+        if info is not None and info.version < 5:
+            migrate_v5(session.connection())
+            info.version = 5
         session.commit()
     return factory
 
@@ -504,6 +561,11 @@ V3_COLUMNS = {"scans": ("scanned_at", "upload_id", "report_sha256", "scan_root",
               "findings": ("ownership", "services", "owners", "framework", "image_digest")}
 V3_INDEXES = ("uq_scans_upload", "ix_scans_stream_id")
 V4_INDEXES = ("ix_scans_project_posture",)
+# Columns added to existing tables by schema 5, with the DDL suffix that keeps older writers valid.
+V5_COLUMNS = {"schedules": (("skipped_runs", " DEFAULT 0 NOT NULL"), ("last_skipped_at", "")),
+              "history_streams": (("truncated", " DEFAULT FALSE NOT NULL"), ("applied_run", "")),
+              "finding_history": (("owners", ""),)}
+V5_INDEXES = ("ix_scans_project_branch",)
 
 
 def migrate_v3(connection):
@@ -534,6 +596,36 @@ def migrate_v4(connection):
     for index in Base.metadata.tables["scans"].indexes:
         if index.name in V4_INDEXES:
             connection.execute(CreateIndex(index, if_not_exists=True))
+
+
+def migrate_v5(connection):
+    """Idempotent schema 4 -> 5 upgrade (#112): skipped schedule runs, truncated streams, the owners snapshot of
+    finding history, filled from the first finding of each row's last-seen scan, and the retention index. The
+    new tables come from create_all."""
+    inspector = inspect(connection)
+    for name, columns in V5_COLUMNS.items():
+        table = Base.metadata.tables[name]
+        present = {column["name"] for column in inspector.get_columns(name)}
+        for column, suffix in columns:
+            if column not in present:
+                kind = table.c[column].type.compile(dialect=connection.dialect)
+                connection.exec_driver_sql(f"ALTER TABLE {name} ADD COLUMN {column} {kind}{suffix}")
+    connection.exec_driver_sql("""
+        UPDATE finding_history SET owners = (
+            SELECT f.owners FROM findings f
+            WHERE f.project_id = finding_history.project_id AND f.fingerprint = finding_history.fingerprint
+              AND f.scan_id = finding_history.last_seen_scan_id
+            ORDER BY f.position LIMIT 1)
+        WHERE owners IS NULL
+    """)
+    for index in Base.metadata.tables["scans"].indexes:
+        if index.name in V5_INDEXES:
+            connection.execute(CreateIndex(index, if_not_exists=True))
+    if connection.dialect.name == "sqlite":
+        for table in ("scans", "jobs"):
+            connection.exec_driver_sql(
+                f"INSERT INTO crab_sequences (name, last_id) SELECT '{table}', (SELECT COALESCE(MAX(id), 0) FROM "
+                f"{table}) WHERE NOT EXISTS (SELECT 1 FROM crab_sequences WHERE name = '{table}')")
 
 
 def schema_version(factory):

@@ -440,7 +440,7 @@ class CorrelationTests(Fixture):
         spec, components = triage.inventory_components(copy.deepcopy(doc))
         linked = triage.link_inventory(copy.deepcopy(doc), [])
         self.assertEqual(linked, {"format": "cyclonedx", "spec_version": spec, "components": components})
-        self.assertEqual([c["direct"] for c in components], [True, False])
+        self.assertEqual([c["direct"] for c in components], [True, None])
         with self.assertRaisesRegex(ValueError, "^component limit$"):
             triage.inventory_components(doc, limit=1)
         with mock.patch.object(triage, "COMPONENT_LIMIT", 1), self.assertRaisesRegex(ValueError, "^component limit$"):

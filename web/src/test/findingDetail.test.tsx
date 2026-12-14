@@ -101,6 +101,41 @@ describe("finding detail ownership and history", () => {
   });
 });
 
+describe("finding detail history after scan deletion", () => {
+  it("names deleted scans without a link and explains a truncated stream", async () => {
+    const history: FindingHistory = {
+      fingerprint: FP,
+      review: null,
+      streams: [
+        entry(2, "main", {
+          stream: { id: 2, target: "repo", repository: null, branch: "main", scan_root: "", truncated: true },
+          first_seen: { scan_id: 10, at: "2026-11-01T10:00:00Z", available: false },
+          last_seen: { scan_id: 14, at: "2026-11-04T10:00:00Z", available: true },
+          events: [
+            { event: "detected", scan_id: 10, at: "2026-11-01T10:00:00Z", available: false },
+            { event: "present", scan_id: 14, at: "2026-11-04T10:00:00Z", available: true },
+          ],
+        }),
+      ],
+    };
+    renderDetail((url) => (url.pathname === `/api/v1/projects/demo/findings/${FP}` ? jsonResponse(history) : jsonResponse({}, 404)));
+    const section = await screen.findByRole("region", { name: "History" });
+    const stream = within(section).getByRole("region", { name: "branch main · repo" });
+    expect(within(stream).getByText("First seen").closest("div")).toHaveTextContent("Scan #10 (deleted)");
+    expect(within(stream).queryByRole("link", { name: "Scan #10" })).not.toBeInTheDocument();
+    expect(within(stream).getAllByRole("link", { name: "Scan #14" })[0]).toHaveAttribute("href", "/scans/14");
+    expect(within(stream).getByText(/^Retention deleted older scans of this stream/)).toBeInTheDocument();
+  });
+
+  it("links scans of streams from servers that do not report availability", async () => {
+    const history: FindingHistory = { fingerprint: FP, review: null, streams: [entry(2, "main")] };
+    renderDetail((url) => (url.pathname === `/api/v1/projects/demo/findings/${FP}` ? jsonResponse(history) : jsonResponse({}, 404)));
+    const section = await screen.findByRole("region", { name: "History" });
+    expect(within(section).getAllByRole("link", { name: "Scan #10" })[0]).toHaveAttribute("href", "/scans/10");
+    expect(within(section).queryByText(/^Retention deleted/)).not.toBeInTheDocument();
+  });
+});
+
 describe("finding detail exception eligibility", () => {
   function renderTriage(overrides: Partial<Finding>) {
     const { client } = fakeClient(() => jsonResponse({ detail: "Finding not found" }, 404));

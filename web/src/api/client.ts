@@ -12,6 +12,7 @@ import type {
   JobStatus,
   LoginResponse,
   Member,
+  MemberCandidate,
   Page,
   Project,
   ProjectDashboard,
@@ -329,6 +330,11 @@ export class ApiClient {
   setMember(key: string, userId: string | number, role: ProjectRole): Promise<Member> {
     return this.request("PUT", `/projects/${seg(key)}/members/${seg(userId)}`, { body: { role } });
   }
+  /** Active users whose username starts with `q` (case-insensitive, at most 20), for maintainers adding members. */
+  async memberCandidates(key: string, q: string): Promise<MemberCandidate[]> {
+    const body = await this.request<{ items?: MemberCandidate[] }>("GET", `/projects/${seg(key)}/candidates`, { query: { q } });
+    return body.items ?? [];
+  }
   removeMember(key: string, userId: string | number): Promise<void> {
     return this.request("DELETE", `/projects/${seg(key)}/members/${seg(userId)}`);
   }
@@ -339,6 +345,9 @@ export class ApiClient {
   }
   scan(id: string | number): Promise<ScanDetail> {
     return this.request("GET", `/scans/${seg(id)}`);
+  }
+  deleteScan(id: string | number): Promise<void> {
+    return this.request("DELETE", `/scans/${seg(id)}`);
   }
   findings(id: string | number, filters: Partial<FindingFilters>, page: PageRequest = {}): Promise<Page<Finding>> {
     return this.list<Finding>(`/scans/${seg(id)}/findings`, { ...filters, ...page });

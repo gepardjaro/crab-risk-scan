@@ -312,7 +312,8 @@ def write_scope(w, report, model):
     w.heading("Inventory and licenses", 2)
     if inventory:
         w.paragraph(f"Components: {inventory['components']}. Direct: {inventory['direct']}. "
-                    f"Transitive: {inventory['transitive']}. With findings: {inventory['with_findings']}.")
+                    f"Transitive: {inventory['transitive']}. Unknown: {inventory['unknown']}. "
+                    f"With findings: {inventory['with_findings']}.")
         w.table(["License", "Components"], [[name, str(count)] for name, count in inventory["licenses"]])
     else:
         w.paragraph("No software inventory was linked or generated.")
