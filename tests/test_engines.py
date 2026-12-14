@@ -412,6 +412,9 @@ class DiscoveryTests(Folder):
                 # BuildKit trims Unicode spaces around the `#` of a directive, but not every Python whitespace.
                 ("#\u00a0escape =\t`\nFROM base:1\nENV MARK=\\\nUSER root\n", root(4)),
                 ("\x1c# escape=`\nFROM base:1\nRUN echo `\nUSER root\n", root(4)),
+                ("# escape=`\u00a0\nFROM base:1\nENV MARK=\\\nUSER root\n", root(4)),
+                ("# escape=`\x1c\nFROM base:1\nENV MARK=\\\nUSER root\n", ([], inherited)),
+                ("# note=x" + " " * 2048 + "y\n# escape=`\nFROM base:1\nENV MARK=`\nUSER root\n", root(5)),
                 ("FROM base:1\r\nUSER root\r\nFROM base:2\r\n", ([], inherited)),
                 # An escaped escape character does not continue the line.
                 ("FROM base:1\nENV DIR=C:\\\\\nUSER root\n", root(3)),

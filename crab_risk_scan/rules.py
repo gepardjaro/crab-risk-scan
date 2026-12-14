@@ -44,9 +44,8 @@ USER_INHERITED = "dockerfile_user_inherited"
 # Go's unicode.IsSpace: what BuildKit trims before and after the `#` of a parser directive.
 GO_SPACE = ("\t\n\v\f\r \x85\xa0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a"
             "\u2028\u2029\u202f\u205f\u3000")
-# A parser directive after its `#`, with Go's `\s`. BuildKit reads directives only before any other line, even an
-# empty line or a comment.
-DIRECTIVE = re.compile(r"([A-Za-z][A-Za-z0-9]*)[\t\n\f\r ]*=[\t\n\f\r ]*(.+?)[\t\n\f\r ]*")
+# Whitespace around '=' uses Go regexp's narrower \s, unlike the outer Unicode trim.
+DIRECTIVE = re.compile(r"(escape|syntax|check)[\t\n\f\r ]*=[\t\n\f\r ]*", re.ASCII | re.IGNORECASE)
 
 
 def inspect_dockerfile(source):
@@ -66,11 +65,13 @@ def inspect_dockerfile(source):
         instruction = raw.strip()
         if directives:
             text = raw.lstrip(GO_SPACE)
-            directive = text.startswith("#") and DIRECTIVE.fullmatch(text[1:].lstrip(GO_SPACE))
-            if directive and directive[1].lower() in ("escape", "syntax", "check"):
-                if directive[1].lower() == "escape" and directive[2] == "`":
-                    escape = "`"
-                continue
+            if text.startswith("#"):
+                body = text[1:].strip(GO_SPACE)
+                directive = DIRECTIVE.match(body)
+                if directive and directive.end() < len(body):
+                    if directive[1].lower() == "escape" and directive.end() == len(body) - 1 and body[-1] == "`":
+                        escape = "`"
+                    continue
             directives = False
         if not instruction or instruction.startswith("#"):
             continue
