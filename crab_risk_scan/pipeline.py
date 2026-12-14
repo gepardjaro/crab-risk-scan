@@ -12,8 +12,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from . import (engines, integrity, netpolicy, ownership, rawreports, reachability, rendered_compose, reports,
-               runtime_bench, sbom, triage)
+from . import (engines, integrity, netpolicy, ownership, profiles, rawreports, reachability, rendered_compose,
+               reports, runtime_bench, sbom, triage)
 from .compose import (DEFAULT_ADMIN_PORTS, ComposeSettings, inspect_compose, is_compose, parse_admin_ports,
                       parse_hardening)
 from .evidence import INVALID, LEVELS, flow_path, network_path, token
@@ -112,6 +112,8 @@ class ScanOptions:
     derive_dependency_paths: bool = False
     # Advisory-to-symbol metadata for Python reachability evidence, loaded and validated before the scan.
     advisory_symbols: "reachability.Metadata | None" = None
+    # Bundled control profile IDs to evaluate (policy thresholds add theirs).
+    profiles: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -412,6 +414,13 @@ def identifier(value):
         raise argparse.ArgumentTypeError("invalid identifier") from None
 
 
+def profile_id(value):
+    """An exact bundled profile ID. The error names the known IDs, never the input."""
+    if value not in profiles.registry():
+        raise argparse.ArgumentTypeError("unknown profile; expected one of: " + ", ".join(sorted(profiles.registry())))
+    return value
+
+
 def compose_hardening(value):
     try:
         return parse_hardening(value)
@@ -529,6 +538,8 @@ def add_scan_arguments(parser):
     gate.add_argument("--new-since", type=Path, metavar="BASE_REPORT.json", help="mark new and fixed findings")
     gate.add_argument("--epss", type=Path, metavar="FILE", help="offline EPSS CSV (optionally .gz)")
     gate.add_argument("--kev", type=Path, metavar="FILE", help="offline CISA KEV JSON")
+    gate.add_argument("--profile", dest="profiles", type=profile_id, action="append", default=[], metavar="ID",
+                      help="evaluate an opt-in control profile (repeatable): cis-docker-1.6.0, owasp-docker-2026-12-05")
     owners = parser.add_argument_group("ownership")
     owners.add_argument("--service-map", type=Path, metavar="FILE",
                         help="service map v1 JSON file assigning paths to named services and their owners")
@@ -775,7 +786,7 @@ def options_from_args(args, *, workspace=None):
             getattr(args, "docker_bench_max_age", 30), directory),
         engine_manifest=load_engine_manifest(args.engine_manifest, target, conflicts=bool(paths)),
         dependency_graphs=graphs, derive_dependency_paths=bool(getattr(args, "derive_dependency_paths", False)),
-        advisory_symbols=symbols)
+        advisory_symbols=symbols, profiles=list(getattr(args, "profiles", None) or []))
 
 
 def load_engine_manifest(path, directory=None, *, conflicts=False):
@@ -1056,6 +1067,8 @@ def execute(options):
     ValueError's message to users and only the class name for other exceptions."""
     if options.image_secrets and not options.image_archive:
         raise ValueError("--image-secrets requires at least one local image archive")
+    if options.profiles and profiles.unknown(options.profiles):
+        raise ValueError("unknown profile")
     image_state = None
     if options.image_sbom_formats:
         if not options.image_sbom or not options.image_archive:
@@ -1154,7 +1167,7 @@ def _run(options, root, work, local, images, inputs, inventory, sboms, image_sta
                    fail_on=options.fail_on, new_since=options.new_since, epss=options.epss,
                    kev=options.kev, ownership=options.ownership, dependency_graphs=options.dependency_graphs,
                    derive_dependency_paths=options.derive_dependency_paths,
-                   advisory_symbols=options.advisory_symbols)
+                   advisory_symbols=options.advisory_symbols, profiles=options.profiles)
 
 
 def _template(value):

@@ -68,6 +68,109 @@ rules:
       category: security
       cwe:
         - "CWE-89: Improper Neutralization of Special Elements used in an SQL Command ('SQL Injection')"
+  # Flask query values -> the URL of an outbound request, including through imported
+  # helpers. Only the URL argument is a sink, not params=, data=, json= or headers=.
+  # Sessions, clients and redirects are not modeled.
+  - id: crab-python-request-url
+    languages: [python]
+    severity: WARNING
+    message: Request input reaches an outbound request URL. Choose the destination from fixed values and pass input as query parameters.
+    mode: taint
+    options:
+      taint_interfile: true
+    pattern-sources:
+      - pattern: flask.request.args.get(...)
+        exact: true
+    pattern-sinks:
+      - patterns:
+          - pattern-either:
+              - patterns:
+                  - pattern-either:
+                      - pattern: requests.$FUNC($URL, ...)
+                      - pattern: httpx.$FUNC($URL, ...)
+                  - metavariable-regex:
+                      metavariable: $FUNC
+                      regex: ^(get|post|put|patch|delete|head|options)$
+              - pattern: requests.request($METHOD, $URL, ...)
+              - pattern: httpx.request($METHOD, $URL, ...)
+              - pattern: httpx.stream($METHOD, $URL, ...)
+              - pattern: urllib.request.urlopen($URL, ...)
+              - patterns:
+                  - pattern-either:
+                      - pattern: requests.$FUNC(..., url=$URL, ...)
+                      - pattern: httpx.$FUNC(..., url=$URL, ...)
+                  - metavariable-regex:
+                      metavariable: $FUNC
+                      regex: ^(get|post|put|patch|delete|head|options|request|stream)$
+              - pattern: urllib.request.urlopen(..., url=$URL, ...)
+          - focus-metavariable: $URL
+    metadata:
+      category: security
+      cwe:
+        - "CWE-918: Server-Side Request Forgery (SSRF)"
+  # Flask query values -> a path that is opened, sent, written or deleted, including through
+  # imported helpers. Building a path only propagates; Path methods are sinks only on paths
+  # built with pathlib.Path, `/` or joinpath (label FSPATH). Sanitizers are lexical:
+  # secure_filename, and safe_join under a literal or an UPPER_CASE module constant.
+  - id: crab-python-request-path
+    languages: [python]
+    severity: WARNING
+    message: Request input reaches a file path. Reduce it to a file name with secure_filename or serve it with send_from_directory from a fixed directory.
+    mode: taint
+    options:
+      taint_interfile: true
+    pattern-sources:
+      - label: REQUEST
+        pattern: flask.request.args.get(...)
+        exact: true
+      - label: FSPATH
+        requires: REQUEST
+        patterns:
+          - pattern-either:
+              - pattern: pathlib.Path(...)
+              - pattern: $BASE / $NAME
+              - pattern: $BASE.joinpath(...)
+        exact: true
+    pattern-sanitizers:
+      - pattern: werkzeug.utils.secure_filename(...)
+        exact: true
+      # A parameter or local is not a module constant, even when upper-case.
+      - patterns:
+          - pattern: werkzeug.security.safe_join($BASE, ...)
+          - metavariable-regex:
+              metavariable: $BASE
+              regex: ^(["'][^"']*["']|[A-Z][A-Z0-9_]*)$
+          - pattern-not-inside: |
+              def $FUNC(..., $BASE, ...):
+                ...
+          - pattern-not-inside: |
+              def $FUNC(...):
+                ...
+                $BASE = $VALUE
+                ...
+        exact: true
+    pattern-sinks:
+      - requires: REQUEST
+        patterns:
+          - pattern-either:
+              - pattern: open($PATH, ...)
+              - pattern: open(..., file=$PATH, ...)
+              - pattern: flask.send_file($PATH, ...)
+              - pattern: flask.send_file(..., path_or_file=$PATH, ...)
+              - pattern: flask.send_from_directory($PATH, ...)
+              - pattern: flask.send_from_directory(..., directory=$PATH, ...)
+          - focus-metavariable: $PATH
+      - requires: FSPATH
+        patterns:
+          - pattern: $PATH.$METHOD(...)
+          - metavariable-regex:
+              metavariable: $METHOD
+              regex: ^(open|read_text|read_bytes|write_text|write_bytes|unlink)$
+          - focus-metavariable: $PATH
+    metadata:
+      category: security
+      cwe:
+        - "CWE-22: Improper Limitation of a Pathname to a Restricted Directory ('Path Traversal')"
   - id: crab-browser-html-flow
     languages: [javascript, typescript]
     severity: ERROR

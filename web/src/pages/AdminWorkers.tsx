@@ -19,14 +19,8 @@ export default function AdminWorkers() {
   const workers = useAsync(() => api.workers(), []);
   const jobs = useAsync(() => api.jobs({ status, project: project.trim() }, { page, page_size: PAGE_SIZE }), [status, project, page]);
   const cancel = useAction();
-  useInterval(
-    () => {
-      workers.reload();
-      jobs.reload();
-    },
-    POLL_MS,
-    auto,
-  );
+  useInterval(workers.reload, POLL_MS, auto && !workers.loading);
+  useInterval(jobs.reload, POLL_MS, auto && !jobs.loading);
 
   return (
     <div>

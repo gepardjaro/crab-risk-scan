@@ -73,6 +73,15 @@ class DataHandlingDocTests(unittest.TestCase):
                 self.assertIn(anchor, slugs(resolved.read_text(encoding="utf-8")), target)
         self.assertGreater(checked, 10)
 
+    def test_isolated_scan_preserves_policy_ownership(self):
+        example = self.text.split("### Isolated scan", 1)[1].split("### Approved server upload", 1)[0]
+        command, = blocks(example, "sh")
+        self.assertIn("docker run --rm --network none", command)
+        self.assertIn(":/offline.json:ro", command)
+        self.assertIn("--network-policy /offline.json", command)
+        self.assertNotIn("unshare", command)
+        self.assertIn("`unshare -rn` is unsupported", example)
+
     def test_json_blocks_are_valid_network_policies(self):
         examples = blocks(self.text, "json")
         self.assertGreaterEqual(len(examples), 2)

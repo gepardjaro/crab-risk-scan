@@ -1,0 +1,6 @@
+{
+  "engine": "opengrep",
+  "findings": [
+    {"rule": "crab-python-request-url", "kind": "review", "path": "fetcher.py", "line": 5, "trace": [["handler.py", 7], ["handler.py", 7], ["handler.py", 8], ["fetcher.py", 4], ["fetcher.py", 5]]}
+  ]
+}

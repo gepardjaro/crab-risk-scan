@@ -100,7 +100,9 @@ export default function Schedules() {
   return (
     <div>
       <h2>Schedules</h2>
-      <p className="muted">Schedules queue a scan job at each cron time. Times are UTC.</p>
+      <p className="muted">
+        Schedules queue a scan job at each cron time. Times are UTC. A run that finds the project's job queue full is skipped and counted under Skipped runs.
+      </p>
       <Can allowed={canMaintain}>
         <section className="card" aria-labelledby="new-schedule">
           <h3 id="new-schedule">New schedule</h3>
@@ -133,6 +135,7 @@ export default function Schedules() {
                 <th scope="col">State</th>
                 <th scope="col">Next run</th>
                 <th scope="col">Last run</th>
+                <th scope="col">Skipped runs</th>
                 {canMaintain ? <th scope="col">Actions</th> : null}
               </tr>
             </thead>
@@ -151,6 +154,7 @@ export default function Schedules() {
                   </td>
                   <td>{schedule.enabled ? formatDate(schedule.next_run_at) : "—"}</td>
                   <td>{formatDate(schedule.last_run_at)}</td>
+                  <td>{schedule.skipped_runs ? `${schedule.skipped_runs}, last ${formatDate(schedule.last_skipped_at)}` : "—"}</td>
                   <Can allowed={canMaintain}>
                     <td className="row-actions">
                       <button type="button" className="btn" onClick={() => setEditing(schedule)}>

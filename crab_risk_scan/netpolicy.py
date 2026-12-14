@@ -13,6 +13,7 @@ import os
 import re
 import ssl
 import stat
+import sys
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -342,7 +343,13 @@ def _open_posix(path, source):
     again through its descriptor. A missing component means "absent" only in a directory that nobody else
     can write to and only when it comes from the given path: a missing component of a link's target is an
     error, because the link is dangling. So /etc -> private/etc on macOS without a policy means "absent"."""
-    def fail(message):
+    def fail(message, info=None):
+        # Linux normally maps every unmapped owner to 65534. A real account can
+        # also have this UID, so this is a hint only and never grants trust.
+        if (info is not None and sys.platform == "linux" and info.st_uid == 65534
+                and not _trusted(info)):
+            message += (". UID 65534 may represent an unmapped owner in a user namespace. "
+                        "Use network isolation that preserves ownership, such as docker run --network none")
         raise PolicyError(f"{source}: {message}")
 
     directory = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | getattr(os, "O_PATH", 0)
@@ -351,7 +358,7 @@ def _open_posix(path, source):
         stack.append(fd)
         info = os.fstat(fd)
         if not _trusted(info) or info.st_mode & 0o022 and not info.st_mode & stat.S_ISVTX:
-            fail(f"every directory on its path {_UNSAFE} (sticky directories excepted)")
+            fail(f"every directory on its path {_UNSAFE} (sticky directories excepted)", info)
         return bool(info.st_mode & 0o022)
 
     stack = []
@@ -379,7 +386,7 @@ def _open_posix(path, source):
                 return None
             if stat.S_ISLNK(info.st_mode):
                 if not _trusted(info):
-                    fail("every link on its path must be owned by root or the current user")
+                    fail("every link on its path must be owned by root or the current user", info)
                 links += 1
                 if links > LINK_LIMIT:
                     fail("too many links on its path")
@@ -398,7 +405,7 @@ def _open_posix(path, source):
             if stat.S_ISREG(info.st_mode) and _trusted(info) and not info.st_mode & 0o022:
                 return fd
             os.close(fd)
-            fail("not a regular file" if not stat.S_ISREG(info.st_mode) else f"the file {_UNSAFE}")
+            fail("not a regular file" if not stat.S_ISREG(info.st_mode) else f"the file {_UNSAFE}", info)
         fail("not a regular file")
     finally:
         for fd in stack:

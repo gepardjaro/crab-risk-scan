@@ -415,7 +415,7 @@ unset PGPW
 
 ## Back up and restore
 
-Database backups contain password hashes, token digests, every stored report and SBOM, and the source paths and messages of every finding. Encrypt them and keep copies away from the Docker host. `.env`, `compose.override.yaml`, the credential key and the checked-out revision belong in your configuration and secret stores. The vulnerability cache needs no backup. CRAB deletes no scans, findings or job logs on its own; see [what stays on disk](../data-handling.md#what-stays-on-disk) for the retention decisions this leaves to you.
+Database backups contain password hashes, token digests, every stored report and SBOM, and the source paths and messages of every finding. Encrypt them and keep copies away from the Docker host. `.env`, `compose.override.yaml`, the credential key and the checked-out revision belong in your configuration and secret stores. The vulnerability cache needs no backup. CRAB deletes no scans, findings or job logs on its own unless you set `CRAB_RETAIN_SCANS` or `CRAB_RETAIN_JOB_DAYS` ([retention and deletion](../server.md#retention-and-deletion)), and backups keep what it deletes later; see [what stays on disk](../data-handling.md#what-stays-on-disk) for the retention decisions this leaves to you.
 
 Both procedures write to a private directory on the host and name each backup by its time in UTC. Set the variables in every new shell before you back up; to restore an older backup, set `STAMP` to its time instead:
 

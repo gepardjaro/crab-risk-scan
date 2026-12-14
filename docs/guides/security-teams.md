@@ -95,7 +95,7 @@ The same Opengrep rule without a valid trace is only a review. `crab/CRAB-CTR-00
 | `severity`, `original_severity` | CRAB's normalized level and the producer's own value. A policy's `rules.severity` override changes `severity` only. Gitleaks reports none, so CRAB assigns one per rule ([secrets severity](../coverage.md#secrets-severity)). |
 | `confidence` | Only Bandit supplies it. It appears in the JSON report and the WebUI finding drawer, not in Markdown, HTML, CSV, SARIF or DOCX. |
 | `data_flow` | The Opengrep trace from source to sink, as paths and lines. It appears in the JSON report and as SARIF `codeFlows`, not in the other reports or the WebUI. |
-| `package`, `fixed_version`, `kev`, `epss` | Package identity, the first fixed version Trivy recorded, which can be on another release line ([#149](https://github.com/jarhu/crab-risk-scan/issues/149)), and the enrichment from the KEV and EPSS files |
+| `package`, `fixed_version`, `kev`, `epss` | Package identity, the selected Trivy fix, whose applicability needs review ([#149](https://github.com/jarhu/crab-risk-scan/issues/149)), and the enrichment from the KEV and EPSS files |
 | `cwe`, `inputs` | CWE identifiers, and the numbers of the `imports` entries that supplied the finding |
 | `fingerprint` | The identity that exceptions, baselines and server history use. Source fingerprints hash the producer, rule, path and the flagged lines' content, so inserting unrelated lines keeps them ([observations](../architecture.md#observations-groups-and-inventory)). |
 
@@ -165,7 +165,7 @@ Dependency paths: not supplied.
 ## package-lock.json: crab-demo-root 2.0.0 (npm)
 Dependency paths: not supplied.
 ### Manual review: 2.0.1
-- Trivy may have recorded only the first of several release lines.
+- Verify the applicable Trivy release line in the original advisory.
 ```
 
 Exit 0 means the export succeeded, not that the policy passed. Neither advisory becomes an automatic upgrade: one has no fix, and Trivy's single fixed version cannot establish the release line ([worklist results](../reporting.md#dependency-remediation-worklist)). The worklist sorts packages by manifest and package, not by KEV or severity, so take the order of work from the prioritized table above.

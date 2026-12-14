@@ -63,7 +63,7 @@ def parse_git_hosts(value):
     return tuple(parse_git_host(part) for part in (value or "").split(",") if part.strip())
 
 
-def _number(environ, name, default, kind=int, minimum=1):
+def _number(environ, name, default, kind=int, minimum=1, maximum=None):
     raw = environ.get(name)
     if raw in (None, ""):
         return default
@@ -73,6 +73,8 @@ def _number(environ, name, default, kind=int, minimum=1):
         raise ValueError(f"{name} must be a number") from None
     if value < minimum:
         raise ValueError(f"{name} must be at least {minimum}")
+    if maximum is not None and value > maximum:
+        raise ValueError(f"{name} must be at most {maximum}")
     return value
 
 
@@ -101,6 +103,9 @@ class Settings:
     login_max_failures_per_client: int = 100
     login_lockout_seconds: int = 900
     password_hash_concurrency: int = 4
+    # Retention (#112); None keeps everything.
+    retain_scans: int | None = None
+    retain_job_days: int | None = None
     upload_limit: int = UPLOAD_LIMIT
     api_docs: bool = False
     static_dir: Path = field(default=STATIC_DIR)
@@ -125,5 +130,7 @@ class Settings:
             login_max_failures_per_account=_number(environ, "CRAB_LOGIN_MAX_FAILURES_PER_ACCOUNT", 20, int, 1),
             login_max_failures_per_client=_number(environ, "CRAB_LOGIN_MAX_FAILURES_PER_CLIENT", 100, int, 0),
             password_hash_concurrency=_number(environ, "CRAB_PASSWORD_HASH_CONCURRENCY", 4, int, 1),
+            retain_scans=_number(environ, "CRAB_RETAIN_SCANS", None, int, 1),
+            retain_job_days=_number(environ, "CRAB_RETAIN_JOB_DAYS", None, int, 1, 36500),
             api_docs=_flag(environ, "CRAB_API_DOCS", False),
         )
