@@ -71,6 +71,8 @@ For PostgreSQL, set `POSTGRES_PASSWORD` and `CRAB_DATABASE_URL=postgresql+psycop
 | Attempts per job before it fails | | `CRAB_JOB_MAX_ATTEMPTS` | 3 |
 | Schedule loop | `--no-scheduler` | `CRAB_SCHEDULER=0` | enabled |
 | Schedule loop interval in seconds | | `CRAB_SCHEDULER_INTERVAL` | 30 |
+| Scans kept per project branch | | `CRAB_RETAIN_SCANS` (1 or more) | unset: every scan is kept |
+| Days a finished job is kept | | `CRAB_RETAIN_JOB_DAYS` (1 to 36500) | unset: every job is kept |
 | Trusted reverse proxies | `--forwarded-allow-ips` | `FORWARDED_ALLOW_IPS` (read by uvicorn) | `127.0.0.1` |
 | Failed sign-ins per account from all client addresses per lockout window | | `CRAB_LOGIN_MAX_FAILURES_PER_ACCOUNT` | 20 |
 | Failed sign-ins per client address per lockout window | | `CRAB_LOGIN_MAX_FAILURES_PER_CLIENT` (0 disables) | 100 |
@@ -85,9 +87,9 @@ Uploads accept up to 32 MiB per report and per SBOM. Larger documents receive 41
 | Per-project limit | Value | Beyond the limit |
 |---|---|---|
 | Schedules | 50 | 422 |
-| Queued jobs | 100 | 422; a due schedule run is recorded as a failed job |
+| Queued jobs | 100 | 422; a due schedule run is skipped and counted on the schedule |
 
-The server creates missing tables at startup and records the schema version in `crab_schema`. It refuses to start on a database written by a newer release. The upgrade to schema 3 adds columns and the finding history tables without reading stored reports. Existing scans then wait for history processing. The schedule loop processes them in bounded batches, and history requests process a batch for their project. The upgrade to schema 4 adds the `scans.posture` column and its index without reading stored reports. Existing scans are then decided from their stored coverage, oldest first, by the next upload of their project and by the schedule loop; dashboards show the newest scan of a project until its scans are decided. Coverage stored by a schema-3 release has no file count, so a producer such a scan skipped as `not_applicable` or `no_packages` counts as missing; see [Upgrading to posture scans](roadmap.md#upgrading-to-posture-scans). The upgrade can run again after an interruption.
+The server creates missing tables at startup and records the schema version in `crab_schema`. It refuses to start on a database written by a newer release. The upgrade to schema 3 adds columns and the finding history tables without reading stored reports. Existing scans then wait for history processing. The schedule loop processes them in bounded batches, and history requests process a batch for their project. The upgrade to schema 4 adds the `scans.posture` column and its index without reading stored reports. Existing scans are then decided from their stored coverage, oldest first, by the next upload of their project and by the schedule loop; dashboards show the newest scan of a project until its scans are decided. Coverage stored by a schema-3 release has no file count, so a producer such a scan skipped as `not_applicable` or `no_packages` counts as missing; see [Upgrading to posture scans](roadmap.md#upgrading-to-posture-scans). The upgrade to schema 5 adds the skipped runs of schedules, the retention state of history streams, the owners of each finding history row, copied from the findings of its last-seen scan, and an index of scans by branch; see [Upgrading to retention and scan deletion](roadmap.md#upgrading-to-retention-and-scan-deletion). The upgrade can run again after an interruption.
 
 ## Users and roles
 
@@ -126,6 +128,8 @@ A token created through the API stays valid only while its creator is active and
 
 ## Workers
 
+Path jobs accept optional caller-supplied labels in `options`, for example `{"revision":"abc123","branch":"feature/demo"}`. Use them for a known checkout snapshot. The worker does not verify these labels against the filesystem. Git jobs use the checked-out revision and requested ref instead.
+
 ```sh
 crab-risk-scan worker --server https://crab.example.com \
     --scan-root /srv/repos [--allow-git] [--git-host HOST[:PORT] ...] [--name NAME] [--poll-interval 10] \
@@ -133,6 +137,8 @@ crab-risk-scan worker --server https://crab.example.com \
 ```
 
 The worker reads its token from the `CRAB_WORKER_TOKEN` environment variable, which keeps it out of process listings; `--token` exists but exposes the token on the command line. The startup line names only the server's scheme, host and port, never the path or query of `--server`.
+
+A successful job means the report was delivered. Check the last line of the job log for scan completeness, finding and error counts, and the scanner exit status.
 
 Set `CRAB_CACHE_DIR` in the worker process to the trusted, prepared Trivy and OSV database cache outside all checkouts. There is no `worker --cache-dir` flag. For credential triage, the worker also needs `CRAB_CREDENTIAL_KEY`, described below. Neither setting on the API process changes a separate worker container’s environment.
 
@@ -156,7 +162,7 @@ With `--engine-manifest` (default `CRAB_ENGINE_MANIFEST`), the worker refuses to
 
 The worker never passes `--keep-raw`. Exit 0, 1 or 2 with a report completes the job and stores a scan. A `succeeded` job means a report was stored, not that the gate passed or all engines ran. Open the linked scan and inspect its errors and imports. Other outcomes fail the job with a log tail of at most 64 KiB.
 
-Set `CRAB_CREDENTIAL_KEY` on every worker. Credential findings (all `secrets` findings, Bandit B105, B106 and B107, and `crab/CRAB-BUILD-002`) can be excepted and matched across scans only when the scan that produced them had a valid key; see [Triage and reports](#triage-and-reports). The scan subprocess inherits the worker's environment and computes the credential identity itself. External engines run with an isolated environment that does not include the key. Any worker can claim any project's job, so all workers of a deployment must share one key, and they apply it to every project they serve. CI runners that upload to the same project need the same key, or their fingerprints differ from the workers'. A missing or mismatched key on one scan can make the credential findings of earlier keyed scans look fixed in comparisons and resolved in finding history. Separate keys per project need separate deployments. Rotating the key changes every credential fingerprint, so existing credential exceptions stop matching and need a new review, and the first scan with the new key can list earlier credential findings as fixed and the same credentials as new. Generate a key with `python -c "import secrets; print(secrets.token_hex(32))"` and store it like the worker token. The Compose worker reads `CRAB_CREDENTIAL_KEY` from `.env`.
+Set `CRAB_CREDENTIAL_KEY` on every worker. Credential findings (all `secrets` findings, Bandit B105, B106 and B107, and `crab/CRAB-BUILD-002`) can be excepted and matched across scans only when the scan that produced them had a valid key; see [Triage and reports](#triage-and-reports). The scan subprocess inherits the worker's environment and computes the credential identity itself. External engines run with an isolated environment that does not include the key. Any worker can claim any project's job, so all workers of a deployment must share one key, and they apply it to every project they serve. CI runners that upload to the same project need the same key, or their fingerprints differ from the workers'. The earlier credential stays unverified when the same producer still reports credentials and key continuity is uncertain. Separate keys per project need separate deployments. Rotating the key changes every credential fingerprint, so existing credential exceptions stop matching and need a new review. Generate a key with `python -c "import secrets; print(secrets.token_hex(32))"` and store it like the worker token. The Compose worker reads `CRAB_CREDENTIAL_KEY` from `.env`.
 
 | Mechanism | Behaviour |
 |---|---|
@@ -172,7 +178,7 @@ Set `CRAB_CREDENTIAL_KEY` on every worker. Credential findings (all `secrets` fi
 
 ## Schedules
 
-Schedules use five-field cron expressions in UTC: minute, hour, day of month, month and day of week. Fields accept lists, ranges, steps and three-letter names. When both day fields are restricted, either one matches. Each API instance runs the schedule loop. A compare-and-set on `next_run_at` lets exactly one instance enqueue each due run, so several instances never double-enqueue. Runs missed while every instance was down are not backfilled: the next run is computed from the current time.
+Schedules use five-field cron expressions in UTC: minute, hour, day of month, month and day of week. Fields accept lists, ranges, steps and three-letter names. When both day fields are restricted, either one matches. Each API instance runs the schedule loop. A compare-and-set on `next_run_at` lets exactly one instance enqueue each due run, so several instances never double-enqueue. Runs missed while every instance was down are not backfilled: the next run is computed from the current time. A due run that finds the project's queue full creates no job: the schedule counts it in `skipped_runs` and `last_skipped_at`, and its next run follows the cron expression as usual.
 
 Each run checks the stored source and options again. Job and schedule options accept only engine names from the registry (`osv` for `osv-scanner`) and answer 422 otherwise. A schedule saved by an earlier release with an unknown engine, or with `trivy-image`, records a failed job with `schedule options rejected: ...` at every run until its engines are fixed. Saving its options returns 422 until the engines field is corrected; enabling or disabling it alone still works. A stored `osv` keeps showing as `osv` until the schedule's options are saved again, while the jobs it creates use `osv-scanner`.
 
@@ -188,13 +194,28 @@ curl -H "Authorization: Bearer $CRAB_TOKEN" -o crab-exceptions.json \
 crab-risk-scan gate report.json --exceptions crab-exceptions.json
 ```
 
-A credential finding without a credential identity (`credential_identity` is absent from the report finding) stays open: no project or embedded exception suppresses it, scan comparisons list it as new, and finding history never marks it resolved. This happens when the scan had no valid `CRAB_CREDENTIAL_KEY`, when the finding has no line range (for example a Checkov file-level secret) or when its source lines could not be read. A rescan with the key helps only in the first case. The finding's earlier occurrence is listed as unverified if that scan also lacked an identity. If the earlier scan had one, for example before a worker lost its key, and both scans have comparable coverage, the earlier occurrence is listed as fixed and history marks it resolved, although the credential is still present. See [coverage](coverage.md) and [upgrading stored scans and exceptions](roadmap.md#upgrading-stored-scans-and-exceptions).
+A credential finding without a credential identity (`credential_identity` is absent from the report finding) stays open: no project or embedded exception suppresses it, scan comparisons list it as new, and finding history never marks it resolved. This happens when the scan had no valid `CRAB_CREDENTIAL_KEY`, when the finding has no line range (for example a Checkov file-level secret) or when its source lines could not be read. A rescan with the key helps only in the first case. The finding's earlier occurrence is listed as unverified if that scan also lacked an identity. The earlier credential stays unverified when the same producer still reports credentials and key continuity is uncertain. See [coverage](coverage.md) and [upgrading stored scans and exceptions](roadmap.md#upgrading-stored-scans-and-exceptions).
 
 ## Finding history and ownership
 
 The server tracks each finding's state across the scans of a stream: one project, target, repository, branch and scan root. A finding is `open` while present, `unverified` when it disappears from a scan that cannot verify the fix, and `resolved` when a scan without errors and with comparable coverage no longer reports it. A scan with any error verifies no absence. A later detection reopens a resolved finding. History follows the time each scan ran, so late uploads and retried jobs replay in order, and re-runs of an old commit do not change the current state. The WebUI shows this history on the finding page. The [API reference](api.md#finding-history) describes the endpoints.
 
 Reports produced with `--service-map` or `--codeowners` carry per-finding ownership. The server stores it with each finding for the `service`, `owner` and `ownership` filters. Report downloads recount the ownership summary under the current exceptions. Ownership never grants access: a user named in CODEOWNERS still needs a project role.
+
+## Retention and deletion
+
+The server keeps every scan and job until its project is deleted, unless retention is configured. The schedule loop applies retention after history and posture processing, so an instance started with `--no-scheduler` never deletes anything on its own.
+
+| Setting | Deletes | Keeps |
+|---|---|---|
+| `CRAB_RETAIN_SCANS=N` | Scans beyond the newest N of each project branch, in scan-list order (newest upload first; scans without a branch form one group), with their findings, report and SBOM. At most 100 scans per loop run. | Each project's newest scan, its posture scan and scans whose posture is not decided yet. A project whose finding history still waits for processing is pruned later. |
+| `CRAB_RETAIN_JOB_DAYS=D` | Succeeded, failed and cancelled jobs, with their logs, that finished more than D days ago. At most 5,000 jobs per loop run. | Queued and running jobs, jobs without a finish time and each schedule's last job |
+
+Retention never rewrites finding history: first and last sightings, status, events, remediation deadlines and owners stay. History points and events that refer to a deleted scan carry `available: false`, and the WebUI shows them without a link. A stream that lost scans to retention is truncated: from then on, a scan that ran before the newest scan the stream applied, or that sorts before its current state, such as a late upload or a re-run of an older revision, is stored and listed but changes no history. Newer scans apply as before. The server keeps the stored coverage of deleted scans that history rows still verify absences against. Dashboards, trends, scan lists and comparisons cover the remaining scans. A scan whose job was deleted keeps no job link.
+
+An administrator deletes a single scan, for example one whose report holds data that should not have been stored, with `DELETE /api/v1/scans/{id}` or Delete scan on the scan page. The scan, its findings, report and SBOM are removed, and the finding history of its stream is recalculated from the stream's remaining scans, as if the scan had never been uploaded. In a truncated stream this also forgets what history learned only from scans that retention deleted, and the stream is no longer truncated. Deleting the project's posture scan decides the later scans again against the posture scan before it. The scan's job keeps no link to it, a duplicate completion of that job answers 409, and the scan's upload ID can be used again.
+
+New scans and jobs never take the id of a deleted one. On SQLite, which would otherwise reuse the largest id, they take ids above the highest ever given, recorded in `crab_sequences`. SQLite reuses the space of deleted rows but does not shrink `crab.db`: stop the server and run `sqlite3 crab.db "VACUUM"` to return it to the file system. PostgreSQL's autovacuum reuses the space; `VACUUM FULL` returns it. Backups keep deleted data until the backups themselves are deleted.
 
 ## SQLite data directory
 

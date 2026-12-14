@@ -1129,7 +1129,8 @@ class AnalysisContractTests(unittest.TestCase):
         result = subprocess.run([sys.executable, "-I", "-c", code], capture_output=True, text=True,
                                 cwd=self.folder, timeout=60)
         self.assertEqual((result.returncode, result.stderr), (0, ""))
-        self.assertEqual(result.stdout.strip(), "11")
+        pack = (ROOT / "crab_risk_scan/opengrep-v1.yml").read_text(encoding="utf-8").splitlines()
+        self.assertEqual(result.stdout.strip(), str(sum(line.startswith("  - id: ") for line in pack)))
 
 
 if __name__ == "__main__":

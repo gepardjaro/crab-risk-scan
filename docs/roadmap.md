@@ -6,9 +6,15 @@ The [original phases 1–4](https://github.com/jarhu/crab-risk-scan/blob/c9aee35
 
 ## CLI migration
 
+Opengrep engine scans now record `crab-opengrep-v3` ([#265](https://github.com/jarhu/crab-risk-scan/issues/265)). The bundled pack adds `crab-python-request-url` and `crab-python-request-path`, which follow Flask query values to outbound request URLs and to file paths. A previously clean Python scan can now fail its policy. When comparing against `crab-opengrep-v2`, missing Opengrep findings are `unverified`; generate a new baseline with the updated scanner. A depth-limited search in either rule records `interfile_depth_limit.crab-python-request-url` or `interfile_depth_limit.crab-python-request-path`. The report schema is unchanged.
+
+Schema 3 adds optional `policy.unknown_below_threshold`. Update strict readers before ingesting reports with unscored findings and an explicit severity cutoff.
+
 `ci --server http://x.localhost` now exits 2 before scanning because a resolver may send subdomains of `localhost` to DNS. Use HTTPS for those names. For local plain HTTP use `localhost`, `127.0.0.1` or `[::1]`. CI uploads and worker requests to those plain HTTP endpoints now bypass proxies. An active network policy still requires an explicitly allowed numeric loopback origin. See [#197](https://github.com/jarhu/crab-risk-scan/issues/197) and [#198](https://github.com/jarhu/crab-risk-scan/issues/198).
 
 Dependency scans now cover [ignored lockfiles and development dependencies](integrations.md#engines) ([#148](https://github.com/jarhu/crab-risk-scan/issues/148), [#151](https://github.com/jarhu/crab-risk-scan/issues/151)). This can surface additional findings and change the policy result. OSV also counts lockfiles with versioned packages but no advisories in `targets` ([#130](https://github.com/jarhu/crab-risk-scan/issues/130)). For `--new-since`, generate a fresh baseline with the updated scanner. Findings missing across the change to `osv-offline-v2`, `osv-online-v2` or `trivy-db-v2` stay `unverified`. Trivy image scans and the report schema are unchanged.
+
+The optional schema-3 import field `unevaluated_manifests` lists OSV lockfile sources without any versioned package, including unpinned requirements. It does not change the exit status. Update strict report readers before ingesting this field.
 
 PowerShell engine scans now record `crab-pssa-v2` ([#125](https://github.com/jarhu/crab-risk-scan/issues/125), [#126](https://github.com/jarhu/crab-risk-scan/issues/126), [#127](https://github.com/jarhu/crab-risk-scan/issues/127)). The [exporter](integrations.md#powershell-inputs) treats brackets literally, skips links and includes findings suppressed by `SuppressMessageAttribute`. A previously clean scan can now fail its policy. When comparing against `crab-pssa-v1`, missing findings are `unverified` because file selection changed. Generate a new baseline with the updated scanner to compare like-for-like coverage. The saved report format is unchanged.
 
@@ -98,6 +104,10 @@ Opt-in `--dockerfile-build-checks` on `scan` and `ci` adds the optional schema-3
 
 Opt-in `--image-trust-policy` (with `--image-trust-bundle`) on `scan` and `ci` needs the new `image-trust` extra (sigstore-python 4.6.0, in the scanner image lock) and adds the optional schema-3 fields `image_archives[].trust`, `container_coverage.image-trust`, finding `image_trust` and the rules `crab/CRAB-IMGTRUST-001` to `004`, plus policy v1 `gates.image_trust` and its violation identifier; `schema_version` stays 3. Without the flags, reports, archive reads, exit statuses, fingerprints and gates are unchanged. Older strict validators reject the additions, and older receiving CRAB servers return HTTP 422. **Upgrade receiving servers, external report validators and policy validators first**, then scanners, workers and CI images; roll back producers first. With a required check, a missing or invalid signature or provenance fails the default policy (exit 1) and undetermined evidence (missing trust material, unsupported bundles, Docker save archives) is an error (exit 2), also with `ci --no-fail`, which masks only exit 1. Historical reports carry no trust evidence; rescan rather than infer it.
 
+### Policy profile compatibility (#90)
+
+Opt-in `--profile ID` on `scan`, `ci` and `gate`, and the optional policy v1 `profiles` thresholds, add the schema-3 top-level `profiles` array and the violation identifiers `profile:<id>:findings` and `profile:<id>:insufficient_evidence`; `schema_version` stays 3. Without the flag and thresholds, JSON reports, Markdown, SARIF, CSV, fingerprints, gates and exit statuses are unchanged; the technical HTML page gains a profile section that renders only when a report has profiles, and embeds an empty `profiles` list otherwise. Older strict validators reject the additions, and older receiving CRAB servers return HTTP 422; older CRAB installations reject a policy with `profiles` as `invalid_policy`. **Upgrade receiving servers, external report validators and policy validators first, then scanners, workers and CI images; roll back producers first.** Thresholds pin the mapping revision: a later CRAB that ships a new revision fails such a policy with `invalid_policy` (exit 2) until the threshold is reviewed. See [policy profiles](profiles.md).
+
 ## Decisions
 
 | Topic | Choice | Reason |
@@ -125,6 +135,12 @@ Opt-in `--image-trust-policy` (with `--image-trust-bundle`) on `scan` and `ci` n
 ## Migration from 0.2
 
 `scan` becomes the full scan and absorbs `collect`. Pass `--engines none` to import saved reports without running engines. Reports move to schema 3. Fingerprints change, so regenerate suppressions as exceptions v2 files. Python 3.10 is no longer supported.
+
+### Upgrading to retention and scan deletion
+
+The server database moves to schema 5 on first start (#112). It adds `schedules.skipped_runs` and `schedules.last_skipped_at`, `history_streams.truncated` and `history_streams.applied_run`, `finding_history.owners`, filled from the first finding with the row's fingerprint in its last-seen scan, the `history_revisions` and `history_coverage` tables and the `ix_scans_project_branch` index. On SQLite it also adds `crab_sequences`, seeded with the highest scan and job ids. Stop every older API instance before starting this release: a release with schema 4 refuses to start on a schema-5 database.
+
+Retention stays off until `CRAB_RETAIN_SCANS` or `CRAB_RETAIN_JOB_DAYS` is set ([retention and deletion](server.md#retention-and-deletion)). A due schedule run that finds the project's queue full no longer records a failed job; it increments the schedule's `skipped_runs`. The API changes are additive: `DELETE /scans/{id}` for administrators, `skipped_runs` and `last_skipped_at` on schedules, and `stream.truncated` and `available` on finding history points and events. Remediation reads owners from each finding history row instead of the findings of its last-seen scan, with the same result for history written before the upgrade.
 
 ### Upgrading workers for project-confined path jobs
 
@@ -171,6 +187,8 @@ History groups scans by project, target, repository, branch and scan root. The r
 ### Upgrading stored scans and exceptions
 
 Schema 2 adds one scan per worker job. The upgrade keeps historical scans and preserves the result linked from each job. Any older duplicate scans remain in history with the redundant job association cleared. Upgrade workers alongside the API for retries after a lease expires.
+
+Schema 3 adds optional `credential_key_id`, a domain-separated HMAC of a constant when a keyed credential is present. It links reports using the same key. Update strict readers first. Older reports without a marker cannot prove key continuity. New history rows retain per-producer identity coverage. Previously stored resolutions are not rewritten.
 
 For stable credential exceptions, configure `CRAB_CREDENTIAL_KEY` in the trusted scanner environment with a separate randomly generated 32-byte key per project, encoded as 64 hexadecimal characters. Store it in the project's secret store. The key stays out of reports and external engine environments. Re-review existing credential exceptions after upgrading or rotating the key. Findings with missing source evidence remain open and actionable under a new-only gate. Other fingerprints retain their existing semantics.
 

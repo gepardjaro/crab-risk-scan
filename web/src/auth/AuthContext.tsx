@@ -1,8 +1,8 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useState, type ReactNode } from "react";
-import { api as defaultApi, type ApiClient } from "../api/client";
+import { api as defaultApi, ApiError, type ApiClient } from "../api/client";
 import type { ProjectRole, User } from "../api/types";
 
-export type AuthStatus = "loading" | "anonymous" | "authenticated";
+export type AuthStatus = "loading" | "unavailable" | "anonymous" | "authenticated";
 
 export interface Auth {
   status: AuthStatus;
@@ -26,7 +26,7 @@ export function AuthProvider({ children, client = defaultApi, initialUser }: { c
   const [status, setStatus] = useState<AuthStatus>(initialUser ? "authenticated" : "loading");
 
   useEffect(() => {
-    if (initialUser) return;
+    if (status !== "loading" || initialUser) return;
     if (!client.getToken()) {
       setStatus("anonymous");
       return;
@@ -38,17 +38,16 @@ export function AuthProvider({ children, client = defaultApi, initialUser }: { c
         setUser(me);
         setStatus("authenticated");
       },
-      () => {
+      (reason: unknown) => {
         if (cancelled) return;
-        client.clearToken();
-        setUser(null);
-        setStatus("anonymous");
+        // The API client clears the token on 401. Other failures leave the session unverified.
+        setStatus(reason instanceof ApiError && reason.status === 401 ? "anonymous" : "unavailable");
       },
     );
     return () => {
       cancelled = true;
     };
-  }, [client, initialUser]);
+  }, [client, initialUser, status]);
 
   const login = useCallback(
     async (username: string, password: string) => {
@@ -56,7 +55,8 @@ export function AuthProvider({ children, client = defaultApi, initialUser }: { c
       let me = result.user;
       try {
         me = await client.me();
-      } catch {
+      } catch (reason) {
+        if (reason instanceof ApiError && reason.status === 401) throw reason;
         // The login response already carries the user; memberships load on the next visit.
       }
       setUser(me);
@@ -103,6 +103,20 @@ export function AuthProvider({ children, client = defaultApi, initialUser }: { c
       expire,
     };
   }, [status, user, client, login, logout, expire]);
+
+  if (status === "unavailable") {
+    return (
+      <main className="login" id="main">
+        <div className="card login-card">
+          <h1>Could not verify your session</h1>
+          <p role="alert">Your session is saved. Check your connection and try again.</p>
+          <button type="button" className="btn btn-primary" onClick={() => setStatus("loading")}>
+            Retry
+          </button>
+        </div>
+      </main>
+    );
+  }
 
   return <AuthContext.Provider value={value}>{children}</AuthContext.Provider>;
 }

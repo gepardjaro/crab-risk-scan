@@ -20,6 +20,7 @@ from pathlib import Path
 
 from . import __version__, netpolicy
 from .evidence import LEVELS
+from .profiles import summary_line
 from .reports import markdown, summary
 
 ARTIFACTS = ("report.json", "report.sarif", "report.md", "report.html", "report.csv",
@@ -488,6 +489,8 @@ def summary_lines(report, *, exit_code, output_dir=None, upload=None, engine_pol
         lines.append(f"Framework (input {plain(ordinal)}): {plain(producer)}/{plain(framework)} {plain(status)}"
                      + (f" ({plain(reason)})" if reason else "")
                      + (f"; findings: {plain(findings)}" if findings is not None else ""))
+    for profile in report.get("profiles", ()):
+        lines.append(plain(summary_line(profile)))
     if comparison := report.get("comparison"):
         if images := comparison.get("images"):
             for role in ("base", "candidate"):

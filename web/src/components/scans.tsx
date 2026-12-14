@@ -44,8 +44,8 @@ export function CoverageMarker({ scan }: { scan: Pick<ScanSummary, "coverage_com
 export interface ScanTableProps {
   scans: ScanSummary[];
   showProject?: boolean;
-  selected?: (string | number)[];
-  onToggle?: (id: string | number) => void;
+  selected?: readonly ScanSummary[];
+  onToggle?: (scan: ScanSummary) => void;
 }
 
 export function ScanTable({ scans, showProject = false, selected, onToggle }: ScanTableProps) {
@@ -79,8 +79,8 @@ export function ScanTable({ scans, showProject = false, selected, onToggle }: Sc
                 <input
                   type="checkbox"
                   aria-label={`Select scan ${scan.id}`}
-                  checked={selected?.includes(scan.id) ?? false}
-                  onChange={() => onToggle(scan.id)}
+                  checked={selected?.some((item) => item.id === scan.id) ?? false}
+                  onChange={() => onToggle(scan)}
                 />
               </td>
             ) : null}

@@ -95,7 +95,7 @@ The same Opengrep rule without a valid trace is only a review. `crab/CRAB-CTR-00
 | `severity`, `original_severity` | CRAB's normalized level and the producer's own value. A policy's `rules.severity` override changes `severity` only. Gitleaks reports none, so CRAB assigns one per rule ([secrets severity](../coverage.md#secrets-severity)). |
 | `confidence` | Only Bandit supplies it. It appears in the JSON report and the WebUI finding drawer, not in Markdown, HTML, CSV, SARIF or DOCX. |
 | `data_flow` | The Opengrep trace from source to sink, as paths and lines. It appears in the JSON report and as SARIF `codeFlows`, not in the other reports or the WebUI. |
-| `package`, `fixed_version`, `kev`, `epss` | Package identity, the first fixed version Trivy recorded, which can be on another release line ([#149](https://github.com/jarhu/crab-risk-scan/issues/149)), and the enrichment from the KEV and EPSS files |
+| `package`, `fixed_version`, `kev`, `epss` | Package identity, the selected Trivy fix, whose applicability needs review ([#149](https://github.com/jarhu/crab-risk-scan/issues/149)), and the enrichment from the KEV and EPSS files |
 | `cwe`, `inputs` | CWE identifiers, and the numbers of the `imports` entries that supplied the finding |
 | `fingerprint` | The identity that exceptions, baselines and server history use. Source fingerprints hash the producer, rule, path and the flagged lines' content, so inserting unrelated lines keeps them ([observations](../architecture.md#observations-groups-and-inventory)). |
 
@@ -165,7 +165,7 @@ Dependency paths: not supplied.
 ## package-lock.json: crab-demo-root 2.0.0 (npm)
 Dependency paths: not supplied.
 ### Manual review: 2.0.1
-- Trivy may have recorded only the first of several release lines.
+- Verify the applicable Trivy release line in the original advisory.
 ```
 
 Exit 0 means the export succeeded, not that the policy passed. Neither advisory becomes an automatic upgrade: one has no fix, and Trivy's single fixed version cannot establish the release line ([worklist results](../reporting.md#dependency-remediation-worklist)). The worklist sorts packages by manifest and package, not by KEV or severity, so take the order of work from the prioritized table above.
@@ -332,7 +332,7 @@ exit 0
 `<fingerprint>` differs on every run, because the keyed fingerprint is an HMAC over the flagged line with the generated key. The scan still exits 1 because it ran without the exception; the gate with the exception passes. A keyed fingerprint changes with the key, so:
 
 - Use one key for every scanner of a project and keep it in a secret store ([CI usage](../ci.md#usage)). Never commit it or reuse a published one. On the self-hosted server, all workers of a deployment share one key and apply it to every project they serve, so every CI runner that uploads to any project on that server needs that key too. Separate keys per project need separate server deployments ([workers](../server.md#workers)).
-- After a key is lost or rotated, review the credential exceptions again and take a new baseline. A comparison between scans with different keys can list a credential that is still present as fixed ([#195](https://github.com/jarhu/crab-risk-scan/issues/195)).
+- After a key is lost or rotated, review the credential exceptions again and take a new baseline. When the same producer still reports credentials, a key change leaves earlier occurrences unverified ([#195](https://github.com/jarhu/crab-risk-scan/issues/195)).
 - A placeholder or test value needs the same review as a real credential: a pattern match does not validate a credential, and an exception does not rotate one.
 
 ### 9. Apply the fix and compare scans
@@ -506,7 +506,7 @@ The server keeps each project's scans, findings, exceptions and history. Maintai
 
 ### Compare scans and read history
 
-- `GET /scans/{id}/compare?base={id}` and the WebUI Compare page list new, fixed and unverified findings and count unchanged ones. Uploading this guide's r1 and r2 reports gives the same fixed and unverified findings as step 9. Select both scans on the same Scan history page ([#113](https://github.com/jarhu/crab-risk-scan/issues/113)).
+- `GET /scans/{id}/compare?base={id}` and the WebUI Compare page list new, fixed and unverified findings and count unchanged ones. Uploading this guide's r1 and r2 reports gives the same fixed and unverified findings as step 9. In the WebUI, select both scans on the Scan history page, from one page or from different pages; the newer scan is the head.
 - Both scans must belong to one project, and the server does not require a repository URL: two scans without one match, unlike the CLI. Give every scan a repository URL so that both comparisons agree.
 - Finding history marks a finding `open`, `unverified` or `resolved` per stream; only a scan without errors and with comparable coverage resolves it ([finding history](../api.md#finding-history)). A changed credential key can resolve a credential that is still present ([#195](https://github.com/jarhu/crab-risk-scan/issues/195)).
 

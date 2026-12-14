@@ -403,7 +403,7 @@ If a supplied trace is malformed, refers outside the checkout, or lacks a source
 
 | File | Schema | Purpose |
 |---|---|---|
-| `--policy` | [policy-v1](../crab_risk_scan/schemas/policy-v1.schema.json) | Severity threshold, gates (secrets, malicious, KEV, EPSS, licenses, counts), new-only mode, disabled rules, severity overrides, license allow and deny lists |
+| `--policy` | [policy-v1](../crab_risk_scan/schemas/policy-v1.schema.json) | Severity threshold, gates (secrets, malicious, KEV, EPSS, licenses, counts), new-only mode, disabled rules, severity overrides, license allow and deny lists, [policy profile thresholds](profiles.md#thresholds) |
 | `--exceptions` | [exceptions-v2](../crab_risk_scan/schemas/exceptions-v2.schema.json) | Per-fingerprint `accepted`, `false_positive` or `not_affected` status with reviewer, reason, optional expiry and ticket |
 | `--epss`, `--kev` | Offline EPSS CSV (optionally gzip) and CISA KEV JSON | Enrichment that drives the `epss` and `kev` gates |
 | `--new-since` | A previous schema-3 report of the same repository URL and target | Marks new, unchanged, fixed and unverified findings. A baseline without the scan's repository URL or target leaves every finding new ([trusted baselines](ci.md#trusted-baselines)) |
@@ -412,11 +412,13 @@ Credential findings (all `secrets` findings, Bandit B105, B106 and B107, and `cr
 
 `--fail-on LEVEL|none` overrides only the severity threshold, not the independent gates. By default every unsuppressed finding (including `kind: review`) fails. Set `include_review` to `false` to keep review findings visible but exclude them from gates. `crab-risk-scan gate REPORT.json [--policy ...]` re-evaluates a saved report. Exit status is 2 when the report has errors, 1 when the policy fails and 0 otherwise.
 
+The optional policy `profiles` object sets thresholds for opt-in [policy profiles](profiles.md): `{"cis-docker-1.6.0": {"revision": 1, "findings": {"severity": "medium", "max": 0}, "insufficient_evidence": {"max": 0}, "controls": ["4.1", "5.4"]}}`. Each entry pins the installed mapping revision; another revision, an unknown profile or an unknown control is `invalid_policy` (exit 2). The limits count controls, not findings, and add the violations `profile:<id>:findings` and `profile:<id>:insufficient_evidence` (exit 1). They ignore `fail_on`, `new_only` and `include_review`, and the main gates ignore them. Suppressed findings never count; a disabled mapped rule makes its control `insufficient_evidence`. `--profile ID` evaluates a profile without a threshold; `gate` prints one line per evaluated profile on stderr and keeps the policy JSON on stdout.
+
 ### Credential identity
 
 All `secrets` findings, Bandit B105, B106 and B107, and `crab/CRAB-BUILD-002` need a stable project key **and** readable, exact flagged lines to carry an exception. Generate 32 random bytes per project; store the 64 hexadecimal characters as `CRAB_CREDENTIAL_KEY` in the trusted scanner environment. Keep the key out of repositories, policy files and artifacts. The report carries `credential_identity: hmac-sha256-v1` when CRAB can establish identity, not the key or source line. A missing or malformed key or unreadable source leaves a tracking fingerprint: even a saved exception does not suppress it, and a new-only gate cannot treat it as unchanged.
 
-Use the same key on every scanner producing comparable reports for that project. If the key changes, re-review exceptions and establish a new baseline. With comparable producer coverage, comparing an older keyed scan to a scan without that key can report the old credential as `fixed` (history: `resolved`) and the same credential as `new`. Do not accept that as evidence of removal. See [the comparison limitation](https://github.com/jarhu/crab-risk-scan/issues/195) and [migration instructions](roadmap.md#upgrading-stored-scans-and-exceptions).
+Use the same key on every scanner producing comparable reports for that project. If the key changes, re-review exceptions and establish a new baseline. The earlier credential stays unverified when the same producer still reports credentials and key continuity is uncertain. See [the comparison limitation](https://github.com/jarhu/crab-risk-scan/issues/195) and [migration instructions](roadmap.md#upgrading-stored-scans-and-exceptions).
 
 When `scan` or `gate` exits 2 because the report has errors, stderr gets `crab-risk-scan scan: incomplete: N errors` (or `gate:`) and one `  LOCATION: REASON` line per error, at most 20, then `  ... and K more`. LOCATION is the file path, `input N (PRODUCER)` or the producer. Control characters become `?` and each field is cut to 256 characters. Stdout is unchanged. `ci` adds the same lines to its summary.
 
@@ -472,8 +474,9 @@ c++ -shared parser.o scanner.o -o mojo.so
 
 ### Investigating partial coverage offline
 
-An Opengrep reason of `interfile_depth_limit.crab-python-request-sql` means the
-Python request-to-SQL rule reached its call-depth bound. Findings collected before
+An Opengrep reason of `interfile_depth_limit.<rule>` means that cross-file rule
+(`crab-python-request-sql`, `crab-python-request-url` or `crab-python-request-path`)
+reached its call-depth bound. Findings collected before
 the limit remain in the report. From a trusted directory outside the checkout,
 set TARGET to the absolute checkout path and rerun the installed engine at a finite
 depth (six in this example). Keep raw engine output private as it can contain source.

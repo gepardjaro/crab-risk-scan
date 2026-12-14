@@ -10,6 +10,11 @@ branch and scan root. Scans replay in ordering-key order through a small state m
 The incremental step for a new head scan and a full rebuild share `Replay`, so both give the same
 rows. Scans without a stream (legacy data, or uploads stored by an older API instance during a
 rolling upgrade) are "pending" and processed later under the project lock.
+
+Retention (#112) deletes scans but never history rows. A stream that lost scans is "truncated": it
+is never rebuilt, so a scan that is not its newest state, which would need a rebuild, is stored
+without changing history; newer scans still apply incrementally. The coverage of deleted scans that
+rows still verify absences against is kept in history_coverage, revision epochs in history_revisions.
 """
 import hashlib
 import json
@@ -21,8 +26,8 @@ from sqlalchemy import and_, bindparam, delete, func, or_, select, update
 from .. import dockerfile_build
 from ..compose import unevaluated_rules
 from ..evidence import credential
-from ..policy import LICENSE_RULE, comparable_scopes, verified_absence
-from .db import Finding, FindingHistory, HistoryStream, Scan
+from ..policy import LICENSE_RULE, comparable_scopes, credential_producers, verified_absence
+from .db import Finding, FindingHistory, HistoryCoverage, HistoryRevision, HistoryStream, Scan
 from .service import chunks, iso, lock_project, unpack
 
 STATUSES = ("open", "unverified", "resolved")
@@ -33,7 +38,7 @@ COVERAGE_ERROR_KEYS = ("producer", "path", "reason")
 HISTORY = FindingHistory.__table__
 MUTABLE = ("status", "stable", "verifiable", "producer", "rule", "category", "framework", "severity", "path",
            "last_seen_scan_id", "last_seen_at", "baseline_scan_id", "absent_since_scan_id", "absent_since_at",
-           "resolved_scan_id", "resolved_at", "reopened_count", "events", "events_truncated")
+           "resolved_scan_id", "resolved_at", "reopened_count", "events", "events_truncated", "owners")
 FINDING_COLUMNS = ("ownership", "services", "owners", "framework", "image_digest")
 
 
@@ -49,6 +54,8 @@ def coverage_subset(report):
     return {
         "tool": report.get("tool"), "target": report.get("target"), "repository": report.get("repository"),
         "files_scanned": report.get("files_scanned"),
+        "credential_key_id": report.get("credential_key_id"),
+        "credential_producers": credential_producers(report),
         "errors": [{key: error[key] for key in COVERAGE_ERROR_KEYS if key in error}
                    for error in report.get("errors") or []],
         "imports": report.get("imports") or [],
@@ -71,13 +78,19 @@ def finding_columns(finding):
             "framework": finding.get("framework"), "image_digest": finding.get("image_digest")}
 
 
-def ordering_keys(scans):
-    """Ordering key per scan id. A revision already in the stream sorts at its first scan (time, then id), so
-    a re-run of an old commit replays next to that commit rather than as the newest state."""
+def revision_epochs(scans):
+    """revision -> (time, id) of its first scan."""
     epochs = {}
     for scan in scans:
         if scan.revision is not None:
             epochs[scan.revision] = min(epochs.get(scan.revision, (scan.scanned_at, scan.id)), (scan.scanned_at, scan.id))
+    return epochs
+
+
+def ordering_keys(scans):
+    """Ordering key per scan id. A revision already in the stream sorts at its first scan (time, then id), so
+    a re-run of an old commit replays next to that commit rather than as the newest state."""
+    epochs = revision_epochs(scans)
     return {scan.id: ordering_key(scan.id, scan.scanned_at, epochs.get(scan.revision, (scan.scanned_at, scan.id)))
             for scan in scans}
 
@@ -136,15 +149,16 @@ def present_findings(db, scan_id):
     """First occurrence of each fingerprint in a scan, with the attributes history keeps."""
     present = {}
     rows = db.execute(select(Finding.fingerprint, Finding.severity, Finding.category, Finding.producer, Finding.rule,
-                             Finding.path, Finding.framework, Finding.image_digest, Finding.credential_match)
+                             Finding.path, Finding.framework, Finding.image_digest, Finding.credential_match,
+                             Finding.owners)
                       .where(Finding.scan_id == scan_id).order_by(Finding.position))
-    for fp, severity, category, producer, rule, path, framework, image_digest, credential_match in rows:
+    for fp, severity, category, producer, rule, path, framework, image_digest, credential_match, owners in rows:
         if fp in present:
             continue
         stable = not credential({"category": category, "producer": producer, "rule": rule}) or bool(credential_match)
         present[fp] = {
             "stable": stable, "producer": producer, "rule": rule, "category": category, "framework": framework,
-            "severity": severity, "path": path,
+            "severity": severity, "path": path, "owners": owners,
             # Absence can never be verified for these; skipping them keeps every step cheap.
             "verifiable": (stable and category != "container" and rule != LICENSE_RULE
                            and producer != "trivy-image" and framework != "compose-rendered" and image_digest is None),
@@ -236,6 +250,8 @@ def attach(db, scan):
     stream = stream_for(db, scan.project_id, scan)
     scan.stream_id = stream.id
     db.flush()
+    if stream.truncated:
+        return attach_truncated(db, stream, scan)
     epoch = (scan.scanned_at, scan.id)
     if scan.revision is not None:
         first = db.execute(select(Scan.scanned_at, Scan.id).where(
@@ -252,6 +268,43 @@ def attach(db, scan):
     else:
         stream.stale = True
     return stream
+
+
+def attach_truncated(db, stream, scan):
+    """Apply a scan to a truncated stream only when it ran after every scan the stream accounted for and sorts
+    after its newest state; otherwise it changes nothing. Epochs and runs come from what the stream recorded,
+    never from its stored scans: those miss the deleted scans and include scans that changed nothing."""
+    epoch = (scan.scanned_at, scan.id)
+    if scan.revision is not None:
+        known = db.execute(select(HistoryRevision.first_at, HistoryRevision.first_scan_id).where(
+            HistoryRevision.stream_id == stream.id, HistoryRevision.revision == scan.revision)).first()
+        if known is None:
+            db.execute(HistoryRevision.__table__.insert().values(stream_id=stream.id, revision=scan.revision,
+                                                                 first_at=scan.scanned_at, first_scan_id=scan.id))
+        else:
+            epoch = tuple(known)
+    key = ordering_key(scan.id, scan.scanned_at, epoch)
+    run = [iso(scan.scanned_at), scan.id]
+    if run > stream.applied_run and key > stream.latest_key:
+        advance(db, stream, Head(scan.id, scan.scanned_at, scan.coverage), key)
+        stream.applied_run = run
+    return stream
+
+
+def truncate(db, stream):
+    """Record what a consistent (not stale) stream needs before retention deletes some of its scans: the first
+    run of each revision, and the run of its newest state, which is the newest run it applied (a scan that ran
+    later sorts earlier: a superseded re-run that changed nothing). From then on scans apply through
+    `attach_truncated`."""
+    if stream.truncated:
+        return
+    scans = db.execute(select(Scan.id, Scan.revision, Scan.scanned_at).where(Scan.stream_id == stream.id)).all()
+    rows = [{"stream_id": stream.id, "revision": revision, "first_at": at, "first_scan_id": scan_id}
+            for revision, (at, scan_id) in revision_epochs(scans).items()]
+    for batch in chunks(rows):
+        db.execute(HistoryRevision.__table__.insert(), batch)
+    stream.applied_run = stream.latest_key[2:]
+    stream.truncated = True
 
 
 def ingest(db, scan):
@@ -277,6 +330,8 @@ def advance(db, stream, head, key):
     def coverage(scan_id):
         if scan_id not in cache:
             cache[scan_id] = db.scalar(select(Scan.coverage).where(Scan.id == scan_id))
+            if cache[scan_id] is None:  # deleted by retention, which kept its coverage
+                cache[scan_id] = db.scalar(select(HistoryCoverage.coverage).where(HistoryCoverage.scan_id == scan_id))
         return cache[scan_id]
 
     replay = Replay(rows, coverage, stream.id, stream.project_id)
@@ -307,7 +362,8 @@ def bulk_update(db, table, keys, rows, names):
 
 
 def rebuild(db, stream):
-    """Replay every scan of the stream from scratch. Returns the number of scans replayed."""
+    """Replay every scan of the stream from scratch. Returns the number of scans replayed. A truncated stream
+    (rebuilt only when a scan is deleted) forgets what it learned from the scans retention deleted."""
     scans = db.execute(select(Scan.id, Scan.revision, Scan.scanned_at, Scan.coverage)
                        .where(Scan.stream_id == stream.id)).all()
     keys = ordering_keys(scans)
@@ -322,6 +378,13 @@ def rebuild(db, stream):
     write(db, list(replay.rows.values()))
     stream.latest_key = max(keys.values()) if keys else None
     stream.stale = False
+    if stream.truncated:
+        db.execute(delete(HistoryRevision).where(HistoryRevision.stream_id == stream.id)
+                   .execution_options(synchronize_session=False))
+        db.execute(delete(HistoryCoverage).where(HistoryCoverage.stream_id == stream.id)
+                   .execution_options(synchronize_session=False))
+        stream.truncated = False
+        stream.applied_run = None
     return len(scans)
 
 
@@ -399,19 +462,35 @@ def process_pending(db, budget=TICK_BUDGET):
 
 # API representation -----------------------------------------------------------------------------
 
-def point(scan_id, moment):
-    return None if scan_id is None else {"scan_id": scan_id, "at": iso(moment)}
+def stored_scans(db, rows):
+    """The ids, among the scans the history rows refer to, of scans that are still stored."""
+    wanted = set()
+    for row in rows:
+        wanted.update((row.first_seen_scan_id, row.last_seen_scan_id, row.absent_since_scan_id, row.resolved_scan_id))
+        wanted.update(event["scan_id"] for event in row.events)
+    wanted.discard(None)
+    found = set()
+    for batch in chunks(wanted):
+        found.update(db.scalars(select(Scan.id).where(Scan.id.in_(batch))))
+    return found
 
 
-def entry(row, stream, review):
+def point(scan_id, moment, stored):
+    return None if scan_id is None else {"scan_id": scan_id, "at": iso(moment), "available": scan_id in stored}
+
+
+def entry(row, stream, review, stored):
+    """API form of a history row; `stored` holds the ids of referenced scans that were not deleted."""
     return {"fingerprint": row.fingerprint,
             "stream": {"id": stream.id, "target": stream.target, "repository": stream.repository,
-                       "branch": stream.branch, "scan_root": stream.scan_root},
+                       "branch": stream.branch, "scan_root": stream.scan_root, "truncated": stream.truncated},
             "status": row.status, "identity": "stable" if row.stable else "tracking",
-            "first_seen": point(row.first_seen_scan_id, row.first_seen_at),
-            "last_seen": point(row.last_seen_scan_id, row.last_seen_at),
-            "absent_since": point(row.absent_since_scan_id, row.absent_since_at),
-            "resolved": point(row.resolved_scan_id, row.resolved_at),
-            "reopened": row.reopened_count, "events": row.events, "events_truncated": row.events_truncated,
+            "first_seen": point(row.first_seen_scan_id, row.first_seen_at, stored),
+            "last_seen": point(row.last_seen_scan_id, row.last_seen_at, stored),
+            "absent_since": point(row.absent_since_scan_id, row.absent_since_at, stored),
+            "resolved": point(row.resolved_scan_id, row.resolved_at, stored),
+            "reopened": row.reopened_count,
+            "events": [{**event, "available": event["scan_id"] in stored} for event in row.events],
+            "events_truncated": row.events_truncated,
             "rule": row.rule, "producer": row.producer, "severity": row.severity, "category": row.category,
             "path": row.path, "review": review}

@@ -169,6 +169,16 @@ class OriginTests(unittest.TestCase):
 
 
 class LoadingTests(Folder):
+    @unittest.skipUnless(sys.platform == "linux", "Linux user namespaces")
+    def test_unmapped_policy_owner_is_refused_with_isolation_hint(self):
+        with mock.patch.object(os, "geteuid", return_value=0):
+            for uid in (65534, 12345):
+                with self.subTest(uid=uid), mock.patch.object(os, "fstat", return_value=SimpleNamespace(st_uid=uid)):
+                    with self.assertRaisesRegex(PolicyError, "every directory") as caught:
+                        netpolicy.load(environ={}, system_path=Path("/etc/crab-risk-scan/network-policy.json"))
+                    self.assertEqual("UID 65534" in str(caught.exception), uid == 65534)
+                    self.assertEqual("--network none" in str(caught.exception), uid == 65534)
+
     def test_documentation_examples_are_valid_policies(self):
         text = (ROOT / "docs/network.md").read_text(encoding="utf-8")
         examples = re.findall(r"```json\n(.*?)```", text, re.DOTALL)

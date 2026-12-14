@@ -72,16 +72,28 @@ class ReportTests(unittest.TestCase):
         self.assertNotIn("SYNTHETIC_CANARY", run.stdout + run.stderr)
         return validate(json.loads(run.stdout))
 
-    def test_opengrep_depth_warning_is_safe_and_preserves_partial_status(self):
-        message = ("SemgrepWarning:\n rule crab-python-request-sql: the interfile search stopped at depth 3 "
-                   "with calls beyond it, SYNTHETIC_CANARY")
-        doc = {"version": "2.0.0", "results": [], "errors": [{"type": "SemgrepWarning", "message": message}]}
+    def test_opengrep_skipped_target_is_partial(self):
+        doc = {"version": "2.0.0", "results": [], "errors": [], "paths": {"skipped": [
+            {"path": "app.min.js", "reason": "SYNTHETIC_CANARY"}]}}
         with tempfile.TemporaryDirectory() as tmp:
-            report = save(tmp, "input.json", doc)
-            result = self.scan(2, tmp, "--opengrep", report)
-            self.assertEqual(result["imports"][0]["reason"], "interfile_depth_limit.crab-python-request-sql")
+            result = self.scan(2, tmp, "--opengrep", save(tmp, "input.json", doc))
+            self.assertEqual(result["imports"][0]["reason"], "opengrep_skipped_target")
+
+    def test_opengrep_depth_warning_is_safe_and_preserves_partial_status(self):
+        doc = {"version": "2.0.0", "results": [], "errors": []}
+        with tempfile.TemporaryDirectory() as tmp:
+            for rule, reason in (("crab-python-request-sql", "interfile_depth_limit.crab-python-request-sql"),
+                                 ("crab-python-request-url", "interfile_depth_limit.crab-python-request-url"),
+                                 ("crab-python-request-path", "interfile_depth_limit.crab-python-request-path"),
+                                 ("crab-dom-html", "producer_partial")):
+                with self.subTest(rule=rule):
+                    message = (f"SemgrepWarning:\n rule {rule}: the interfile search stopped at depth 3 "
+                               "with calls beyond it, SYNTHETIC_CANARY")
+                    doc["errors"] = [{"type": "SemgrepWarning", "message": message}]
+                    report = save(tmp, "input.json", doc)
+                    self.assertEqual(self.scan(2, tmp, "--opengrep", report)["imports"][0]["reason"], reason)
             doc["errors"] = []
-            save(tmp, "input.json", doc)
+            report = save(tmp, "input.json", doc)
             self.assertEqual(self.scan(0, tmp, "--opengrep", report)["imports"][0]["status"], "imported")
 
     def test_compose_coverage_depends_on_the_rendered_configuration(self):
@@ -97,6 +109,12 @@ class ReportTests(unittest.TestCase):
                     else:
                         self.assertEqual(result["errors"], [])
                         self.assertEqual(len(result["findings"]), code)
+
+    def test_osv_unversioned_source_is_visible(self):
+        doc = osv_doc("requirements.txt", [], version="")
+        with tempfile.TemporaryDirectory() as tmp:
+            result = self.scan(0, tmp, "--osv", save(tmp, "input.json", doc))
+            self.assertEqual(result["imports"][0]["unevaluated_manifests"], ["requirements.txt"])
 
     def test_duplicate_import_and_priority(self):
         args = ("examples/demo", "--trivy", REPORT, "--trivy", REPORT)

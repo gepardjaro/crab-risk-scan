@@ -23,6 +23,7 @@ from crab_risk_scan.reports import remediation_graph
 from crab_risk_scan.reports.remediation import worklist
 from crab_risk_scan.reports.remediation_graph import (DependencyGraph, attach_paths, load_graph,
                                                       package_scope)
+from test_output_safety import symlink
 from test_reports import ROOT, SCHEMA, cli, cyclonedx, osv_doc, save, trivy_doc, trivy_row, validate
 
 
@@ -466,13 +467,16 @@ class FailFastTests(ScanCase):
         with mock.patch.object(remediation_graph, "MAX_NODES", 3):
             self.assert_refused(self.unreadable(), (MANIFEST, save(self.folder, "many.json", many)))
         good = save(self.folder, "good.json", bom({"app": ["w"]}))
-        link = self.folder / "link.json"
-        link.symlink_to(good)
-        self.assert_refused(self.unreadable(), (MANIFEST, link))
         self.assert_refused(self.unreadable(), (MANIFEST, self.folder / "missing.json"))
         self.assert_refused(self.unreadable(), (MANIFEST, self.folder))
         with mock.patch.object(remediation_graph, "MAX_GRAPH_BYTES", 16):
             self.assert_refused(self.unreadable(), (MANIFEST, good))
+
+    def test_symlinked_graph_is_refused(self):
+        good = save(self.folder, "good.json", bom({"app": ["w"]}))
+        link = self.folder / "link.json"
+        symlink(good, link)
+        self.assert_refused(self.unreadable(), (MANIFEST, link))
 
     def test_manifest_and_path_arguments(self):
         good = save(self.folder, "good.json", bom({"app": ["w"]}))

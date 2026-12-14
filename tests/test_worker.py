@@ -48,6 +48,18 @@ class WorkerUnitTests(unittest.TestCase):
     def tearDown(self):
         self.temp.cleanup()
 
+    def test_path_snapshot_labels(self):
+        job = {"source": {"type": "path", "path": str(self.root / "demo"), "scope": "worker"},
+               "options": {"revision": "abc123", "branch": "feature/demo"}}
+        with mock.patch.object(self.worker, "run_scan", side_effect=JobError("stop")) as run:
+            with self.assertRaisesRegex(JobError, "stop"):
+                self.worker.execute(job, Path(self.temp.name), None)
+            self.assertEqual(run.call_args.args[0][-4:], ["--revision", "abc123", "--branch", "feature/demo"])
+            job["options"]["branch"] = "--help"
+            with self.assertRaisesRegex(JobError, "invalid"):
+                self.worker.execute(job, Path(self.temp.name), None)
+            run.assert_called_once()
+
     def test_path_sources_are_confined(self):
         self.assertEqual(self.worker.resolve_path(str(self.root / "demo")), self.root / "demo")
         for path in (str(self.root / "demo" / ".." / ".."), "relative", str(self.root / "missing")):
@@ -136,6 +148,17 @@ class WorkerUnitTests(unittest.TestCase):
         self.assertNotIn("--image", str(raised.exception))
         command = self.worker.command(self.root, output, {"engines": "trivy,osv"})
         self.assertEqual(command[command.index("--engines") + 1], "trivy,osv-scanner")
+
+    def test_incomplete_report_is_visible_in_worker_log(self):
+        job = {"source": {"type": "path", "path": str(self.root / "demo"), "scope": "worker"}}
+        def incomplete(command, workdir, heartbeat):
+            (workdir / "out" / "report.json").write_text(json.dumps({"errors": [{}], "findings": []}))
+            return 2, ""
+
+        with mock.patch.object(self.worker, "run_scan", side_effect=incomplete):
+            _, _, log = self.worker.execute(job, Path(self.temp.name), None)
+        self.assertIn("Scan incomplete", log)
+        self.assertIn("exit 2", log)
 
     def test_scan_child_keeps_its_temporary_files_in_the_job_directory(self):
         workdir = Path(self.temp.name) / "job"

@@ -20,8 +20,8 @@ from ..evidence import CREDENTIAL_RULES, exception_eligible
 from ..ownership import summarize as summarize_ownership
 from ..validation import report_validator
 from .cron import CronExpression
-from .db import Finding, Job, LoginFailure, Project, ProjectException, Scan, Schedule, Worker, utcnow
-from .safety import blocked_address, contained, host_allowed, resolve_contained, unc_or_device, within
+from .db import Finding, Job, LoginFailure, Project, ProjectException, Scan, Schedule, Worker, new_id, utcnow
+from .safety import blocked_address, contained, host_allowed, resolve_contained, unc_or_device, valid_snapshot_label, within
 from .security import digest
 
 SEVERITIES = ("critical", "high", "medium", "low", "info", "unknown")
@@ -259,8 +259,9 @@ def store_scan(db, project, report, *, sbom=None, source="upload", ci=None, job_
     lock_project(db, project.id)
     comparison = report.get("comparison")
     now = utcnow()
-    scan = Scan(project_id=project.id, revision=report.get("revision"), branch=report.get("branch"),
-                source=source, status=scan_status(report), created_at=now, target=report["target"],
+    scan = Scan(id=new_id(db, Scan), project_id=project.id, revision=report.get("revision"),
+                branch=report.get("branch"), source=source, status=scan_status(report), created_at=now,
+                target=report["target"],
                 tool_version=report["tool"]["version"], policy_passed=bool(report["policy"]["passed"]),
                 violations=report["policy"]["violations"], finding_total=len(report["findings"]),
                 new_count=comparison["new"] if comparison else None, report_gz=pack(report),
@@ -698,9 +699,15 @@ def check_schedule_capacity(db, project_id):
 
 def validate_options(options):
     options = options or {}
-    if not isinstance(options, dict) or set(options) - {"engines", "sbom", "fail_on"}:
-        raise ApiError(422, "options accept engines, sbom and fail_on")
+    if not isinstance(options, dict) or set(options) - {"engines", "sbom", "fail_on", "branch", "revision"}:
+        raise ApiError(422, "options accept engines, sbom, fail_on, branch and revision")
     result = {}
+    for field in ("branch", "revision"):
+        if field in options:
+            value = options[field]
+            if not valid_snapshot_label(field, value):
+                raise ApiError(422, f"invalid options.{field}")
+            result[field] = value
     if options.get("engines") is not None:
         engines = options["engines"]
         if not isinstance(engines, str) or not ENGINES.fullmatch(engines):
@@ -907,12 +914,14 @@ def schedule_item(schedule, key):
     return {"id": schedule.id, "project": key, "cron": schedule.cron, "source": schedule.source,
             "options": schedule.options, "enabled": schedule.enabled, "next_run_at": iso(schedule.next_run_at),
             "last_run_at": iso(schedule.last_run_at), "last_job_id": schedule.last_job_id,
+            "skipped_runs": schedule.skipped_runs, "last_skipped_at": iso(schedule.last_skipped_at),
             "created_at": iso(schedule.created_at)}
 
 
 def enqueue_due(db, settings, now=None):
     """Enqueue one job per due schedule. The conditional UPDATE on next_run_at is a compare-and-set:
-    when several API instances run this loop, exactly one wins each due slot."""
+    when several API instances run this loop, exactly one wins each due slot. A run that finds the
+    project's queue full creates no job; the schedule counts it instead."""
     now = now or utcnow()
     created = []
     due = db.execute(select(Schedule.id, Schedule.project_id, Schedule.cron, Schedule.next_run_at, Schedule.source,
@@ -946,8 +955,13 @@ def enqueue_due(db, settings, now=None):
         if job.status != "failed":
             try:
                 check_queue_capacity(db, project_id)
-            except ApiError as exc:
-                job.status, job.finished_at, job.error = "failed", now, f"schedule run skipped: {exc.detail}"
+            except ApiError:
+                db.execute(update(Schedule).where(Schedule.id == schedule_id)
+                           .values(skipped_runs=Schedule.skipped_runs + 1, last_skipped_at=now)
+                           .execution_options(synchronize_session=False))
+                db.commit()
+                continue
+        job.id = new_id(db, Job)
         db.add(job)
         db.flush()
         db.execute(update(Schedule).where(Schedule.id == schedule_id).values(last_job_id=job.id)

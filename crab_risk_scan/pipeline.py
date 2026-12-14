@@ -3,6 +3,7 @@ import argparse
 import hashlib
 import importlib.util
 import os
+import re
 import stat
 import sys
 from contextlib import closing
@@ -11,7 +12,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from . import (enginepolicy, engines, integrity, netpolicy, ownership, rawreports, reachability, rendered_compose,
+from . import (enginepolicy, engines, integrity, netpolicy, ownership, profiles, rawreports, reachability, rendered_compose,
                reports, runtime_bench, sbom, triage)
 from .compose import (DEFAULT_ADMIN_PORTS, ComposeSettings, inspect_compose, is_compose, parse_admin_ports,
                       parse_hardening)
@@ -113,6 +114,8 @@ class ScanOptions:
     derive_dependency_paths: bool = False
     # Advisory-to-symbol metadata for Python reachability evidence, loaded and validated before the scan.
     advisory_symbols: "reachability.Metadata | None" = None
+    # Bundled control profile IDs to evaluate (policy thresholds add theirs).
+    profiles: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -249,7 +252,14 @@ def scan(root, *, grammar=None, strict=False, compose=None, images=None, discove
                         if family:
                             _record(parsers[family], 0, ["size_limit"])
                         continue
-                    source = raw.decode("utf-8-sig")
+                    if scope is None and check is python_tls:
+                        # Only the parser decides whether a first/second-line cookie is effective.
+                        # Retain the existing UnicodeDecodeError diagnostic for undecorated files.
+                        lines = raw.split(b"\n", 2)[:2]
+                        declared = any(re.match(rb"^[ \t\f]*#.*?coding[:=][ \t]*[-\w.]+", line) for line in lines)
+                        source = raw if declared else raw.decode("utf-8-sig")
+                    else:
+                        source = raw.decode("utf-8-sig")
                     if scope:
                         if scope == "dockerfile":
                             hits, reasons = inspect_dockerfile(source)
@@ -404,6 +414,13 @@ def identifier(value):
         raise argparse.ArgumentTypeError("invalid identifier") from None
 
 
+def profile_id(value):
+    """An exact bundled profile ID. The error names the known IDs, never the input."""
+    if value not in profiles.registry():
+        raise argparse.ArgumentTypeError("unknown profile; expected one of: " + ", ".join(sorted(profiles.registry())))
+    return value
+
+
 def compose_hardening(value):
     try:
         return parse_hardening(value)
@@ -521,6 +538,8 @@ def add_scan_arguments(parser):
     gate.add_argument("--new-since", type=Path, metavar="BASE_REPORT.json", help="mark new and fixed findings")
     gate.add_argument("--epss", type=Path, metavar="FILE", help="offline EPSS CSV (optionally .gz)")
     gate.add_argument("--kev", type=Path, metavar="FILE", help="offline CISA KEV JSON")
+    gate.add_argument("--profile", dest="profiles", type=profile_id, action="append", default=[], metavar="ID",
+                      help="evaluate an opt-in control profile (repeatable): cis-docker-1.6.0, owasp-docker-2026-12-05")
     owners = parser.add_argument_group("ownership")
     owners.add_argument("--service-map", type=Path, metavar="FILE",
                         help="service map v1 JSON file assigning paths to named services and their owners")
@@ -775,7 +794,8 @@ def options_from_args(args, *, workspace=None):
         engine_manifest=load_engine_manifest(args.engine_manifest, target, conflicts=bool(paths),
                                              policy=engine_policy),
         engine_policy=engine_policy, dependency_graphs=graphs,
-        derive_dependency_paths=bool(getattr(args, "derive_dependency_paths", False)), advisory_symbols=symbols)
+        derive_dependency_paths=bool(getattr(args, "derive_dependency_paths", False)),
+        advisory_symbols=symbols, profiles=list(getattr(args, "profiles", None) or []))
 
 
 def load_engine_manifest(path, directory=None, *, conflicts=False, policy=enginepolicy.NO_POLICY):
@@ -1088,6 +1108,8 @@ def execute(options):
     ValueError's message to users and only the class name for other exceptions."""
     if options.image_secrets and not options.image_archive:
         raise ValueError("--image-secrets requires at least one local image archive")
+    if options.profiles and profiles.unknown(options.profiles):
+        raise ValueError("unknown profile")
     options = _with_engine_policy(options)
     image_state = None
     if options.image_sbom_formats:
@@ -1188,7 +1210,7 @@ def _run(options, root, work, local, images, inputs, inventory, sboms, image_sta
                    fail_on=options.fail_on, new_since=options.new_since, epss=options.epss,
                    kev=options.kev, ownership=options.ownership, dependency_graphs=options.dependency_graphs,
                    derive_dependency_paths=options.derive_dependency_paths,
-                   advisory_symbols=options.advisory_symbols)
+                   advisory_symbols=options.advisory_symbols, profiles=options.profiles)
 
 
 def _template(value):

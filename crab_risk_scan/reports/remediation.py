@@ -14,7 +14,7 @@ from .summary import coverage_complete
 REASONS = {
     "missing_fixed_version": "No fixed version recorded",
     "conflicting_fixed_versions": "No common exact fix evidenced for the package",
-    "trivy_release_line_unknown": "Trivy may have recorded only the first of several release lines",
+    "trivy_release_line_unknown": "Verify the applicable Trivy release line in the original advisory",
     "unconfirmed_upgrade": "The report does not establish a newer applicable release",
     "merged_inputs": "The finding merges inputs without retaining each input's fix constraint",
     "malicious_package": "Review removal or replacement of this malicious package",

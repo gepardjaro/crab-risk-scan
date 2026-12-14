@@ -46,7 +46,12 @@ function streamLabel(stream: HistoryStream): string {
 function ScanPoint({ point }: { point: HistoryPoint }) {
   return (
     <>
-      <Link to={`/scans/${encodeURIComponent(String(point.scan_id))}`}>Scan #{point.scan_id}</Link> <span className="muted">{formatDate(point.at)}</span>
+      {point.available === false ? (
+        <span>Scan #{point.scan_id} (deleted)</span>
+      ) : (
+        <Link to={`/scans/${encodeURIComponent(String(point.scan_id))}`}>Scan #{point.scan_id}</Link>
+      )}{" "}
+      <span className="muted">{formatDate(point.at)}</span>
     </>
   );
 }
@@ -89,6 +94,9 @@ function HistoryStreamEntry({ entry, current }: { entry: FindingHistoryEntry; cu
         ))}
       </ol>
       {entry.events_truncated ? <p className="muted small">Older events are not kept.</p> : null}
+      {entry.stream.truncated ? (
+        <p className="muted small">Retention deleted older scans of this stream: scans that ran before its newest scan no longer change this history.</p>
+      ) : null}
     </section>
   );
 }

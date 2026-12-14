@@ -40,7 +40,7 @@ variables:
 crab-scan:
   extends: .crab-base
   # Only pipelines for protected branches write the cache. Merge request and unprotected pipelines
-  # read it, and the key separates protected from unprotected caches.
+  # have pull-only access to their own key. No job populates the unprotected key.
   rules:
     - if: $CI_PIPELINE_SOURCE == "merge_request_event"
       variables:
@@ -114,8 +114,14 @@ crab-scan:
         exit 2
       else
         mkdir -p "$CRAB_WORK_CACHE"
+      fi
+      # An empty restored directory is also a cold cache.
+      if [ -z "$(ls -A "$CRAB_WORK_CACHE")" ]; then
         if [ -d /opt/crab/cache ]; then
+          echo "Cold GitLab cache. Seeding databases from the scanner image."
           cp -R /opt/crab/cache/. "$CRAB_WORK_CACHE/"
+        else
+          echo "No image cache. Set CRAB_UPDATE_DB=true on a connected runner to fetch databases."
         fi
       fi
       if [ "$CRAB_UPDATE_DB" = "true" ]; then

@@ -13,7 +13,8 @@ from . import history, posture, service, remediation_deadlines
 from .api_scans import choices
 from .auth import (Paging, Principal, get_db, get_principal, load_project, project_role, require_admin,
                    require_session, visible_projects)
-from .db import Finding, RemediationPolicy, FindingHistory, HistoryStream, Job, Membership, Project, ProjectException, Scan, Schedule, User, utcnow
+from .db import (RemediationPolicy, FindingHistory, HistoryStream, Job, Membership, Project, ProjectException, Scan,
+                 Schedule, User, new_id, utcnow)
 from .service import ApiError, iso
 
 router = APIRouter()
@@ -372,7 +373,9 @@ def list_finding_history(key: str, status: str | None = Query(None, max_length=1
     pending = history.refresh(db, project.id)
     rows, total = paging.apply(db, history_rows(project, *where), scalars=False)
     reviews = service.project_exceptions(db, project.id, {row.fingerprint for row, _ in rows})
-    return {"items": [history.entry(row, stream, review_item(reviews.get(row.fingerprint))) for row, stream in rows],
+    stored = history.stored_scans(db, [row for row, _ in rows])
+    return {"items": [history.entry(row, stream, review_item(reviews.get(row.fingerprint)), stored)
+                      for row, stream in rows],
             "total": total, "pending": pending}
 
 
@@ -387,8 +390,9 @@ def get_finding_history(key: str, fingerprint: str, db=Depends(get_db),
     if not rows:
         raise ApiError(404, "finding not found")
     review = review_item(service.project_exceptions(db, project.id, [fingerprint]).get(fingerprint))
+    stored = history.stored_scans(db, [row for row, _ in rows])
     return {"fingerprint": fingerprint, "review": review,
-            "streams": [history.entry(row, stream, review) for row, stream in rows]}
+            "streams": [history.entry(row, stream, review, stored) for row, stream in rows]}
 
 
 def review_item(row):
@@ -438,8 +442,8 @@ def list_remediation(key: str, owner: str | None = Query(None, max_length=256),
     policy = db.get(RemediationPolicy, project.id)
     windows = policy.windows if policy else {}
     now = utcnow().replace(tzinfo=timezone.utc)
-    # First occurrence mirrors history.present_findings. Ownership comes from the
-    # last observed scan, not the current checkout or an unrelated project.
+    # Owners are those of the finding in the last scan that had it (history.present_findings), kept with the
+    # history row so that they outlive that scan; never the current checkout or an unrelated project.
     stmt = history_rows(project, FindingHistory.status.in_(("open", "unverified")))
     items, total, insufficient, unowned = [], 0, 0, 0
     offset = (paging.page - 1) * paging.size
@@ -453,18 +457,12 @@ def list_remediation(key: str, owner: str | None = Query(None, max_length=256),
             break
         last_id = rows[-1][0].id
         reviews = service.project_exceptions(db, project.id, {row.fingerprint for row, _ in rows})
-        scan_ids = {row.last_seen_scan_id for row, _ in rows}
-        fingerprints = {row.fingerprint for row, _ in rows}
-        owners_by_key = {}
-        for sid, fp, names in db.execute(select(Finding.scan_id, Finding.fingerprint, Finding.owners)
-                .where(Finding.project_id == project.id, Finding.scan_id.in_(scan_ids),
-                       Finding.fingerprint.in_(fingerprints)).order_by(Finding.position)):
-            owners_by_key.setdefault((sid, fp), (names or "").splitlines())
+        stored = history.stored_scans(db, [row for row, _ in rows])
         for row, stream in rows:
-            names = [name for name in owners_by_key.get((row.last_seen_scan_id, row.fingerprint), []) if name]
+            names = [name for name in (row.owners or "").splitlines() if name]
             if owner is not None and (bool(names) if owner.lower() == "none" else owner.lower() not in names):
                 continue
-            entry = history.entry(row, stream, review_item(reviews.get(row.fingerprint)))
+            entry = history.entry(row, stream, review_item(reviews.get(row.fingerprint)), stored)
             sla = remediation_deadlines.deadline(entry, windows, now, pending=pending)
             insufficient += sla["state"] == "insufficient_history"
             unowned += not names
@@ -543,6 +541,7 @@ def create_job(key: str, body: JobBody, request: Request, db=Depends(get_db),
     service.check_queue_capacity(db, project.id)
     source = service.queued_source(source, admin_source=principal.is_admin, scan_path=project.scan_path)
     job = service.new_job(project.id, source, options, settings)
+    job.id = new_id(db, Job)
     db.add(job)
     db.commit()
     return service.job_item(job, project.key)

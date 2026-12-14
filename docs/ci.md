@@ -30,7 +30,7 @@ For [ownership](reporting.md#ownership), `--service-map` and `--codeowners auto`
 
 Install CRAB in a trusted environment and run the installed command from outside the target checkout's import path. The scanner image does this for you.
 
-Set `CRAB_CREDENTIAL_KEY` (64 hex characters) from the CI secret store, as you would `CRAB_TOKEN`. Without a valid key at scan time, credential findings (all `secrets` findings, Bandit B105, B106 and B107, and `crab/CRAB-BUILD-002`) get no credential identity: `--exceptions` and server exceptions never suppress them, and a `--new-since` baseline or a new-only gate treats them as new. The key is needed in standalone and connected mode. When credential findings lack an identity or the key is malformed, the report records it in a top-level [`credential_identity`](reporting.md#credential-identity) object and the console summary prints a `Credential identity:` line. Use the same key for every scan of a project, including the server's workers, because a different key changes every credential fingerprint: a baseline or server comparison can then list the earlier credential findings as fixed and the same credentials as new. See [coverage](coverage.md) and the [server workers](server.md#workers).
+Set `CRAB_CREDENTIAL_KEY` (64 hex characters) from the CI secret store, as you would `CRAB_TOKEN`. Without a valid key at scan time, credential findings (all `secrets` findings, Bandit B105, B106 and B107, and `crab/CRAB-BUILD-002`) get no credential identity: `--exceptions` and server exceptions never suppress them, and a `--new-since` baseline or a new-only gate treats them as new. The key is needed in standalone and connected mode. When credential findings lack an identity or the key is malformed, the report records it in a top-level [`credential_identity`](reporting.md#credential-identity) object and the console summary prints a `Credential identity:` line. Use the same key for every scan of a project, including the server's workers, because a different key changes every credential fingerprint: the earlier credential stays unverified when the same producer still reports credentials and key continuity is uncertain. See [coverage](coverage.md) and the [server workers](server.md#workers).
 
 ## Artifacts
 
@@ -91,6 +91,17 @@ GitHub outputs: `exit-code`, `passed`, `actionable`, `suppressed`, `findings`, `
 Exit 2 takes precedence. `--no-fail` never hides an incomplete scan, including an engine that an [engine discovery policy](integrations.md#engine-discovery-policy) blocks. An invalid engine policy, or one inside the CI workspace, writes `crab-run.json` with `scan_error: engine_policy_invalid`.
 
 Engine discovery policies belong where the repository cannot change them. `--engine-policy` and `CRAB_ENGINE_POLICY` in a workflow can only narrow the operator's policy, and a workflow that the repository controls can choose another image or leave out a mounted file. Bake `/etc/crab-risk-scan/engine-policy.json` into an operator-controlled scanner image or self-hosted runner, or run the scan from a required workflow; see [where enforcement lives](integrations.md#engine-discovery-policy). The templates have no engine policy input.
+
+### Policy profiles
+
+`ci` accepts `--profile ID` like `scan`, and evaluates every profile named in the policy's [`profiles` thresholds](profiles.md#thresholds). A threshold fails the run (exit 1) independently of `fail_on`:
+
+```sh
+crab-risk-scan ci . --policy .crab/policy.json --profile owasp-docker-2026-12-05 \
+  --docker-bench /trusted/bench.log.json --docker-bench-target host:node-a --docker-bench-expect 2.3,4.1,5.4
+```
+
+The console summary adds one `Profile <id> (revision N): ...` line per evaluated profile with the control counts per status, and `report.md` and `report.html` add a "Policy profiles" section. Profile results are not a compliance determination: host and runtime controls need a saved Docker Bench assessment, and a control without that evidence stays `insufficient_evidence`.
 
 ## Trusted baselines
 
@@ -413,7 +424,7 @@ Set `CRAB_TOKEN` as a masked CI/CD variable and `CRAB_SERVER_URL` and `CRAB_PROJ
 
 On a cache miss, the GitLab job seeds its writable cache from the scanner image’s prepared databases in `/opt/crab/cache` when present. Build or supply a prefetched image for offline use.
 
-The cache key includes `CI_COMMIT_REF_PROTECTED`. Only branch pipelines on protected branches push the cache (`policy: pull-push`); merge request, unprotected and tag pipelines only pull. Unprotected refs do not read the protected key, and the template never pushes the unprotected key. On a cache miss the scan copies `/opt/crab/cache` from the image if present; without a prepared image or cache, fetch the databases before relying on an offline result. `crab-scan` refuses to run when `CRAB_CACHE_DIR` is a symlink, is tracked by git or is not a directory, because the scanned repository would then supply the vulnerability databases.
+The cache key includes `CI_COMMIT_REF_PROTECTED`. Only branch pipelines on protected branches push the cache (`policy: pull-push`); merge request, unprotected and tag pipelines only pull. Unprotected refs do not read the protected key, and the template never pushes the unprotected key. On unprotected refs, plan for a cold cache every time. Use a prefetched scanner image or set `CRAB_UPDATE_DB=true` on a connected runner. On a missing or empty cache the scan copies `/opt/crab/cache` from the image if present; without a prepared image or cache, fetch the databases before relying on an offline result. `crab-scan` refuses to run when `CRAB_CACHE_DIR` is a symlink, is tracked by git or is not a directory, because the scanned repository would then supply the vulnerability databases.
 
 ## Azure Pipelines
 
