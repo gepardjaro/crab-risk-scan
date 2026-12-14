@@ -90,14 +90,23 @@ def inventory_components(doc, *, limit=None):
     metadata = doc.get("metadata") or {}
     root_ref = (metadata.get("component") or {}).get("bom-ref") if isinstance(metadata, dict) else None
     graph = doc.get("dependencies")
-    direct_refs = None
-    if isinstance(root_ref, str) and graph is not None:
-        direct_refs = set()
+    direct_refs, reachable = set(), set()
+    if isinstance(root_ref, str) and root_ref and graph is not None:
+        edges = defaultdict(set)
         for node in array(graph):
             if not isinstance(node, dict) or not isinstance(node.get("ref"), str):
                 raise ValueError("invalid dependency node")
-            if node["ref"] == root_ref:
-                direct_refs.update(r for r in array(node.get("dependsOn") or []) if isinstance(r, str))
+            children = array(node.get("dependsOn") or [])
+            edges[node["ref"]].update(ref for ref in children if isinstance(ref, str) and ref)
+        # Disconnected subgraphs and component nesting do not establish a dependency.
+        # Visit each reachable node once, even in cyclic inventories.
+        direct_refs = edges.get(root_ref, set())
+        pending = list(direct_refs)
+        while pending:
+            ref = pending.pop()
+            if ref != root_ref and ref not in reachable:
+                reachable.add(ref)
+                pending.extend(edges.get(ref, ()))
     components = []
     pending = list(reversed(array(doc.get("components", []))))
     while pending:
@@ -111,7 +120,7 @@ def inventory_components(doc, *, limit=None):
                 or (version and len(version) > 256) or (purl and len(purl) > 1100)):
             raise ValueError("invalid component")
         direct = None
-        if direct_refs is not None and ref:
+        if ref in reachable:
             direct = ref in direct_refs
         components.append({"name": name, "version": version, "purl": purl, "licenses": licenses_of(item),
                            "direct": direct, "observations": []})

@@ -154,16 +154,17 @@ def opengrep(doc, root):
                 result.partial = True
                 result.partial_reason = "opengrep_skipped_target"
                 break
-    # Only export the known diagnostic from the bundled interfile rule. Producer
+    # Only export the known diagnostic from the bundled interfile rules. Producer
     # messages can contain arbitrary repository text, even in a saved report.
     for error in errors:
         if not isinstance(error, dict) or error.get("type") != "SemgrepWarning":
             continue
         message = error.get("message")
-        if isinstance(message, str) and re.match(
-                r"^SemgrepWarning:\s+rule crab-python-request-sql: the interfile search stopped at depth [0-9]+ with calls beyond it,",
-                message):
-            result.partial_reason = "interfile_depth_limit.crab-python-request-sql"
+        match = isinstance(message, str) and re.match(
+            r"^SemgrepWarning:\s+rule (crab-python-request-(?:sql|url|path)): "
+            r"the interfile search stopped at depth [0-9]+ with calls beyond it,", message)
+        if match:
+            result.partial_reason = "interfile_depth_limit." + match[1]
             break
     for row in array(doc["results"]):
         start, end = row["start"], row["end"]
@@ -203,12 +204,24 @@ def opengrep(doc, root):
     return result
 
 
-def gitleaks(doc, root):
+def gitleaks(doc, root, *, version=None):
     result = ImportResult()
     for row in array(doc):
         # Do not ingest Match, Secret, Fingerprint, commit messages or author metadata.
         rule = token(row["RuleID"])
-        cols = (row["StartColumn"], positive_integer(row["EndColumn"]) + 1) if row.get("StartColumn") else None
+        cols = None
+        if row.get("StartColumn"):
+            left = positive_integer(row["StartColumn"])
+            right = positive_integer(row["EndColumn"])
+            # Gitleaks v8.28.0 detect/location.go counts from the previous LF,
+            # including that byte. The first line has no preceding LF.
+            if version == "8.28.0":
+                shift_start = positive_integer(row["StartLine"]) > 1 and left > 1
+                if shift_start:
+                    left -= 1
+                if right > 1 and (shift_start or row["EndLine"] != row["StartLine"]):
+                    right -= 1
+            cols = (left, right + 1)  # CRAB uses an exclusive end.
         hit = source("gitleaks", "Sniffer", rule, relative_path(row["File"], root),
                      row["StartLine"], row["EndLine"], "unknown", columns=cols)
         hit.update(severity=secret_severity(rule), cwe=list(SECRET_CWE),
@@ -410,6 +423,33 @@ def fixed_version(value):
     return first if re.fullmatch(r"[\w@.+:/~^!-]{1,256}", first, re.ASCII) else None
 
 
+def trivy_fixed_version(value, installed, *, os_package=False):
+    """Choose the nearest proven upgrade from unordered Trivy release lines."""
+    if not isinstance(value, str) or not value or len(value) > 16384:
+        return None
+    # A single distro-specific value is still useful evidence. Never order
+    # distro revisions lexically or guess the applicable branch of a mixed list.
+    single = fixed_version(value) if "," not in value else None
+    if os_package:
+        # Distro revisions such as Alpine r9 -> r10 can resemble SemVer
+        # prereleases while following different ordering rules.
+        return single
+    candidates = [v.strip() for v in value.split(",")]
+    versions = [installed, *candidates]
+    if any(not v or len(v) > 256 for v in versions):
+        return None
+    keys = [semver_key(v) for v in versions]
+    if any(key is None for key in keys):
+        # RubyGems can report a fourth numeric segment for a security release.
+        if not all(re.fullmatch(r"[0-9]+(?:\.[0-9]+){1,3}", v) for v in versions):
+            return single
+        keys = [tuple(map(int, v.split("."))) + (0,) * (3 - v.count(".")) for v in versions]
+    current = keys[0]
+    upgrades = [(key[:2] != current[:2], key, version)
+                for key, version in zip(keys[1:], candidates) if key > current]
+    return min(upgrades)[2] if upgrades else None
+
+
 def cvss_from_trivy(data):
     if not isinstance(data, dict):
         return None
@@ -465,7 +505,8 @@ def trivy(doc, root, *, image=False, archive=None):
             hit["package"]["purl"] = purl_for(row.get("PkgIdentifier", {}).get("PURL"), hit["package"])
             if image:
                 hit["image_layer"] = layer_evidence(archive, row.get("Layer"), group["Class"])
-            fixed = fixed_version(row.get("FixedVersion"))
+            fixed = trivy_fixed_version(row.get("FixedVersion"), row["InstalledVersion"],
+                                        os_package=group["Class"] == "os-pkgs")
             if fixed:
                 hit["fixed_version"] = fixed
             cwes = cwe_list(array(row.get("CweIDs") or []))

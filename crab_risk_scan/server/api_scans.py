@@ -8,8 +8,8 @@ from sqlalchemy import and_, func, not_, or_, select
 from .. import dockerfile_build
 from ..compose import unevaluated_rules
 from ..policy import comparable_scopes, same_target, stable_ids, verified_absence
-from . import service
-from .auth import Paging, Principal, get_db, get_principal, load_project
+from . import retention, service
+from .auth import Paging, Principal, get_db, get_principal, load_project, require_admin
 from .db import Finding, Project, ProjectException, Scan
 from .service import CATEGORIES, OWNERSHIP_STATES, SEVERITIES, ApiError
 
@@ -75,6 +75,16 @@ def finding_rows(scan, stmt_filter=()):
 def get_scan(scan_id: int, db=Depends(get_db), principal: Principal = Depends(get_principal)):
     scan, project = load_scan(db, principal, scan_id)
     return service.scan_detail(db, scan, project.key)
+
+
+@router.delete("/scans/{scan_id}", status_code=204)
+def delete_scan(scan_id: int, db=Depends(get_db), principal: Principal = Depends(get_principal)):
+    """Delete a scan with its findings, report and SBOM (#112); see retention.delete_scan."""
+    require_admin(principal)
+    _, project = load_scan(db, principal, scan_id)
+    retention.delete_scan(db, project, scan_id)
+    db.commit()
+    return Response(status_code=204)
 
 
 @router.get("/scans/{scan_id}/findings")

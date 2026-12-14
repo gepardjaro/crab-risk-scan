@@ -452,7 +452,7 @@ class UploadTests(ServerCase):
             conn.exec_driver_sql("UPDATE crab_schema SET version=1")
             conn.exec_driver_sql("UPDATE scans SET job_id=?", (job_id,))
             conn.exec_driver_sql("UPDATE jobs SET scan_id=? WHERE id=?", (second, job_id))
-        self.assertEqual(schema_version(initialize(self.app.state.engine)), 4)
+        self.assertEqual(schema_version(initialize(self.app.state.engine)), 5)
         self.assertIsNone(self.ok("GET", f"/scans/{first}")["job_id"])
         self.assertEqual(self.ok("GET", f"/scans/{second}")["job_id"], job_id)
 
@@ -2207,14 +2207,19 @@ class HardeningTests(ServerCase):
         schedule = self.call("POST", "/projects/demo/schedules", json={"cron": "0 3 * * *", "source": source})
         self.assertEqual(schedule.status_code, 422)
         self.assertIn("schedules", schedule.json()["detail"])
+        # A due run that finds the queue full creates no job; the schedule counts it (#112).
+        for _ in range(2):
+            with self.app.state.sessions() as db:
+                db.execute(update(Schedule).where(Schedule.id == 1).values(
+                    enabled=True, next_run_at=utcnow() - timedelta(minutes=1)))
+                db.commit()
+                self.assertEqual(service.enqueue_due(db, self.settings), [])
         with self.app.state.sessions() as db:
-            db.execute(update(Schedule).where(Schedule.id == 1).values(enabled=True,
-                                                                       next_run_at=utcnow() - timedelta(minutes=1)))
-            db.commit()
-            created = service.enqueue_due(db, self.settings)
-            skipped = db.get(Job, created[0])
-        self.assertEqual(skipped.status, "failed")
-        self.assertIn("queued jobs", skipped.error)
+            self.assertEqual(len(db.scalars(select(Job.id)).all()), service.MAX_QUEUED_JOBS)
+        listed = next(item for item in self.ok("GET", "/projects/demo/schedules?page_size=100")["items"]
+                      if item["id"] == 1)
+        self.assertEqual((listed["skipped_runs"], listed["last_job_id"]), (2, None))
+        self.assertIsNotNone(listed["last_skipped_at"])
 
 
 class ApiDocsEnabledTests(ServerCase):

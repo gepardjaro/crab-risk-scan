@@ -1,4 +1,5 @@
 import { useState, type FormEvent } from "react";
+import { MemberPicker } from "../components/MemberPicker";
 import { RemediationSettings } from "../components/RemediationPanel";
 import { useNavigate } from "react-router";
 import type { CreatedToken, ProjectRole, TokenScope } from "../api/types";
@@ -118,7 +119,7 @@ function Members() {
   const action = useAction();
 
   /** Give a member the role `next`, or remove them when it is null. `work` resolves to the member's user ID
-   * as the server has it, which an ID typed into the form need not match character for character. */
+   * as returned by the server. */
   async function change(next: ProjectRole | null, work: () => Promise<number | string>) {
     const target = await action.run(work);
     if (target === undefined) return false;
@@ -215,10 +216,7 @@ function Members() {
             </select>
           </label>
         ) : (
-          <label className="inline-field">
-            <span>User ID</span>
-            <input required inputMode="numeric" maxLength={40} value={userId} onChange={(e) => setUserId(e.target.value)} />
-          </label>
+          <MemberPicker projectKey={project.key} value={userId} onChange={setUserId} exclude={memberIds} />
         )}
         <label className="inline-field">
           <span>Role</span>

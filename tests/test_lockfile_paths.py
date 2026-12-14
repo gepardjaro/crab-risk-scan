@@ -15,6 +15,7 @@ from crab_risk_scan.policy import reevaluate
 from crab_risk_scan.reports import lockfile_graph, remediation_graph
 from crab_risk_scan.reports.lockfile_graph import Unsupported, cargo_document, derive, npm_document
 from crab_risk_scan.reports.remediation_graph import DependencyGraph
+from test_output_safety import symlink
 from test_reports import ROOT, SCHEMA, cli, save, validate
 
 
@@ -580,21 +581,28 @@ class DeriveTests(unittest.TestCase):
         found = self.statuses(*cases)
         self.assertEqual(found, {m: "unreadable_manifest" for m in cases})
 
-    def test_links_are_never_followed(self):
+    def test_symlinked_lockfile_is_refused(self):
         real = self.write("real/" + LOCK, self.good)
         (self.root / "file").mkdir()
-        (self.root / "file" / LOCK).symlink_to(real)
-        (self.root / "folder").symlink_to(self.root / "real", target_is_directory=True)
+        symlink(real, self.root / "file" / LOCK)
+        self.assertEqual(self.statuses("file/" + LOCK), {"file/" + LOCK: "unreadable_manifest"})
+
+    def test_linked_directories_are_never_followed(self):
+        self.write("real/" + LOCK, self.good)
+        symlink(self.root / "real", self.root / "folder", directory=True)
         outside = Path(self.root.parent) / "outside"
         outside.mkdir()
         (outside / LOCK).write_bytes(self.good)
-        (self.root / "escape").symlink_to(outside, target_is_directory=True)
+        symlink(outside, self.root / "escape", directory=True)
+        self.assertEqual(self.statuses("folder/" + LOCK, "escape/" + LOCK), {
+            "folder/" + LOCK: "unreadable_manifest", "escape/" + LOCK: "unreadable_manifest"})
+
+    def test_hardlinked_lockfile_is_refused(self):
+        real = self.write("real/" + LOCK, self.good)
         hard = self.root / "hard"
         hard.mkdir()
         os.link(real, hard / LOCK)
-        self.assertEqual(self.statuses("file/" + LOCK, "folder/" + LOCK, "escape/" + LOCK, "hard/" + LOCK), {
-            "file/" + LOCK: "unreadable_manifest", "folder/" + LOCK: "unreadable_manifest",
-            "escape/" + LOCK: "unreadable_manifest", "hard/" + LOCK: "unreadable_manifest"})
+        self.assertEqual(self.statuses("hard/" + LOCK), {"hard/" + LOCK: "unreadable_manifest"})
 
     def test_non_canonical_manifests_are_not_opened(self):
         self.write(LOCK, self.good)

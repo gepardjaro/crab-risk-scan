@@ -331,11 +331,15 @@ export interface HistoryStream {
   branch: string | null;
   /** "" for the repository root, "path:<dir>" for server path jobs, null for legacy uploads. */
   scan_root: string | null;
+  /** Retention deleted scans of this stream: scans that ran before its newest state no longer change it. */
+  truncated?: boolean;
 }
 
 export interface HistoryPoint {
   scan_id: number;
   at: string;
+  /** False when the scan was deleted. */
+  available?: boolean;
 }
 
 export interface HistoryEvent extends HistoryPoint {
@@ -425,6 +429,12 @@ export interface Member {
   role: ProjectRole;
 }
 
+/** A user a maintainer may add to a project, from `GET /projects/{key}/candidates`. */
+export interface MemberCandidate {
+  id: number | string;
+  username: string;
+}
+
 export type TokenScope = "scan:upload" | "worker" | "read";
 
 export interface ApiToken {
@@ -488,6 +498,8 @@ export interface Schedule {
   enabled: boolean;
   next_run_at: string | null;
   last_run_at: string | null;
+  skipped_runs?: number;
+  last_skipped_at?: string | null;
 }
 
 export interface ScheduleInput {

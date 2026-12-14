@@ -5,6 +5,7 @@ import { describe, expect, it } from "vitest";
 import type { Project, Schedule, ScheduleInput } from "../api/types";
 import { AuthProvider } from "../auth/AuthContext";
 import type { ProjectContext } from "../components/Layout";
+import { formatDate } from "../lib/format";
 import Schedules, { changedScheduleFields } from "../pages/Schedules";
 import { MAINTAINER, fakeClient, jsonResponse } from "./helpers";
 
@@ -21,10 +22,10 @@ const STORED: Schedule = {
   last_run_at: null,
 };
 
-function renderSchedules() {
+function renderSchedules(stored: Schedule = STORED) {
   const { client, fetchSpy } = fakeClient(async (url, init) => {
-    if (init.method === "PATCH") return jsonResponse({ ...STORED, ...JSON.parse(String(init.body)) });
-    if (url.pathname.endsWith("/projects/demo/schedules")) return jsonResponse({ items: [STORED], total: 1 });
+    if (init.method === "PATCH") return jsonResponse({ ...stored, ...JSON.parse(String(init.body)) });
+    if (url.pathname.endsWith("/projects/demo/schedules")) return jsonResponse({ items: [stored], total: 1 });
     return jsonResponse({});
   });
   const context: ProjectContext = { project: PROJECT, canMaintain: true, reloadProject: () => undefined };
@@ -78,6 +79,24 @@ describe("schedule editing", () => {
     expect(await screen.findByText("Schedule saved.")).toBeInTheDocument();
     expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
     expect(patchBodies()).toHaveLength(0);
+  });
+});
+
+describe("skipped schedule runs", () => {
+  async function skippedCell() {
+    const table = await screen.findByRole("table");
+    const column = within(table).getAllByRole("columnheader").findIndex((header) => header.textContent === "Skipped runs");
+    return within(within(table).getAllByRole("row")[1]!).getAllByRole("cell")[column];
+  }
+
+  it("shows how many runs found the job queue full, and when the last one did", async () => {
+    renderSchedules({ ...STORED, skipped_runs: 3, last_skipped_at: "2026-12-10T03:00:00Z" });
+    expect(await skippedCell()).toHaveTextContent(`3, last ${formatDate("2026-12-10T03:00:00Z")}`);
+  });
+
+  it("shows a dash for a schedule without skipped runs", async () => {
+    renderSchedules({ ...STORED, skipped_runs: 0, last_skipped_at: null });
+    expect(await skippedCell()).toHaveTextContent(/^—$/);
   });
 });
 

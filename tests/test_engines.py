@@ -26,6 +26,7 @@ from unittest import mock
 from crab_risk_scan import engines, pipeline, runner
 from crab_risk_scan.pipeline import ScanOptions
 from crab_risk_scan import rules
+from test_output_safety import symlink
 
 
 def context(engine, target, work, **overrides):
@@ -550,7 +551,7 @@ class ShebangSelectionTests(Folder):
     def test_symlinked_scripts_are_not_selected(self):
         outside = self.base / "outside"
         outside.write_bytes(b"#!/bin/sh\n")
-        (self.target / "link").symlink_to(outside)
+        symlink(outside, self.target / "link")
         self.assertFalse(engines._shell_shebang(self.target / "link"))
         self.assertEqual(engines._shellcheck_files(engines.inventory(self.target)), [])
 

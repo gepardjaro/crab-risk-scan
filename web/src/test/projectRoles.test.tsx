@@ -42,7 +42,6 @@ function fakeServer(role: Role, jobs: Job[] = []) {
     const member = /^PUT \/api\/v1\/projects\/demo\/members\/(\d+)$/.exec(request);
     if (member) {
       if (!maintainer()) return forbidden();
-      // The server parses the ID, so "003" is user 3, and answers with the member as stored.
       const userId = Number(member[1]);
       const next: Role = JSON.parse(String(init.body)).role;
       if (userId === MAINTAINER.id) state.role = next;
@@ -59,6 +58,8 @@ function fakeServer(role: Role, jobs: Job[] = []) {
         return jsonResponse({ items: [{ fingerprint: "e".repeat(64), status: "accepted", reason: "Synthetic example", reviewer: "lead", updated_at: "2026-12-01T10:00:00Z" }], total: 1 });
       case "GET /api/v1/projects/demo/schedules":
         return maintainer() ? jsonResponse({ items: [], total: 0 }) : forbidden();
+      case "GET /api/v1/projects/demo/candidates":
+        return maintainer() ? jsonResponse({ items: [{ id: 4, username: "newcomer" }] }) : forbidden();
       case "GET /api/v1/projects/demo/members":
         return maintainer()
           ? jsonResponse({ items: [{ user_id: 3, username: "lead", role: "maintainer" }, { user_id: 2, username: "dev", role: "viewer" }], total: 2 })
@@ -172,7 +173,8 @@ describe("project pages for maintainers", () => {
     } else {
       expect(screen.getByLabelText(/^Scan path/)).toBeDisabled();
       expect(screen.queryByRole("button", { name: "Delete project" })).not.toBeInTheDocument();
-      expect(screen.getByLabelText("User ID")).toBeInTheDocument();
+      expect(await screen.findByRole("option", { name: "newcomer" })).toBeInTheDocument();
+      expect(screen.getByRole("searchbox", { name: "Find user" })).toBeInTheDocument();
       expect(api.requests()).not.toContain("GET /api/v1/users");
     }
     expect(screen.queryByRole("alert")).not.toBeInTheDocument();
@@ -257,19 +259,18 @@ describe("the project role", () => {
     expect(screen.queryByRole("alert")).not.toBeInTheDocument();
   });
 
-  it("is read again when maintainers add themselves as viewers by a padded ID, and unsaved edits go", async () => {
+  it("discards unsaved edits when maintainers make themselves viewers", async () => {
     const api = fakeServer("maintainer");
     renderApp("/projects/demo/settings", MAINTAINER, api.client);
     const critical = await screen.findByLabelText("critical");
     await userEvent.clear(critical);
     await userEvent.type(critical, "99");
-    await userEvent.type(screen.getByLabelText("User ID"), "003");
-    await userEvent.click(screen.getByRole("button", { name: "Add member" }));
+    await userEvent.selectOptions(await screen.findByLabelText("Role for lead"), "viewer");
     await waitFor(() => expect(screen.queryByRole("heading", { name: "Members" })).not.toBeInTheDocument());
     await waitFor(() => expect(screen.getByLabelText("critical")).toHaveValue(7));
     expect(screen.getByLabelText("critical")).toBeDisabled();
     expect(screen.queryByRole("alert")).not.toBeInTheDocument();
-    expect(count(api.requests(), "PUT /api/v1/projects/demo/members/003")).toBe(1);
+    expect(count(api.requests(), "PUT /api/v1/projects/demo/members/3")).toBe(1);
     expect(count(api.requests(), "GET /api/v1/projects/demo/members")).toBe(1);
   });
 });

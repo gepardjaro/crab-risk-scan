@@ -1,0 +1,6 @@
+{
+  "engine": "opengrep",
+  "findings": [
+    {"rule": "crab-python-request-path", "kind": "review", "path": "download.py", "line": 10, "trace": [["download.py", 9], ["download.py", 9], ["download.py", 10]]}
+  ]
+}

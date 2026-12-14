@@ -9,6 +9,7 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
+from sqlalchemy.orm.exc import ObjectDeletedError
 
 from .. import __version__
 from . import api_auth, api_jobs, api_projects, api_scans, webui
@@ -89,6 +90,12 @@ def create_app(settings=None):
 
     def text(part):
         return "?" if isinstance(part, str) and not unicode_text(part) else part
+
+    @app.exception_handler(ObjectDeletedError)
+    async def deleted_meanwhile(request: Request, exc: ObjectDeletedError):
+        # Retention, a scan deletion or a project deletion committed between two statements of this request,
+        # which PostgreSQL's read committed isolation allows, and the row it still had to read is gone.
+        return JSONResponse({"detail": "not found"}, status_code=404)
 
     @app.exception_handler(RequestValidationError)
     async def validation_error(request: Request, exc: RequestValidationError):

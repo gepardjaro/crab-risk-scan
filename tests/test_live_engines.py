@@ -99,7 +99,7 @@ class LiveEngineTests(unittest.TestCase):
             (target / ".semgrepignore").write_text("*\n")
             (target / ".gitignore").write_text("*\n")
             report = engine_run(self, target, "opengrep", 1)
-            self.assertEqual(report["imports"][0]["rule_pack"], "crab-opengrep-v2")
+            self.assertEqual(report["imports"][0]["rule_pack"], "crab-opengrep-v3")
             hits = report["findings"]
             self.assertEqual({hit["path"] for hit in hits}, set(files))
             self.assertEqual(len(hits), len(files))
@@ -132,6 +132,20 @@ class LiveEngineTests(unittest.TestCase):
         self.assertEqual(list(endpoints(hits[0]["extra"]["dataflow_trace"])),
                          [("source", ("handler.py", 7, 14, 7, 38)), ("sink", sql)])
 
+    def test_python_request_url_and_path_sinks(self):
+        report = engine_run(self, Path(__file__).resolve().parent / "fixtures" / "python_flows", "opengrep", 1)
+        hits = {(f["rule"], f["path"], f["line"]) for f in report["findings"]}
+        # Positional, keyword and method-first URLs. Query parameters and the method stay clean.
+        url = {("crab-python-request-url", "fetch.py", line) for line in (12, 17, 22, 27, 33)}
+        # Positional and keyword file arguments, Path methods (also in a helper), safe_join under a
+        # variable, parameter or request-derived base, and a read nested in secure_filename. A file
+        # name served from a fixed directory, cleaned names, a constant base, a path that is only
+        # built and an in-memory archive stay clean.
+        path = {("crab-python-request-path", "files.py", line)
+                for line in (15, 20, 26, 31, 36, 56, 61, 67, 72, 77, 82, 90)}
+        self.assertEqual(hits, url | path)
+        self.assertEqual(len(report["findings"]), len(hits))
+
     def test_pinned_powershell_module_scans_a_clean_script(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -139,6 +153,16 @@ class LiveEngineTests(unittest.TestCase):
             report = engine_run(self, root, "psscriptanalyzer", 0)
             self.assertEqual(report["imports"][0]["producer_version"],
                              load_lock()["engines"]["psscriptanalyzer"]["version"])
+
+    def test_gitleaks_later_line_columns_match_first_line(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            line = "token = 'SYNTHETIC_" + "9f8X1zd6Pw202k4UeCBQ'"
+            (root / "synthetic.txt").write_text(line + "\n\n" + line + "\n", encoding="utf-8")
+            report = engine_run(self, root, "gitleaks", 1)
+            self.assertNotIn(line, json.dumps(report))
+            self.assertEqual([(h["line"], h["column"], h["end_column"]) for h in report["findings"]],
+                             [(1, 1, len(line) + 1), (3, 1, len(line) + 1)])
 
     def test_bandit_and_shellcheck(self):
         with tempfile.TemporaryDirectory() as tmp:

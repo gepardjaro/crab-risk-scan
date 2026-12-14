@@ -4,7 +4,7 @@ from pathlib import Path
 from urllib.parse import urlsplit, urlunsplit
 
 from . import __version__, dockerfile_build
-from .adapters import ADAPTERS, trivy
+from .adapters import ADAPTERS, gitleaks, trivy
 from .jinja import MESSAGES as JINJA_CONTEXTS
 from .image_provenance import classify, merge_evidence
 from .evidence import (CATEGORIES, INVALID, LEVELS, SourceLines, array, assign_fingerprints,
@@ -159,7 +159,7 @@ def _checkov_coverage(entry, meta, batch=None, reason=None):
 def collect(local, *, root, inputs=(), run_manifest=None, revision=None, branch=None, repository=None,
             inventory=None, policy=None, exceptions=None, fail_on=None, new_since=None,
             epss=None, kev=None, today=None, ownership=None, dependency_graphs=None, advisory_symbols=None,
-            derive_dependency_paths=False):
+            derive_dependency_paths=False, profiles=()):
     """Build a complete schema-3 report from built-in hits, producer reports and policy inputs.
 
     `dependency_graphs` maps a manifest to a loaded (DependencyGraph, sha256) pair, and `advisory_symbols` is
@@ -184,7 +184,7 @@ def collect(local, *, root, inputs=(), run_manifest=None, revision=None, branch=
     imports = []
     report_version = __version__
     for index, (name, path, meta) in enumerate(inputs, 1):
-        meta = dict(meta or {})
+        meta = meta or {}
         version, rule_pack = (identifier(meta.get(k)) for k in ("version", "rule_pack"))
         status = meta.get("status")
         entry = {"input": index, "producer": name, "origin": meta.get("origin", "report"), "status": "failed",
@@ -210,8 +210,16 @@ def collect(local, *, root, inputs=(), run_manifest=None, revision=None, branch=
             doc = load_json(path)
             if name == "trivy-image" and entry["origin"] == "engine" and "archive" in meta:
                 batch = trivy(doc, root, image=True, archive=meta["archive"])
+            elif name == "gitleaks":
+                batch = gitleaks(doc, root, version=version)
             else:
                 batch = ADAPTERS[name](doc, root)
+            missing = []
+            if meta.get("expected_lockfiles") and name in {"trivy", "osv"}:
+                missing = missing_lockfiles(name, doc, root, meta["expected_lockfiles"])
+                if missing:
+                    batch.partial = True
+                    batch.partial_reason = "lockfile_not_reported"
             if batch.version and version and batch.version != version:
                 raise ValueError("version mismatch")
             if (name == "checkov" and "selected_frameworks" in meta
@@ -223,10 +231,20 @@ def collect(local, *, root, inputs=(), run_manifest=None, revision=None, branch=
             if batch.unevaluated_manifests:
                 entry["unevaluated_manifests"] = batch.unevaluated_manifests
             if batch.partial or status == "partial":
-                reason = "inventory_truncated" if meta.get("reason") == "inventory_truncated" else (
-                    batch.partial_reason or "producer_partial")
+                reason = meta.get("reason")
+                if reason != "inventory_truncated" and not (
+                        status == "partial" and name in {"trivy", "osv"} and reason == "lockfile_not_reported"):
+                    reason = batch.partial_reason or "producer_partial"
                 entry.update(status="partial", reason=reason)
-                errors.append({"input": index, "producer": name, "reason": reason})
+                if missing:
+                    # --keep-raw serializes this engine metadata after collection. Manifest v1
+                    # carries the coverage outcome without storing the checkout inventory.
+                    if meta.get("raw_files"):
+                        meta.update(status="partial", reason=reason)
+                    errors.extend({"input": index, "producer": name, "path": path, "reason": reason}
+                                  for path in missing)
+                else:
+                    errors.append({"input": index, "producer": name, "reason": reason})
             for hit in batch.findings:
                 hit.setdefault("producer_version", version)
                 hit.update(rule_pack=rule_pack, inputs=[index])
@@ -305,7 +323,7 @@ def collect(local, *, root, inputs=(), run_manifest=None, revision=None, branch=
                 report["image_archives"][0]["sbom"] = "failed"
             errors.append({"reason": "invalid_inventory"})
     report = evaluate(report, policy=policy, exceptions=exceptions, fail_on=fail_on, new_since=new_since,
-                      epss=epss, kev=kev, today=today, ownership=ownership)
+                      epss=epss, kev=kev, today=today, ownership=ownership, profiles=profiles)
     if dependency_graphs or derive_dependency_paths:
         from .reports.remediation_graph import MAX_GRAPHS, attach_paths, eligible
         graphs, statuses = dict(dependency_graphs or {}), {}
@@ -319,6 +337,15 @@ def collect(local, *, root, inputs=(), run_manifest=None, revision=None, branch=
         from .reachability import assess
         report["reachability"] = assess(report["findings"], root, advisory_symbols)
     return report
+
+
+def missing_lockfiles(name, doc, root, expected):
+    from .evidence import relative_path
+    if name == "trivy":
+        paths = (item["Target"] for item in doc.get("Results", []))
+    else:
+        paths = (item["source"]["path"] for item in doc["results"] if item["source"]["type"] == "lockfile")
+    return sorted(set(expected) - {relative_path(path, root) for path in paths})
 
 
 def identifier(value):

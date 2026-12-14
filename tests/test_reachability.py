@@ -20,6 +20,7 @@ from crab_risk_scan.__main__ import main
 from crab_risk_scan.pipeline import scan as scan_tree
 from crab_risk_scan.policy import reevaluate
 from crab_risk_scan.reporting import collect
+from test_output_safety import symlink
 from test_reports import ROOT, SCHEMA, cli, cyclonedx, save, trivy_doc, trivy_row, validate
 
 CANARY = "SYNTHETIC_CANARY"
@@ -715,11 +716,13 @@ class LoaderTests(Case):
         self.refuse("\\\\server\\share\\symbols.json")
         self.refuse(self.folder)
         self.refuse(self.folder / "missing.json")
-        link = self.folder / "link.json"
-        link.symlink_to(self.symbols)
-        self.refuse(link)
         with mock.patch.object(reachability, "METADATA_LIMIT", 16):
             self.refuse(self.symbols)
+
+    def test_symlinked_metadata_is_refused(self):
+        link = self.folder / "link.json"
+        symlink(self.symbols, link)
+        self.refuse(link)
 
     def test_refused_documents(self):
         cases = {

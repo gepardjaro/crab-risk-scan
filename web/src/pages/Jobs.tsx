@@ -55,7 +55,7 @@ export default function Jobs() {
   }, [lost, error, check, project, reloadProject]);
   const cancel = useAction();
   const polling = (data?.items ?? []).some(isActiveJob);
-  useInterval(reload, POLL_MS, polling && !lost);
+  useInterval(reload, POLL_MS, polling && !loading && !lost);
   if (lost && (!check || check.error !== error || check.project === project)) return <Loading />;
 
   return (
