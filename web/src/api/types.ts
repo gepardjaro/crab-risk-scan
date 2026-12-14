@@ -429,6 +429,12 @@ export interface Member {
   role: ProjectRole;
 }
 
+/** A user a maintainer may add to a project, from `GET /projects/{key}/candidates`. */
+export interface MemberCandidate {
+  id: number | string;
+  username: string;
+}
+
 export type TokenScope = "scan:upload" | "worker" | "read";
 
 export interface ApiToken {
