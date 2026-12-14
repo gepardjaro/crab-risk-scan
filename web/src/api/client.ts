@@ -12,6 +12,7 @@ import type {
   JobStatus,
   LoginResponse,
   Member,
+  MemberCandidate,
   Page,
   Project,
   ProjectDashboard,
@@ -328,6 +329,11 @@ export class ApiClient {
   }
   setMember(key: string, userId: string | number, role: ProjectRole): Promise<Member> {
     return this.request("PUT", `/projects/${seg(key)}/members/${seg(userId)}`, { body: { role } });
+  }
+  /** Active users whose username starts with `q` (case-insensitive, at most 20), for maintainers adding members. */
+  async memberCandidates(key: string, q: string): Promise<MemberCandidate[]> {
+    const body = await this.request<{ items?: MemberCandidate[] }>("GET", `/projects/${seg(key)}/candidates`, { query: { q } });
+    return body.items ?? [];
   }
   removeMember(key: string, userId: string | number): Promise<void> {
     return this.request("DELETE", `/projects/${seg(key)}/members/${seg(userId)}`);
