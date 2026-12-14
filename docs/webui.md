@@ -22,6 +22,8 @@ The WebUI is a single-page application for the CRAB server. It lives in `web/` (
 | `/admin/tokens` | Service tokens | Worker, upload and read tokens, either global or bound to a project. A new token's secret is shown once. |
 | `/admin/workers` | Workers and job queue | Worker state and capabilities, plus the job queue for every project with status and project filters. The page refreshes every 5 seconds. |
 
+The Jobs and Workers pages pause automatic updates while the tab is hidden. Each list keeps its previous rows during a refresh and waits for the response before starting its next interval. A slow worker list does not delay the job queue.
+
 The scan detail page downloads JSON, SARIF, Markdown, HTML, CSV, GitLab Code Quality, CycloneDX VEX, DOCX technical, DOCX executive and, when available, the stored SBOM. The server renders reports on request using current exceptions; the stored gate result is from scan time. The SBOM endpoint returns the stored CycloneDX or SPDX document, even though the button says “CycloneDX”.
 
 ### Finding history
@@ -52,7 +54,7 @@ The earlier credential stays unverified when the same producer still reports cre
 | Project `viewer` | Read-only access. Some Jobs, Schedules and Settings tabs may be visible even when the API refuses access ([#115](https://github.com/jarhu/crab-risk-scan/issues/115)). |
 | Global `member` without membership | An empty project list. |
 
-Hidden controls only make the interface simpler. The server enforces every permission. When it returns 403, the page shows the server's `detail` message, and a 401 clears the session and opens the login page. The initial `/auth/me` check also clears the session on other failures, including a network error ([#118](https://github.com/jarhu/crab-risk-scan/issues/118)).
+Hidden controls only make the interface simpler. The server enforces every permission. When it returns 403, the page shows the server's `detail` message, and a 401 clears the session and opens the login page. If the initial `/auth/me` check fails for another reason, such as a network interruption or a 503 response, the browser keeps the token and shows **Retry**. The requested page stays hidden until the server confirms the session.
 
 ## Security properties
 

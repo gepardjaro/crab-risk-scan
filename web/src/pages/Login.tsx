@@ -1,7 +1,7 @@
 import { useState, type FormEvent } from "react";
 import { Navigate, useNavigate, useSearchParams } from "react-router";
 import { useAuth } from "../auth/AuthContext";
-import { ErrorMessage } from "../components/ui";
+import { ErrorMessage, Loading } from "../components/ui";
 
 /** Accept only same-origin application paths as a post-login destination. */
 function nextPath(value: string | null): string {
@@ -19,6 +19,7 @@ export default function Login() {
   const [error, setError] = useState<unknown>(null);
   const destination = nextPath(params.get("next"));
 
+  if (status === "loading") return <Loading label="Checking session" />;
   if (status === "authenticated") return <Navigate to={destination} replace />;
 
   async function submit(event: FormEvent) {
