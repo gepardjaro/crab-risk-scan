@@ -43,7 +43,7 @@ export default function Jobs() {
   const { data, error, loading, reload } = useAsync(() => api.projectJobs(project.key, { page, page_size: PAGE_SIZE }), [project.key, page]);
   const cancel = useAction();
   const polling = (data?.items ?? []).some(isActiveJob);
-  useInterval(reload, POLL_MS, polling);
+  useInterval(reload, POLL_MS, polling && !loading);
 
   return (
     <div>
