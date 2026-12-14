@@ -1285,7 +1285,7 @@ def _prepare(engine, options, target, files, cache_dir, module_manifest=None, *,
         print(f"crab-risk-scan: {exc}", file=sys.stderr)
         return dict(meta, status="failed", reason=exc.reason), None
     if version is None:
-        if manifest is not None:
+        if manifest is not None or (executable is not None and policy.versions):
             return dict(meta, status="failed", reason="version_unknown"), None
         # `auto` records missing engines as skipped; `all` and explicit names treat them as failures.
         status = "skipped" if options.engines == "auto" and reason not in enginepolicy.FAILURES else "failed"

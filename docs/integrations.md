@@ -318,6 +318,7 @@ The engine child's `PATH` is the approved roots' `bin` folders followed by `/bin
 | No candidate in the roots or elsewhere | skipped, `not_installed` | failed, `not_installed`, exit 2 |
 | Candidate only outside the roots (`--engine-path`, `CRAB_ENGINE_DIR`, `PATH`) | skipped, `engine_location_unapproved` | failed, `engine_location_unapproved`, exit 2 |
 | Candidate in a root that fails approval | failed, `engine_link_escapes` or `engine_unprotected`, exit 2 | failed, exit 2 |
+| Approved executable selected, but its version cannot be read and `versions` or a manifest requires it | failed, `version_unknown`, exit 2 | failed, `version_unknown`, exit 2 |
 | Version not approved, or probe differs from the pinned version | failed, `version_not_approved` or `version_mismatch`, exit 2 | failed, exit 2 |
 | Strict: engine not in the manifest | skipped, `not_in_manifest` | failed, `not_in_manifest` |
 | Strict: integrity failure | failed, as in [strict mode](#engine-integrity-manifest) | failed |

@@ -198,6 +198,28 @@ class ManagedDiscoveryTests(PolicyCase):
         code, report, _ = self.run_scan(self.managed(versions={}))
         self.assertEqual((code, self.outcome(report)), (2, ("failed", "version_not_approved")))
 
+    def test_unreadable_required_version_fails_even_under_auto(self):
+        self.gitleaks(version="unavailable")
+        policy = self.managed(versions={"gitleaks": ["8.28.0"]})
+        for selection in ("auto", "gitleaks"):
+            with self.subTest(selection=selection):
+                self.clear()
+                code, report, _ = self.run_scan(policy, engines_value=selection)
+                self.assertEqual((code, self.outcome(report)), (2, ("failed", "version_unknown")))
+                self.assertEqual(marks(self.markers["gitleaks"]), ["version"])
+
+        out = self.base / "ci"
+        code, _, _ = self.run_cli("ci", self.target, "--engines", "auto", "--engine-policy", policy,
+                                  "--output-dir", out, "--no-fail")
+        report = json.loads((out / "report.json").read_text(encoding="utf-8"))
+        self.assertEqual((code, self.outcome(report)), (2, ("failed", "version_unknown")))
+
+    def test_auto_skips_missing_engine_even_with_required_version(self):
+        policy = self.managed(versions={"gitleaks": ["8.28.0"]})
+        with mock.patch.dict(os.environ, {"CRAB_ENGINE_DIR": "", "PATH": ""}):
+            code, report, _ = self.run_scan(policy, engines_value="auto")
+        self.assertEqual((code, self.outcome(report)), (0, ("skipped", "not_installed")))
+
     def test_selection_aliases_follow_tool_names(self):
         self.place("osv-scanner", program(self.markers["osv"], "2.7.1"))
         (self.target / "requirements.txt").write_text("requests==2.0.0\n", encoding="utf-8")
