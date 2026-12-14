@@ -1,9 +1,8 @@
 """Generate CycloneDX and SPDX inventories with one run of a separately installed Syft binary."""
-import functools
 import json
 from pathlib import Path
 
-from . import engines, integrity
+from . import enginepolicy, engines, integrity
 
 SBOM_FORMATS = ("cyclonedx-json", "spdx-json")
 LIMIT = 32 * 1024 * 1024
@@ -84,28 +83,46 @@ def _target(directory):
     return directory.resolve()
 
 
-def _binary(target, executable=None, manifest=None):
-    """(binary, guard) for Syft. With an engine manifest, the guard re-verifies it right before each launch."""
+def _binary(target, executable=None, manifest=None, policy=enginepolicy.NO_POLICY):
+    """(binary, guard) for Syft. With an engine manifest, the guard re-verifies it right before each launch.
+
+    Under a managed or strict engine policy Syft runs only from an approved installation, approved again before
+    each launch, and a version restriction is checked with a probe before Syft scans anything."""
     if manifest is not None:
         try:
-            binary = engines.verify_engine(manifest, "syft", target).executable
+            trusted, guard = engines.trusted_engine(manifest, "syft", target, policy)
         except integrity.IntegrityError as exc:
             raise SbomError("sbom_" + exc.reason, str(exc), setup=True) from None
-        return binary, functools.partial(engines.verify_engine, manifest, "syft", target)
-    binary, reason = engines.discover("syft", Path(executable) if executable else None, target)
-    if binary is None:
-        raise SbomError("sbom_" + reason, "install Syft (crab-risk-scan engines install) or pass a trusted "
-                                          "absolute Syft path outside the scanned directory", setup=True)
-    return binary, None
+        binary = trusted.executable
+    elif policy.restricts:
+        binary, _, guard, reason = engines.managed_engine("syft", Path(executable) if executable else None, target,
+                                                          policy)
+        if binary is None:
+            raise SbomError("sbom_" + reason, "the engine policy allows no usable Syft installation", setup=True)
+    else:
+        binary, reason = engines.discover("syft", Path(executable) if executable else None, target)
+        if binary is None:
+            raise SbomError("sbom_" + reason, "install Syft (crab-risk-scan engines install) or pass a trusted "
+                                              "absolute Syft path outside the scanned directory", setup=True)
+        return binary, None
+    if policy.restricts and (manifest is not None or policy.versions):
+        try:
+            version = engines.tool_version("syft", binary, target=target, guard=guard)
+        except integrity.IntegrityError as exc:
+            raise SbomError("sbom_" + exc.reason, str(exc), setup=True) from None
+        reason = "version_unknown" if version is None else engines.version_block(policy, "syft", version, manifest)
+        if reason:
+            raise SbomError("sbom_" + reason, "the engine policy refuses the Syft version", setup=True)
+    return binary, guard
 
 
-def syft_version(directory, executable=None, manifest=None):
+def syft_version(directory, executable=None, manifest=None, policy=enginepolicy.NO_POLICY):
     """The version `syft version` reports, or None when the probe gives none.
 
     Raises SbomError (setup) when Syft cannot be resolved or fails its integrity check, so a guard failure never
     escapes as an IntegrityError."""
     target = _target(directory)
-    binary, guard = _binary(target, executable, manifest)
+    binary, guard = _binary(target, executable, manifest, policy)
     try:
         return engines.tool_version("syft", binary, target=target, guard=guard)
     except integrity.IntegrityError as exc:
@@ -113,15 +130,16 @@ def syft_version(directory, executable=None, manifest=None):
 
 
 def generate(directory, executable=None, formats=("cyclonedx-json",), *, timeout=900, revision=None, archive=None,
-             manifest=None):
+             manifest=None, policy=enginepolicy.NO_POLICY):
     """Return {format: document} for every requested format from a single Syft run.
 
-    With an engine manifest, Syft runs only from its verified installation, checked right before launch."""
+    With an engine manifest, Syft runs only from its verified installation, checked right before launch; under
+    a managed or strict engine policy only from an approved one (see `_binary`)."""
     formats = sorted(set(formats))
     if not formats or any(fmt not in SBOM_FORMATS for fmt in formats):
         raise SbomError("sbom_format", "unsupported SBOM format", setup=True)
     target = _target(directory)
-    binary, guard = _binary(target, executable, manifest)
+    binary, guard = _binary(target, executable, manifest, policy)
     with engines.private_workspace(target) as work:
         source = "docker-archive:" + str(archive.archive) if archive else "dir:" + str(target)
         command = [str(binary), "scan", source, "--quiet", "--source-name", archive.digest if archive else target.name]
